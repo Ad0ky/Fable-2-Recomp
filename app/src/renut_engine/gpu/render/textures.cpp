@@ -37,6 +37,14 @@
 #include "renut_engine/gpu/render/surfaces.h"  // fable2-nx (2026-11-20): the marker
 #include "renut_engine/gpu/backend/video.h"
 
+// fable2-nx (2026-11-27, the 720p handheld measurements): every sampler's LOD bias raised by this many mip levels, so
+// the textures are read from tiny mips: the maths stays the same and the texture traffic nearly goes. The GPU time
+// that goes with it is the texture reads' share. A measurement: the picture blurs.
+REXCVAR_DEFINE_DOUBLE(fable2_diag_tex_lod_bias, 0.0, "Banjo/Diagnostics",
+                      "Diagnostic: added to every sampler's mip LOD bias (8 = textures from tiny mips) to measure the "
+                      "texture reads' share of the GPU time; the picture blurs")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
 namespace renut::gpu {
 
 // sasrt-nx (2026-11-21, sasrt_resolve_remake_carry; port 257): render/draw.cpp, a resolve destination's content drawn
@@ -2963,6 +2971,10 @@ uint32_t SamplerSlotUncached(const TextureFetch &fetch, RenderScale lod_scale) {
   desc.maxLOD = fetch.MipFilter() == TextureFilter::BaseMap ? float(fetch.MinMipLevel())
                                                             : float(fetch.MaxMipLevel());
   desc.mipLODBias = float(fetch.LodBias()) / 32.0f;  // MipMapLodBias stores bias * 32
+  // fable2-nx (2026-11-27, the 720p handheld measurements): fable2_diag_tex_lod_bias, a measurement, not a picture.
+  static const float diag_lod_bias = float(REXCVAR_GET(fable2_diag_tex_lod_bias));
+  if (diag_lod_bias != 0.0f) [[unlikely]]
+    desc.mipLODBias += diag_lod_bias;
   // A resolve destination with host levels (HostTexture::extra_levels) has
   // the guest's one level: a filtered fetch reaches the host level whose
   // texel is the guest's, blending between them; a point fetch stays at the
