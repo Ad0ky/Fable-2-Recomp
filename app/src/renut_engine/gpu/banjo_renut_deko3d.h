@@ -30,6 +30,12 @@ bool InstalledShaderTable(std::vector<ShaderCacheEntry> &entries, std::vector<Sh
 // The deko3d shader (plume::Deko3DShaderBlob) of a game shader by its container hash, or null (logged once).
 std::unique_ptr<plume::RenderShader> CreateGameShader(plume::RenderDevice *device, uint64_t hash);
 
+// fable2-nx (2026-11-27, hardware tessellation, fable2_renut_tess_hw): the tessellation evaluation stage made from a game
+// vertex shader's GLSL (its patch prologue fed by the tessellator: the patch from gl_PrimitiveID, the grid point from
+// gl_TessCoord), or null; and the patches' vertex stage (one control point each, nothing read).
+std::unique_ptr<plume::RenderShader> CreateGameTessEvalShader(plume::RenderDevice *device, uint64_t vs_hash);
+std::unique_ptr<plume::RenderShader> CreatePatchVertexShader(plume::RenderDevice *device);
+
 // The boolean specialization constants (ids 1000..1255) a game shader has, as ShaderBoolSpecMask gives them.
 bool BoolSpecMask(uint64_t hash, uint32_t mask[8]);
 

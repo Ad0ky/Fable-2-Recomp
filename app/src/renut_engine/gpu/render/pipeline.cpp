@@ -103,6 +103,9 @@ extern "C" char *fake_heap_end;  // banjo-nx (2026-10-28): libnx: the end of the
 #include "renut_engine/gpu/ultimate.h"
 #include "renut_engine/gpu/sasrt_gpu_round.h"  // sasrt-nx (2026-11-08)
 #if defined(PLUME_DEKO3D)
+#include "renut_engine/gpu/banjo_renut_deko3d.h"  // fable2-nx (2026-11-27): hardware tessellation's stages
+#endif
+#if defined(PLUME_DEKO3D)
 #include <plume_deko3d.h>  // banjo-nx (2026-10-21): Deko3DSetBackgroundThread
 #if defined(__aarch64__)
 #include <arm_neon.h>
@@ -337,6 +340,32 @@ uint32_t OutputTrimMask(const PipelineKey &key) {
 }
 
 namespace {
+
+#if defined(PLUME_DEKO3D)
+// fable2-nx (2026-11-27, hardware tessellation, fable2_renut_tess_hw): a PATCH_LIST key's stages: the patches' vertex
+// stage and the tessellation stage made from the draw's vertex shader, one of each kept for the run (any thread: the
+// prebuild workers build too). False (logged once a shader) when one cannot be made: the pipeline is not built.
+bool HwTessStages(const PipelineKey &key, plume::RenderGraphicsPipelineDesc &desc) {
+  static std::mutex mutex;
+  static std::unique_ptr<plume::RenderShader> patch_vs;
+  static std::unordered_map<uint64_t, std::unique_ptr<plume::RenderShader>> stages;
+  const auto *vs = static_cast<const ShaderCacheEntry *>(key.vertex_shader);
+  if (!vs)
+    return false;
+  std::lock_guard<std::mutex> lock(mutex);
+  plume::RenderDevice *device = State().device.get();
+  if (!patch_vs)
+    patch_vs = banjo::renut_gpu::deko3d::CreatePatchVertexShader(device);
+  auto [it, made] = stages.try_emplace(vs->hash);
+  if (made)
+    it->second = banjo::renut_gpu::deko3d::CreateGameTessEvalShader(device, vs->hash);
+  if (!patch_vs || !it->second)
+    return false;
+  desc.vertexShader = patch_vs.get();
+  desc.tessEvalShader = it->second.get();
+  return true;
+}
+#endif
 
 // Any thread: reads only what device creation set up.
 std::unique_ptr<plume::RenderPipeline> Build(const PipelineKey &key, const PipelineInputs &inputs) {
@@ -696,6 +725,10 @@ std::unique_ptr<plume::RenderPipeline> Build(const PipelineKey &key, const Pipel
   desc.inputElements = layout.input_elements.data();
   desc.inputElementsCount = uint32_t(layout.input_elements.size());
 
+#if defined(PLUME_DEKO3D)
+  if (key.topology == plume::RenderPrimitiveTopology::PATCH_LIST && !HwTessStages(key, desc))
+    return nullptr;  // fable2-nx (2026-11-27, fable2_renut_tess_hw)
+#endif
   auto pipeline = s.device->createGraphicsPipeline(desc);
   if (GraphicsPipelineCreated(pipeline.get())) {
     // Names the guest shaders in captures.

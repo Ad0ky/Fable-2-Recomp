@@ -114,7 +114,10 @@ namespace plume {
     static constexpr uint32_t AddressWindowSlot = 15;
     static constexpr uint32_t CommandBlockSize = 1u << 20;
     static constexpr uint32_t TransientBlockSize = 256u << 10;
-    static const DkStage GraphicsStages[3] = {DkStage_Vertex, DkStage_Geometry, DkStage_Fragment};
+    // fable2-nx (2026-11-27, hardware tessellation): index 3 the tessellation evaluation stage (Deko3DGraphicsPipeline).
+    static constexpr int kGraphicsStageCount = 4;
+    static const DkStage GraphicsStages[kGraphicsStageCount] = {DkStage_Vertex, DkStage_Geometry, DkStage_Fragment,
+                                                                DkStage_TessEval};
     // Debug builds: the first operations of each kind, logged (what the frame is made of).
     static std::atomic<uint32_t> g_traceClears{0}, g_traceCopies{0}, g_traceTargets{0};
 
@@ -602,7 +605,8 @@ namespace plume {
         discardNextDraw = false;
         dispatchSinceIdle = true;
         boundStateHash = 0;
-        boundShaders[0] = boundShaders[1] = boundShaders[2] = kDeko3DShadersUnknown;  // banjo-nx (2026-10-28)
+        boundShaders[0] = boundShaders[1] = boundShaders[2] = boundShaders[3] = kDeko3DShadersUnknown;  // banjo-nx (2026-10-28)
+        boundTessLevel = -1.0f;  // fable2-nx (2026-11-27): a new command buffer has none
         std::fill(std::begin(boundGroups), std::end(boundGroups), 0);
         graphicsLayout = computeLayout = nullptr;
         boundImageSet = boundSamplerSet = 0;
@@ -1069,12 +1073,12 @@ namespace plume {
     // they changed.
     void Deko3DCommandList::bindGraphicsBuffers() {
         const Deko3DGraphicsPipeline *p = graphicsPipeline;
-        if ((p->ssboMask[0] | p->ssboMask[1] | p->ssboMask[2]) & (1u << AddressWindowSlot))
+        if ((p->ssboMask[0] | p->ssboMask[1] | p->ssboMask[2] | p->ssboMask[3]) & (1u << AddressWindowSlot))
             ++statWindowDraws;
         if (!graphicsBuffersDirty)  // banjo-nx (2026-10-23, batch 6)
             return;
         graphicsBuffersDirty = false;
-        for (int st = 0; st < 3; st++) {
+        for (int st = 0; st < kGraphicsStageCount; st++) {
             const uint32_t stageBit = 1u << GraphicsStages[st];
             uint32_t ubo = p->uboMask[st] & graphicsUboValid;
             while (ubo) {
@@ -1141,7 +1145,7 @@ namespace plume {
     }
 
     void Deko3DCommandList::markBoundSampled() {
-        for (int st = 0; st < 3; st++) {
+        for (int st = 0; st < kGraphicsStageCount; st++) {
             for (uint32_t k = 0; k < boundTexCount[st] && k < 32; k++)
                 markSampled(uint32_t(boundTex[st][k]) & 0xFFFFFu);
         }
@@ -1178,7 +1182,7 @@ namespace plume {
         }
         const uint8_t *words = sharedCpu + (addr - sharedBase);
         const uint32_t limit = uint32_t(sharedBase + sharedSize - addr);
-        for (int st = 0; st < 3; st++) {
+        for (int st = 0; st < kGraphicsStageCount; st++) {
             const auto &bindings = p->texBindings[st];
             if (bindings.empty())
                 continue;
@@ -1308,6 +1312,17 @@ namespace plume {
         // sasrt-nx (2026-11-08, sasrt_gpu_export_list_topology): Deko3DSetNextPrimitive's, once
         const DkPrimitive drawPrim = nextPrimitive ? DkPrimitive(nextPrimitive - 1) : graphicsPipeline->primitive;
         nextPrimitive = 0;
+        // fable2-nx (2026-11-27, hardware tessellation): patches of one control point, at Deko3DSetTessLevel's level.
+        if (drawPrim == DkPrimitive_Patches) {
+            const float level = nextTessLevel > 0.0f ? nextTessLevel : 1.0f;
+            if (boundTessLevel < 0.0f)
+                dkCmdBufSetPatchSize(cmd, 1);
+            if (level != boundTessLevel) {
+                dkCmdBufSetTessOuterLevels(cmd, level, level, level, level);
+                dkCmdBufSetTessInnerLevels(cmd, level, level);
+                boundTessLevel = level;
+            }
+        }
         dkCmdBufDraw(cmd, drawPrim, vertexCount, instanceCount, startVertex, startInstance);
         if (crumbsOn())
             crumbDraw(this, false, vertexCount, instanceCount, startVertex, 0);
@@ -1382,7 +1397,8 @@ namespace plume {
         // (Deko3DRefreshPipeline: its own variant done).
         if (p == graphicsPipeline && (!p->valid || (p->stageShaders[0] == boundShaders[0] &&
                                                     p->stageShaders[1] == boundShaders[1] &&
-                                                    p->stageShaders[2] == boundShaders[2])))
+                                                    p->stageShaders[2] == boundShaders[2] &&
+                                                    p->stageShaders[3] == boundShaders[3])))
             return;
         graphicsPipeline = p;
         graphicsBuffersDirty = true;  // banjo-nx (2026-10-23, batch 6): its masks
@@ -1391,7 +1407,7 @@ namespace plume {
         // banjo-nx (2026-10-27, deko3d recording): the texture bindings' arrays (heap memory) bindTextures reads at
         // the draw, while the shaders and the state groups are bound.
         if (p->boundTextures) {
-            for (int st = 0; st < 3; st++) {
+            for (int st = 0; st < kGraphicsStageCount; st++) {
                 if (!p->texBindings[st].empty())
                     __builtin_prefetch(p->texBindings[st].data());
             }
@@ -1407,15 +1423,17 @@ namespace plume {
         // banjo-nx (2026-10-28, per-draw night): only the stages that differ (deko3d binds each stage on its own: its
         // program, its compiler constant buffer, the fragment stage's state; a stage in the mask without a shader is
         // disabled). The list's first bind binds them all with the whole graphics mask, as every bind did before.
-        const DkShader *const want[3] = {p->stageShaders[0], p->stageShaders[1], p->stageShaders[2]};
-        if (want[0] != boundShaders[0] || want[1] != boundShaders[1] || want[2] != boundShaders[2]) {
+        const DkShader *const want[4] = {p->stageShaders[0], p->stageShaders[1], p->stageShaders[2], p->stageShaders[3]};
+        if (want[0] != boundShaders[0] || want[1] != boundShaders[1] || want[2] != boundShaders[2] ||
+            want[3] != boundShaders[3]) {
             if (boundShaders[0] == kDeko3DShadersUnknown) {
                 dkCmdBufBindShaders(cmd, DkStageFlag_GraphicsMask, p->shaders, p->shaderCount);
             } else {
-                static constexpr uint32_t kStageFlags[3] = {DkStageFlag_Vertex, DkStageFlag_Geometry, DkStageFlag_Fragment};
-                const DkShader *list[3];
+                static constexpr uint32_t kStageFlags[4] = {DkStageFlag_Vertex, DkStageFlag_Geometry, DkStageFlag_Fragment,
+                                                            DkStageFlag_TessEval};
+                const DkShader *list[4];
                 uint32_t count = 0, mask = 0;
-                for (int st = 0; st < 3; st++) {
+                for (int st = 0; st < 4; st++) {
                     if (want[st] != boundShaders[st]) {
                         mask |= kStageFlags[st];
                         if (want[st])
@@ -1427,6 +1445,7 @@ namespace plume {
             boundShaders[0] = want[0];
             boundShaders[1] = want[1];
             boundShaders[2] = want[2];
+            boundShaders[3] = want[3];
             // A new program in a stage reads its constant buffers from the stage's bindings, which stay; nothing to
             // rebind.
         }
@@ -2552,6 +2571,11 @@ namespace plume {
     void Deko3DDiscardNextDraw(RenderCommandList *commandList) {
         if (Deko3DCommandList *cl = static_cast<Deko3DCommandList *>(commandList))
             cl->discardNextDraw = true;
+    }
+
+    void Deko3DSetTessLevel(RenderCommandList *commandList, float level) {  // fable2-nx (2026-11-27)
+        if (Deko3DCommandList *cl = static_cast<Deko3DCommandList *>(commandList))
+            cl->nextTessLevel = level;
     }
 
     void Deko3DSetNextPrimitive(RenderCommandList *commandList, uint32_t primitive) {

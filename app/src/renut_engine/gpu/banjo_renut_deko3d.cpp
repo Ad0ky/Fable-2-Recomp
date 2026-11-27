@@ -2,6 +2,7 @@
 #include "renut_engine/gpu/banjo_renut_deko3d.h"
 
 #include <algorithm>
+#include <atomic>  // fable2-nx (2026-11-27)
 #include <cinttypes>
 #include <cstdio>
 #include <cstring>
@@ -943,9 +944,82 @@ std::string ReportBody(const plume::Deko3DStats &st, uint64_t compiles) {
   return r;
 }
 
+// fable2-nx (2026-11-27, hardware tessellation, fable2_renut_tess_hw; the console's GPU profile: the terrain's patch grids,
+// 16 x 16 for every patch of every layer, ~49 ms of a 720p handheld frame): the tessellator makes the grid points and
+// the game's vertex shader, as a tessellation evaluation stage, runs once at each. Its text changes in three places:
+// the stage's layout (quads, equal spacing, counter-clockwise as the emulated grid's triangles: (0,0) (1,0) (1,1) in
+// (u, v)); the instance ID, the patch in the emulated draw, is the primitive ID (one patch a control point, the draw from
+// patch 0); the vertex ID, the emulated grid's point v (L + 1) + u (kind 4, banjo_gpu_tess_grid), is that point again,
+// from gl_TessCoord at the level L of SharedConstants.tessellation[1]. The prologue then gives the same r0 as the
+// emulation, bit for bit: the tessellator's points are k / L, and any level that divides L keeps them on its grid.
+static std::unique_ptr<plume::RenderShader> ShaderFromText(plume::RenderDevice *device, const std::string &glsl,
+                                                           uint32_t stage, const std::string &name) {
+  std::vector<uint8_t> blob(sizeof(plume::Deko3DShaderBlob) + glsl.size());
+  plume::Deko3DShaderBlob header;
+  header.stage = stage;
+  header.glslSize = uint32_t(glsl.size());
+  header.dkshSize = 0;
+  std::memcpy(blob.data(), &header, sizeof(header));
+  std::memcpy(blob.data() + sizeof(header), glsl.data(), glsl.size());
+  auto shader = device->createShader(blob.data(), blob.size(), "main", plume::RenderShaderFormat::DEKO3D);
+  if (shader)
+    shader->setName(name);
+  return shader;
+}
+
+static void ReplaceAll(std::string &text, const std::string &from, const std::string &to) {
+  for (size_t at = text.find(from); at != std::string::npos; at = text.find(from, at + to.size()))
+    text.replace(at, from.size(), to);
+}
+
+std::unique_ptr<plume::RenderShader> CreateGameTessEvalShader(plume::RenderDevice *device, uint64_t vs_hash) {
+  if (!device)
+    return nullptr;
+  uint32_t stage = 0;
+  bool in_memory = false;
+  std::string text = UnpackGlsl(vs_hash, stage, in_memory);
+  const size_t main_at = text.find("\nvoid main()");
+  if (text.empty() || stage != uint32_t(DkStage_Vertex) || main_at == std::string::npos ||
+      text.find("g_UboShared.v[65u]") == std::string::npos) {
+    REXLOG_ERROR("[tess-hw] vertex shader {:016X}: no patch prologue to make a tessellation stage from", vs_hash);
+    return nullptr;
+  }
+  ReplaceAll(text, "gl_InstanceID", "gl_PrimitiveID");
+  ReplaceAll(text, "gl_VertexID", "dk_tesVid()");
+  const size_t at = text.find("\nvoid main()");
+  text.insert(at, "\nlayout(quads, equal_spacing, ccw) in;\n"
+                  "// fable2-nx (2026-11-27, fable2_renut_tess_hw): the emulated grid's point (kind 4) of this one\n"
+                  "int dk_tesVid()\n"
+                  "{\n"
+                  "    const uint L = max(g_UboShared.v[65u].y, 1u);\n"
+                  "    const uint u = uint(round(gl_TessCoord.x * float(L)));\n"
+                  "    const uint v = uint(round(gl_TessCoord.y * float(L)));\n"
+                  "    return int(v * (L + 1u) + u);\n"
+                  "}\n");
+  auto shader = ShaderFromText(device, text, uint32_t(DkStage_TessEval), fmt::format("tes_{:016X}", vs_hash));
+  static std::atomic<uint32_t> logged{0};
+  if (logged.fetch_add(1, std::memory_order_relaxed) < 16)
+    REXLOG_INFO("[tess-hw] tessellation stage from vertex shader {:016X}: {}", vs_hash, shader ? "made" : "FAILED");
+  return shader;
+}
+
+std::unique_ptr<plume::RenderShader> CreatePatchVertexShader(plume::RenderDevice *device) {
+  if (!device)
+    return nullptr;
+  static const std::string kText = "#version 460\n"
+                                   "// fable2-nx (2026-11-27, fable2_renut_tess_hw): a patch's one control point\n"
+                                   "void main()\n"
+                                   "{\n"
+                                   "    gl_Position = vec4(0.0, 0.0, 0.0, 1.0);\n"
+                                   "}\n";
+  return ShaderFromText(device, kText, uint32_t(DkStage_Vertex), "patch_vs");
+}
+
 #else
 
 std::unique_ptr<plume::RenderShader> CreateGameShader(plume::RenderDevice *, uint64_t) { return nullptr; }
+std::unique_ptr<plume::RenderShader> CreateGameTessEvalShader(plume::RenderDevice *, uint64_t) { return nullptr; }
+std::unique_ptr<plume::RenderShader> CreatePatchVertexShader(plume::RenderDevice *) { return nullptr; }
 void InstallShaderCache() {}
 std::string Report() { return {}; }
 

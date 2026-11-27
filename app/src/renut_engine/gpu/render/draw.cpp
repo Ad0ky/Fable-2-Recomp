@@ -2227,8 +2227,29 @@ const u8 *AddressPtr(u32 address) {
   return GuestPtr<const u8>(address);
 }
 
+// fable2-nx (2026-11-27, the console's GPU profile and measurement cycle at 720p handheld: the terrain's tessellation
+// ~49 ms of a 103 ms frame, its patches drawn as 16 x 16 grids by the vertex shader, every layer): the GPU's tessellator
+// draws the quad patches instead. Each patch is one control point (PATCH_LIST); the pipeline's tessellation stage is the
+// draw's vertex shader made into one (render/pipeline.cpp HwTessStages, banjo_renut_deko3d.cpp
+// CreateGameTessEvalShader), at the level the emulation would draw it (PrepareTessellation), so the points and the
+// values at them are the same. deko3d only; off: the emulated grids, as before.
+REXCVAR_DEFINE_BOOL(fable2_renut_tess_hw, false, "Banjo/Enhancements",
+                    "Fable 2 NX (deko3d): quad patches drawn by the GPU's tessellator (the vertex shader as a "
+                    "tessellation stage) instead of emulated grids; the same points and levels")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+bool HwTessOn() {
+#if defined(PLUME_DEKO3D)
+  static const bool on = IsDeko3D() && REXCVAR_GET(fable2_renut_tess_hw);
+  return on;
+#else
+  return false;
+#endif
+}
+
 plume::RenderPrimitiveTopology Topology(u32 primitive) {
   switch (primitive) {
+  case kQuadPatch:  // fable2-nx (2026-11-27, fable2_renut_tess_hw)
+    return HwTessOn() ? plume::RenderPrimitiveTopology::PATCH_LIST : plume::RenderPrimitiveTopology::TRIANGLE_LIST;
   case kPointList:
     return plume::RenderPrimitiveTopology::POINT_LIST;
   case kLineList:
@@ -5312,6 +5333,9 @@ struct Geometry {
   // Tessellated draws: one instance per patch, the streams per instance.
   u32 instance_count = 1;
   bool per_instance = false;
+  // fable2-nx (2026-11-27, fable2_renut_tess_hw): a quad patch draw the tessellator draws, at this level (0: not one):
+  // vertex_count patches of one control point, one instance.
+  u32 hw_tess_level = 0;
   // banjo-nx (2026-10-26, API-level stage 2): drawn from whole-buffer copies (WholeGeometryLocked): the indices the game's
   // own, drawn from first_index; a non-indexed draw from vertex 0. The streams' copies hold vertex 0 on and are bound
   // from whole_base (the base vertex, or the first vertex of a non-indexed draw), so the host draws with no base vertex
@@ -6011,6 +6035,17 @@ bool PrepareTessellation(const GuestDevice &device, const DrawCall &call, Geomet
   tessellation[0] = triangles ? 1 : 2;
   tessellation[1] = segments;
   tessellation[2] = u32(call.base_vertex);
+  // fable2-nx (2026-11-27, fable2_renut_tess_hw): the tessellator's: the patches as control points (gl_PrimitiveID from
+  // 0, + tessellation[2] in the stage as the instance ID was), kind 4's grid point numbering (the stage's dk_tesVid).
+  g.hw_tess_level = 0;
+  if (!triangles && HwTessOn()) {
+    g.vertex_count = patches;
+    g.instance_count = 1;
+    g.indexed = false;
+    g.hw_tess_level = segments;
+    tessellation[0] = 4;
+    return true;
+  }
   // banjo-nx (banjo_gpu_tess_grid): the same triangles, indexed by grid vertex.
   if (banjo::renut_gpu::TessGridOn()) {
     if (const TessellationGrid *grid = TessellationGridFor(triangles, segments)) {
@@ -13230,6 +13265,10 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     plume::Deko3DCrumbLabel(vs->hash, ps ? ps->hash : 0);  // fable2-nx (2026-11-19, fable2_gpu_crumbs)
 #endif
     ::renut::gpu::census::Scope draw_scope(::renut::gpu::census::kHostDraw);  // blur-nx (2026-11-17)
+#if defined(PLUME_DEKO3D)
+    if (geometry.hw_tess_level)  // fable2-nx (2026-11-27, fable2_renut_tess_hw)
+      plume::Deko3DSetTessLevel(cmd, float(geometry.hw_tess_level));
+#endif
     cmd->drawInstanced(geometry.vertex_count, geometry.instance_count, base_draw ? geometry.whole_base : 0u, 0);
   }
   f.seq = chain.seq;
@@ -16013,6 +16052,10 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   } else {
 #if defined(PLUME_DEKO3D)
     plume::Deko3DCrumbLabel(vs->hash, ps ? ps->hash : 0);  // fable2-nx (2026-11-19, fable2_gpu_crumbs)
+#endif
+#if defined(PLUME_DEKO3D)
+    if (geometry.hw_tess_level)  // fable2-nx (2026-11-27, fable2_renut_tess_hw)
+      plume::Deko3DSetTessLevel(cmd, float(geometry.hw_tess_level));
 #endif
     cmd->drawInstanced(geometry.vertex_count, geometry.instance_count, 0, 0);
   }

@@ -2771,7 +2771,7 @@ namespace plume {
             return true;
         p->pendingEpoch = epoch;
         bool waiting = false;
-        for (int i = 0; i < 3; i++) {
+        for (int i = 0; i < 4; i++) {  // fable2-nx (2026-11-27): 4, the tessellation evaluation stage
             Deko3DVariantRequest &req = p->pending[i];
             const uint64_t key = req.key;
             if (key == 0)
@@ -3344,6 +3344,7 @@ namespace plume {
         case RenderPrimitiveTopology::LINE_STRIP: return DkPrimitive_LineStrip;
         case RenderPrimitiveTopology::TRIANGLE_STRIP: return DkPrimitive_TriangleStrip;
         case RenderPrimitiveTopology::TRIANGLE_FAN: return DkPrimitive_TriangleFan;
+        case RenderPrimitiveTopology::PATCH_LIST: return DkPrimitive_Patches;  // fable2-nx (2026-11-27)
         case RenderPrimitiveTopology::TRIANGLE_LIST:
         default: return DkPrimitive_Triangles;
         }
@@ -3385,24 +3386,27 @@ namespace plume {
         // reading it showed the rest black (Blur's race intro). Ryujinx clips only with what a shader writes, which is why
         // neither it nor the PC ever showed it. A shader that writes no clip distance asks for no clipping: exact.
         {
-            const Deko3DShader *last = static_cast<const Deko3DShader *>(desc.geometryShader ? desc.geometryShader
-                                                                                             : desc.vertexShader);
+            // fable2-nx (2026-11-27): the tessellation evaluation stage, when there is one and no geometry shader
+            const Deko3DShader *last = static_cast<const Deko3DShader *>(
+                desc.geometryShader ? desc.geometryShader : desc.tessEvalShader ? desc.tessEvalShader : desc.vertexShader);
             if (last && !last->usage.writesClipDistance)
                 p->noUserClip = true;
         }
         // banjo-nx (2026-10-21, asyncVariants): the epoch before any of its variants is queued, so one done meanwhile
         // still moves it.
         p->pendingEpoch = asyncEpoch.load(std::memory_order_acquire);
-        const Deko3DShader *stages[3] = {static_cast<const Deko3DShader *>(desc.vertexShader),
+        // fable2-nx (2026-11-27, hardware tessellation): index 3 the tessellation evaluation stage.
+        const Deko3DShader *stages[4] = {static_cast<const Deko3DShader *>(desc.vertexShader),
                                          static_cast<const Deko3DShader *>(desc.geometryShader),
-                                         static_cast<const Deko3DShader *>(desc.pixelShader)};
-        static const DkStage dkStages[3] = {DkStage_Vertex, DkStage_Geometry, DkStage_Fragment};
+                                         static_cast<const Deko3DShader *>(desc.pixelShader),
+                                         static_cast<const Deko3DShader *>(desc.tessEvalShader)};
+        static const DkStage dkStages[4] = {DkStage_Vertex, DkStage_Geometry, DkStage_Fragment, DkStage_TessEval};
         bool ok = stages[0] != nullptr;
         // banjo-nx (2026-10-18, Deko3DOptions::vsOutputs): the vertex shader's constant 905, the locations the pixel
         // shader reads of the ones it writes, when that is not all of them (tools/deko3d_variant_cache.py's stage_spec
         // gives the DKSH cache the same).
         std::vector<RenderSpecConstant> vsSpec;
-        if (g_deko3dOptions.vsOutputs && stages[0] && !stages[1] &&
+        if (g_deko3dOptions.vsOutputs && stages[0] && !stages[1] && !stages[3] &&
             std::find(stages[0]->specIds.begin(), stages[0]->specIds.end(), 905u) != stages[0]->specIds.end()) {
             const uint32_t outs = stages[0]->usage.outputMask;
             const uint32_t mask = (stages[2] ? stages[2]->usage.inputMask : 0u) & outs;
@@ -3414,7 +3418,7 @@ namespace plume {
         // banjo-nx (2026-10-18): the pixel shader's constant 906, its inputs the vertex shader writes as zero (not with a
         // geometry shader, which writes them).
         std::vector<RenderSpecConstant> psSpec;
-        if (g_deko3dOptions.vsOutputs && stages[0] && stages[2] && !stages[1] &&
+        if (g_deko3dOptions.vsOutputs && stages[0] && stages[2] && !stages[1] && !stages[3] &&
             std::find(stages[2]->specIds.begin(), stages[2]->specIds.end(), 906u) != stages[2]->specIds.end()) {
             const uint32_t zero = stages[0]->usage.zeroOutputMask & stages[2]->usage.inputMask;
             if (zero) {
@@ -3422,7 +3426,7 @@ namespace plume {
                 psSpec.push_back(RenderSpecConstant(906, zero));
             }
         }
-        for (int i = 0; i < 3; i++) {
+        for (int i = 0; i < 4; i++) {
             if (!stages[i])
                 continue;
             const bool own = i == 0 && !vsSpec.empty();

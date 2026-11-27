@@ -402,19 +402,21 @@ namespace plume {
         uint32_t stageMask = 0;
         uint32_t shaderCount = 0;
         uint32_t blendCount = 0;
-        const DkShader *shaders[3] = {};  // vertex, geometry, fragment (null when absent)
+        // fable2-nx (2026-11-27, hardware tessellation): a fourth stage, the tessellation evaluation one (index 3, after
+        // the three before, whose indices stay).
+        const DkShader *shaders[4] = {};  // vertex, geometry, fragment, tessellation evaluation (null when absent)
         // banjo-nx (2026-10-19, CPU proposal 13): the shader of each stage (vertex, geometry, fragment; null when
         // absent), so a bind does not ask deko3d, and a hash of each group of the fixed-function state, so a bind
         // after a pipeline of other state sends only the groups that differ (kStateGroups, Deko3DCommandList).
-        const DkShader *stageShaders[3] = {};
+        const DkShader *stageShaders[4] = {};
         uint64_t stateHash = 0; // equal hashes: the same fixed-function state (binds skipped)
         // UBO / SSBO slots each stage reads (vertex, geometry, fragment).
-        uint32_t uboMask[3] = {}, ssboMask[3] = {};
-        uint32_t txqMask[3] = {};  // banjo-nx (2026-10-19): Deko3DShaderUsage::txqMask of each stage
+        uint32_t uboMask[4] = {}, ssboMask[4] = {};
+        uint32_t txqMask[4] = {};  // banjo-nx (2026-10-19): Deko3DShaderUsage::txqMask of each stage
         // banjo-nx (2026-10-27, render thread night): the 64-byte lines of the shared constants that hold its
         // bindings' texture and sampler words (bindTextures reads only those).
         uint32_t texLines = 0;
-        std::vector<Deko3DShaderUsage::TexBinding> texBindings[3];
+        std::vector<Deko3DShaderUsage::TexBinding> texBindings[4];
         uint64_t groupHash[9] = {};
         // The bulk: read when the state groups differ from what is bound.
         DkRasterizerState rasterizer{};
@@ -436,7 +438,7 @@ namespace plume {
         // shared text and its defines; not the shader object, which Renut's prebuild workers destroy when a batch is
         // done); 'provisional' while any stage waits, and the device's async epoch it was last refreshed at
         // (Deko3DRefreshPipeline, which also queues a request the queue had no room for).
-        Deko3DVariantRequest pending[3];
+        Deko3DVariantRequest pending[4];
         uint64_t pendingEpoch = 0;
     };
 
@@ -518,7 +520,12 @@ namespace plume {
         uint64_t boundStateHash = 0;
         // banjo-nx (2026-10-28, per-draw night): kDeko3DShadersUnknown until the list's first bind (which binds every
         // stage); then the shaders bound per stage, so that a bind rebinds only the stages that changed.
-        const DkShader *boundShaders[3] = {kDeko3DShadersUnknown, kDeko3DShadersUnknown, kDeko3DShadersUnknown};
+        const DkShader *boundShaders[4] = {kDeko3DShadersUnknown, kDeko3DShadersUnknown, kDeko3DShadersUnknown,
+                                           kDeko3DShadersUnknown};
+        // fable2-nx (2026-11-27, hardware tessellation): Deko3DSetTessLevel's level for the next patch draw, and what
+        // the command buffer has (patch size 1 and the default levels; -1: not set in it).
+        float nextTessLevel = 0.0f;
+        float boundTessLevel = -1.0f;
         // banjo-nx (2026-10-19): the groups of fixed-function state as last bound (Deko3DGraphicsPipeline::groupHash;
         // 0: unknown). The dynamic depth bias and stencil reference make theirs unknown.
         uint64_t boundGroups[9] = {};
@@ -560,8 +567,8 @@ namespace plume {
         bool depthDirty = false;
         // Bound textures: the handles last bound per graphics stage, and the buffer the shared constants were last
         // found in (GPU range and CPU address).
-        DkResHandle boundTex[3][32]{};
-        uint32_t boundTexCount[3] = {};
+        DkResHandle boundTex[4][32]{};
+        uint32_t boundTexCount[4] = {};
         // banjo-nx (2026-10-27, render thread night): bindTextures' last whole run (its pipeline, descriptor epoch, image
         // set and shared uniform buffer) and the shared constant lines the renderer wrote since (Deko3DSharedLinesWritten);
         // with the same of all four and none of the pipeline's lines written, its run would bind and push nothing.
@@ -1035,6 +1042,9 @@ namespace plume {
     // sasrt-nx (2026-11-08, sasrt_gpu_export_list_topology; the fourth GPU round): the next draw recorded with this
     // DkPrimitive instead of its pipeline's (with the rasterizer off: only which vertices the vertex shader runs for).
     void Deko3DSetNextPrimitive(RenderCommandList *commandList, uint32_t primitive);
+    // fable2-nx (2026-11-27, hardware tessellation): the outer and inner levels of the next PATCH_LIST draw (no control
+    // stage: the tessellator's default levels), with a patch size of 1.
+    void Deko3DSetTessLevel(RenderCommandList *commandList, float level);
     // sasrt-nx (2026-11-08, sasrt_gpu_convert_lead_wait): the list's buffer barriers so far (Deko3DCommandList::bufferWaits).
     uint64_t Deko3DBufferWaits(const RenderCommandList *commandList);
     // sasrt-nx (2026-11-08, Deko3DOptions::trackedImageInvalidate): the texture-cache drop epoch (plume_deko3d_commands.cpp).

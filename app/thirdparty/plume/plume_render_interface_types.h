@@ -215,7 +215,10 @@ namespace plume {
         LINE_STRIP,
         TRIANGLE_LIST,
         TRIANGLE_STRIP,
-        TRIANGLE_FAN
+        TRIANGLE_FAN,
+        // fable2-nx (2026-11-27, hardware tessellation; deko3d only): patches of one control point each, drawn with
+        // RenderGraphicsPipelineDesc::tessEvalShader and the levels of Deko3DSetTessLevel.
+        PATCH_LIST
     };
 
     enum class RenderCullMode {
@@ -1328,6 +1331,8 @@ namespace plume {
         const RenderShader *vertexShader = nullptr;
         const RenderShader *geometryShader = nullptr;
         const RenderShader *pixelShader = nullptr;
+        // fable2-nx (2026-11-27, hardware tessellation; deko3d only): the tessellation evaluation stage (PATCH_LIST).
+        const RenderShader *tessEvalShader = nullptr;
         RenderComparisonFunction depthFunction = RenderComparisonFunction::NEVER;
         bool depthClipEnabled = false;
         int32_t depthBias = 0;
