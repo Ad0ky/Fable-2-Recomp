@@ -967,6 +967,14 @@ static std::unique_ptr<plume::RenderShader> ShaderFromText(plume::RenderDevice *
   return shader;
 }
 
+// fable2-nx (2026-11-27, the first console run with fable2_renut_tess_hw: the near terrain gone, the fog's colour where it
+// was (cyan bands under the lookout, bright lines between the planks), the distant terrain, which is not tessellated,
+// right): the triangles faced away and were culled. The winding the stage asks the tessellator for, cw by default now.
+REXCVAR_DEFINE_BOOL(fable2_renut_tess_hw_cw, true, "Banjo/Enhancements",
+                    "Fable 2 NX (fable2_renut_tess_hw): the tessellator's triangles clockwise (true) or counter-"
+                    "clockwise (false) in the patch's (u, v)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
 static void ReplaceAll(std::string &text, const std::string &from, const std::string &to) {
   for (size_t at = text.find(from); at != std::string::npos; at = text.find(from, at + to.size()))
     text.replace(at, from.size(), to);
@@ -987,7 +995,8 @@ std::unique_ptr<plume::RenderShader> CreateGameTessEvalShader(plume::RenderDevic
   ReplaceAll(text, "gl_InstanceID", "gl_PrimitiveID");
   ReplaceAll(text, "gl_VertexID", "dk_tesVid()");
   const size_t at = text.find("\nvoid main()");
-  text.insert(at, "\nlayout(quads, equal_spacing, ccw) in;\n"
+  static const bool cw = REXCVAR_GET(fable2_renut_tess_hw_cw);
+  text.insert(at, std::string(cw ? "\nlayout(quads, equal_spacing, cw) in;\n" : "\nlayout(quads, equal_spacing, ccw) in;\n") +
                   "// fable2-nx (2026-11-27, fable2_renut_tess_hw): the emulated grid's point (kind 4) of this one\n"
                   "int dk_tesVid()\n"
                   "{\n"
