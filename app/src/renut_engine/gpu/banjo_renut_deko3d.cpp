@@ -967,10 +967,9 @@ static std::unique_ptr<plume::RenderShader> ShaderFromText(plume::RenderDevice *
   return shader;
 }
 
-// fable2-nx (2026-11-27, the first console run with fable2_renut_tess_hw: the near terrain gone, the fog's colour where it
-// was (cyan bands under the lookout, bright lines between the planks), the distant terrain, which is not tessellated,
-// right): the triangles faced away and were culled. The winding the stage asks the tessellator for, cw by default now.
-REXCVAR_DEFINE_BOOL(fable2_renut_tess_hw_cw, true, "Banjo/Enhancements",
+// fable2-nx (2026-11-27): the winding the stage asks the tessellator for. The first console run drew the ground with
+// counter-clockwise (the emulated grid's), so that stays the default; this only turns it round.
+REXCVAR_DEFINE_BOOL(fable2_renut_tess_hw_cw, false, "Banjo/Enhancements",
                     "Fable 2 NX (fable2_renut_tess_hw): the tessellator's triangles clockwise (true) or counter-"
                     "clockwise (false) in the patch's (u, v)")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
@@ -992,11 +991,15 @@ std::unique_ptr<plume::RenderShader> CreateGameTessEvalShader(plume::RenderDevic
     REXLOG_ERROR("[tess-hw] vertex shader {:016X}: no patch prologue to make a tessellation stage from", vs_hash);
     return nullptr;
   }
-  ReplaceAll(text, "gl_InstanceID", "gl_PrimitiveID");
+  // fable2-nx (2026-11-27, the first console run: the lake, 36 patches in one draw, gone and the ground under it lit in
+  // its place, while the one-patch draws were right): without a control stage the evaluation stage's gl_PrimitiveID is
+  // not the patch on this GPU. The patches' vertex stage passes its vertex index (the patch: the draw starts at 0).
+  ReplaceAll(text, "gl_InstanceID", "int(dk_patch[0])");
   ReplaceAll(text, "gl_VertexID", "dk_tesVid()");
   const size_t at = text.find("\nvoid main()");
   static const bool cw = REXCVAR_GET(fable2_renut_tess_hw_cw);
   text.insert(at, std::string(cw ? "\nlayout(quads, equal_spacing, cw) in;\n" : "\nlayout(quads, equal_spacing, ccw) in;\n") +
+                  "layout(location = 30) in float dk_patch[];\n" +
                   "// fable2-nx (2026-11-27, fable2_renut_tess_hw): the emulated grid's point (kind 4) of this one\n"
                   "int dk_tesVid()\n"
                   "{\n"
@@ -1017,8 +1020,10 @@ std::unique_ptr<plume::RenderShader> CreatePatchVertexShader(plume::RenderDevice
     return nullptr;
   static const std::string kText = "#version 460\n"
                                    "// fable2-nx (2026-11-27, fable2_renut_tess_hw): a patch's one control point\n"
+                                   "layout(location = 30) out float dk_patch;\n"
                                    "void main()\n"
                                    "{\n"
+                                   "    dk_patch = float(gl_VertexID);\n"
                                    "    gl_Position = vec4(0.0, 0.0, 0.0, 1.0);\n"
                                    "}\n";
   return ShaderFromText(device, kText, uint32_t(DkStage_Vertex), "patch_vs");
