@@ -750,8 +750,16 @@ void LatchResolutionScaleLocked() {
 #else
     const int32_t configured = docked ? heights.docked : heights.handheld;
 #endif
-    const int32_t chosen = count ? g_dynamic_steps[mode][std::clamp(g_dynamic_step.load(), 0, count - 1)] : configured;
+    int32_t chosen = count ? g_dynamic_steps[mode][std::clamp(g_dynamic_step.load(), 0, count - 1)] : configured;
 #if defined(PLUME_DEKO3D)
+    if (const int32_t cycle_height = diag_cycle::Height())  // fable2-nx (2026-11-27): fable2_diag_cycle
+      chosen = rounded(cycle_height);
+    // fable2-nx (2026-11-27): a new phase of fable2_diag_cycle: the bound sets (samplers' LOD bias) made again
+    static uint32_t cycle_generation = 0;
+    if (const uint32_t g = diag_cycle::Generation(); g != cycle_generation) {
+      cycle_generation = g;
+      ++g_texture_epoch;
+    }
     render_scale = CodeForHeightLocked(chosen);  // banjo-nx (2026-10-28, night_gpu5): the steps take turns on codes 4 and 6
 #else
     render_scale = chosen == 720    ? RenderScale{}
@@ -956,6 +964,7 @@ REXCVAR_DEFINE_BOOL(sasrt_dynamic_up_memory, true, "SASRT/Graphics",
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 void NoteGpuFrameForDynamicResolution(double gpu_ms) {
+  diag_cycle::NoteGpuFrame(gpu_ms);  // fable2-nx (2026-11-27): fable2_diag_cycle
   const int mode = g_dynamic_docked ? 1 : 0;
   const int count = g_dynamic_active.load(std::memory_order_relaxed);  // rr6-nx (2026-11-22): 0 while its switch is off
   if (count < 2 || gpu_ms <= 0.0)
@@ -2101,3 +2110,193 @@ const HostSurface *MarkerSurfaceForSlotLocked(uint32_t slot) {
 }
 
 } // namespace renut::gpu
+
+// fable2-nx (2026-11-27, the 720p handheld measurements; the user: "change between tests every 30s ... all tests in one
+// go"): fable2_diag_cycle. After fable2_diag_cycle_start_s, the phases below take turns, fable2_diag_cycle_phase_s
+// each, fable2_diag_cycle_rounds times over; the first fable2_diag_cycle_settle_s of a phase are not counted (its
+// targets, samplers and pipelines made). Each phase's GPU time a frame (the render thread's measure, as the frame
+// pacing's) is logged at its end and all of them in a table at the end ("[cycle]" lines). Measurements, not pictures:
+// R4 blurs, R5 leaves the transparent materials out, R6 flattens the tessellated terrain, R7 drops the shadow maps.
+REXCVAR_DEFINE_BOOL(fable2_diag_cycle, false, "Banjo/Diagnostics",
+                    "Diagnostic: the 720p measurement cycle (R1 720p, R2 540p, R3 360p, R4 LOD bias +8, R5 no "
+                    "transparents, R6 tessellation 1, R7 no shadow-map shaders), [cycle] lines in the log")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_INT32(fable2_diag_cycle_start_s, 120, "Banjo/Diagnostics",
+                     "fable2_diag_cycle: seconds after the first GPU frame before the first phase (be in place by then)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_INT32(fable2_diag_cycle_phase_s, 30, "Banjo/Diagnostics", "fable2_diag_cycle: seconds a phase")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_INT32(fable2_diag_cycle_settle_s, 8, "Banjo/Diagnostics",
+                     "fable2_diag_cycle: the first seconds of a phase, not counted")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_INT32(fable2_diag_cycle_rounds, 2, "Banjo/Diagnostics", "fable2_diag_cycle: times through the phases")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_STRING(fable2_diag_cycle_skip_transparent,
+                      "5FEF6617AAC02333,189401DAD2AC5DD4,81B999B2D4B08A8D,EC29A519E1C9A3C5,B299E6DC6CB7E57B,"
+                      "E0A66F30B0436707,E33859F02459888C,E40A41D20C04AE41,338B8AB7891DDC44",
+                      "Banjo/Diagnostics", "fable2_diag_cycle R5: the pixel shaders left out (hex, comma separated)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_STRING(fable2_diag_cycle_skip_shadow, "B72AB2DFF9BA27CA,D6F02D0B953DB82E,C3620F8CC5992DF0",
+                      "Banjo/Diagnostics", "fable2_diag_cycle R7: the pixel shaders left out (hex, comma separated)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
+namespace renut::gpu::diag_cycle {
+namespace {
+struct Phase {
+  const char *name;
+  int32_t height;
+  float lod_bias;
+  uint32_t skip;  // 1: fable2_diag_cycle_skip_transparent, 2: fable2_diag_cycle_skip_shadow
+  int32_t tess;
+};
+constexpr Phase kPhases[] = {
+    {"R1 720p", 720, 0.0f, 0, 0},
+    {"R2 540p", 540, 0.0f, 0, 0},
+    {"R3 360p", 360, 0.0f, 0, 0},
+    {"R4 720p, textures from tiny mips (LOD bias +8)", 720, 8.0f, 0, 0},
+    {"R5 720p, no transparent materials", 720, 0.0f, 1, 0},
+    {"R6 720p, tessellation at 1 segment", 720, 0.0f, 0, 1},
+    {"R7 720p, no shadow-map pixel shaders", 720, 0.0f, 2, 0},
+};
+constexpr int kCount = int(sizeof(kPhases) / sizeof(kPhases[0]));
+std::atomic<int> g_phase{-1};
+std::atomic<uint32_t> g_generation{0};
+struct Acc {
+  double gpu = 0.0, render = 0.0, cpu = 0.0, seconds = 0.0;
+  double gpu_min = 1e30, gpu_max = 0.0;
+  uint64_t frames = 0;
+};
+constexpr int kMaxRounds = 8;
+Acc g_acc[kMaxRounds][kCount];
+
+std::vector<uint64_t> ParseList(const std::string &text) {
+  std::vector<uint64_t> v;
+  size_t at = 0;
+  while (at < text.size()) {
+    size_t end = text.find(',', at);
+    if (end == std::string::npos)
+      end = text.size();
+    const std::string item = text.substr(at, end - at);
+    if (item.find_first_not_of(" \t") != std::string::npos)
+      v.push_back(std::stoull(item, nullptr, 16));
+    at = end + 1;
+  }
+  return v;
+}
+
+void LogPhase(int round, int p) {
+  const Acc &a = g_acc[round][p];
+  if (!a.frames)
+    return;
+  RGPU_INFO("[cycle] round {} {}: GPU {:.2f} ms a frame (min {:.2f}, max {:.2f}), render thread {:.2f} ms, CPU side "
+            "{:.2f} ms, {:.1f} GPU frames a second ({} frames over {:.1f} s)", round + 1, kPhases[p].name,
+            a.gpu / double(a.frames), a.gpu_min, a.gpu_max, a.render / double(a.frames), a.cpu / double(a.frames),
+            a.seconds > 0.0 ? double(a.frames) / a.seconds : 0.0, a.frames, a.seconds);
+}
+
+void Report(int rounds) {
+  RGPU_INFO("[cycle] the table (GPU ms a frame; each round, then the mean of the rounds):");
+  for (int p = 0; p < kCount; ++p) {
+    std::string row;
+    double sum = 0.0;
+    uint64_t frames = 0;
+    for (int r = 0; r < rounds; ++r) {
+      const Acc &a = g_acc[r][p];
+      row += a.frames ? fmt::format(" {:7.2f}", a.gpu / double(a.frames)) : std::string("       -");
+      sum += a.gpu;
+      frames += a.frames;
+    }
+    RGPU_INFO("[cycle] {:<50} |{} | mean {:7.2f}", kPhases[p].name, row, frames ? sum / double(frames) : 0.0);
+  }
+}
+}  // namespace
+
+int32_t Height() {
+  const int p = g_phase.load(std::memory_order_relaxed);
+  return p < 0 ? 0 : kPhases[p].height;
+}
+float LodBias() {
+  const int p = g_phase.load(std::memory_order_relaxed);
+  return p < 0 ? 0.0f : kPhases[p].lod_bias;
+}
+int32_t TessSegments() {
+  const int p = g_phase.load(std::memory_order_relaxed);
+  return p < 0 ? 0 : kPhases[p].tess;
+}
+uint32_t Generation() { return g_generation.load(std::memory_order_relaxed); }
+bool SkipPs(uint64_t hash) {
+  const int p = g_phase.load(std::memory_order_relaxed);
+  if (p < 0 || !kPhases[p].skip)
+    return false;
+  static const std::vector<uint64_t> lists[2] = {ParseList(REXCVAR_GET(fable2_diag_cycle_skip_transparent)),
+                                                 ParseList(REXCVAR_GET(fable2_diag_cycle_skip_shadow))};
+  for (const uint64_t h : lists[kPhases[p].skip - 1])
+    if (h == hash)
+      return true;
+  return false;
+}
+
+// The render thread, once a frame (NoteGpuFrameForDynamicResolution).
+void NoteGpuFrame(double gpu_ms) {
+  static const bool on = REXCVAR_GET(fable2_diag_cycle);
+  if (!on)
+    return;
+  static const double start_s = double(std::max(0, int(REXCVAR_GET(fable2_diag_cycle_start_s))));
+  static const double phase_s = double(std::max(5, int(REXCVAR_GET(fable2_diag_cycle_phase_s))));
+  static const double settle_s =
+      std::min(phase_s - 2.0, double(std::max(0, int(REXCVAR_GET(fable2_diag_cycle_settle_s)))));
+  static const int rounds = std::clamp(int(REXCVAR_GET(fable2_diag_cycle_rounds)), 1, kMaxRounds);
+  static const auto t0 = std::chrono::steady_clock::now();
+  static int state = 0;  // 0 waiting, 1 running, 2 done
+  static bool warned = false;
+  static int last_index = -1;
+  static auto last_frame = t0;
+  const auto now = std::chrono::steady_clock::now();
+  const double t = std::chrono::duration<double>(now - t0).count();
+  const double dt = std::chrono::duration<double>(now - last_frame).count();
+  last_frame = now;
+  if (state == 2)
+    return;
+  if (state == 0) {
+    if (!warned && t >= start_s - 10.0) {
+      warned = true;
+      RGPU_INFO("[cycle] starts in {:.0f} s: {} phases of {:.0f} s, {} rounds ({:.0f} s in all); keep the view still",
+                std::max(0.0, start_s - t), kCount, phase_s, rounds, double(kCount * rounds) * phase_s);
+    }
+    if (t < start_s)
+      return;
+    state = 1;
+  }
+  const double rt = t - start_s;
+  const int index = int(rt / phase_s);
+  if (index != last_index) {
+    if (last_index >= 0)
+      LogPhase(last_index / kCount, last_index % kCount);
+    last_index = index;
+    if (index >= kCount * rounds) {
+      state = 2;
+      g_phase.store(-1, std::memory_order_relaxed);
+      g_generation.fetch_add(1, std::memory_order_relaxed);
+      Report(rounds);
+      RGPU_INFO("[cycle] done: back to the normal settings");
+      return;
+    }
+    g_phase.store(index % kCount, std::memory_order_relaxed);
+    g_generation.fetch_add(1, std::memory_order_relaxed);
+    RGPU_INFO("[cycle] round {}/{}, phase {}: {}", index / kCount + 1, rounds, index % kCount + 1,
+              kPhases[index % kCount].name);
+    return;
+  }
+  if (rt - double(index) * phase_s < settle_s || gpu_ms <= 0.0)
+    return;
+  Acc &a = g_acc[index / kCount][index % kCount];
+  const frame_stats::Snapshot fs = frame_stats::Get();
+  a.gpu += gpu_ms;
+  a.gpu_min = std::min(a.gpu_min, gpu_ms);
+  a.gpu_max = std::max(a.gpu_max, gpu_ms);
+  a.render += fs.render_thread_known ? fs.render_thread_ms : 0.0;
+  a.cpu += fs.cpu_ms;
+  a.seconds += dt;
+  ++a.frames;
+}
+}  // namespace renut::gpu::diag_cycle

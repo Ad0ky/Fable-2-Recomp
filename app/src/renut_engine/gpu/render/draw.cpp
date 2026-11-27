@@ -166,7 +166,7 @@ bool DiagSkipPs(uint64_t h) {
   for (const uint64_t x : list)
     if (x == h)
       return true;
-  return false;
+  return ::renut::gpu::diag_cycle::SkipPs(h);  // fable2-nx (2026-11-27): fable2_diag_cycle's R5 and R7
 }
 }  // namespace
 
@@ -5973,7 +5973,9 @@ bool PrepareTessellation(const GuestDevice &device, const DrawCall &call, Geomet
   u32 segments = std::clamp(u32(std::ceil(level)), 1u, 64u);
   // fable2-nx (2026-11-15, the 4-second frames once its tessellated draws were hooked): a cap on the segments per edge
   // (fable2_renut_tess_max_segments; 64 = the hardware's, as before).
-  segments = std::min(segments, u32(std::clamp(REXCVAR_GET(fable2_renut_tess_max_segments), 1, 64)));
+  // fable2-nx (2026-11-27): fable2_diag_cycle's R6 in place of the setting while it runs
+  const int32_t cycle_segments = ::renut::gpu::diag_cycle::TessSegments();
+  segments = std::min(segments, u32(std::clamp(cycle_segments ? cycle_segments : int32_t(REXCVAR_GET(fable2_renut_tess_max_segments)), 1, 64)));
   {
     static const u32 small_px = u32(std::max(REXCVAR_GET(fable2_renut_tess_small_target_px), 0));
     static const u32 small_segments = u32(std::clamp(REXCVAR_GET(fable2_renut_tess_small_target_segments), 1, 64));

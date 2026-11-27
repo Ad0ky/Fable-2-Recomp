@@ -171,6 +171,17 @@ void LatchResolutionScaleLocked();
 // banjo-nx (2026-10-28, GPU block, banjo_renut_dynamic_height_handheld): a frame's GPU time (render thread), which
 // decides the handheld height the next LatchResolutionScaleLocked takes.
 void NoteGpuFrameForDynamicResolution(double gpu_ms);
+// fable2-nx (2026-11-27, the 720p handheld measurements): fable2_diag_cycle, a measurement cycle that changes one thing
+// every fable2_diag_cycle_phase_s seconds (3D height, textures' LOD bias, draws left out, tessellation) and reports
+// each phase's GPU time a frame (render/surfaces.cpp). The answers below are the current phase's (none: 0 / false).
+namespace diag_cycle {
+int32_t Height();
+float LodBias();
+bool SkipPs(uint64_t pixel_shader_hash);
+int32_t TessSegments();
+uint32_t Generation();
+void NoteGpuFrame(double gpu_ms);  // the render thread, once a frame
+}  // namespace diag_cycle
 
 // banjo-nx (2026-10-21, internal resolution, the user's request: banjo_renut_render_height_handheld / _docked): on
 // deko3d the 3D image is drawn at the internal resolution (ResolutionScale: 648p handheld, 900p docked with the tomls'

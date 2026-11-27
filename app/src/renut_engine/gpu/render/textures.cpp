@@ -2865,6 +2865,7 @@ uint32_t SamplerSlotLocked(const TextureFetch &fetch, RenderScale lod_scale) {
     // sasrt-nx (2026-11-11, port 75; its formats batch, row 38: renut_float32_point_filter): the format is not in the
     // words
     bool f32_point = false;
+    float cycle_bias = 0.0f;  // fable2-nx (2026-11-27): fable2_diag_cycle's LOD bias
     uint32_t slot = 0;
   };
   static Memo memo[256];
@@ -2874,8 +2875,10 @@ uint32_t SamplerSlotLocked(const TextureFetch &fetch, RenderScale lod_scale) {
   const bool f32_point = banjo::renut_gpu::Float32PointFilterOn() && IsFloat32TextureFormat(fetch.Format());
   Memo &entry = memo[(words[0] * 0x9E3779B1u ^ words[1] * 0x85EBCA6Bu ^ words[2] * 0xC2B2AE35u ^
                       words[3] ^ lod_scale.code * 0x27D4EB2Fu ^ (f32_point ? 0x5BD1E995u : 0u)) >> 24];
+  const float cycle_bias = ::renut::gpu::diag_cycle::LodBias();  // fable2-nx (2026-11-27)
   if (entry.valid && entry.lod_scale == lod_scale && entry.min_anisotropy == min_anisotropy &&
-      entry.f32_point == f32_point && std::memcmp(entry.words, words, sizeof(words)) == 0)
+      entry.f32_point == f32_point && entry.cycle_bias == cycle_bias &&
+      std::memcmp(entry.words, words, sizeof(words)) == 0)
     return entry.slot;
   const uint32_t slot = SamplerSlotUncached(fetch, lod_scale);
   entry.valid = true;
@@ -2883,6 +2886,7 @@ uint32_t SamplerSlotLocked(const TextureFetch &fetch, RenderScale lod_scale) {
   entry.lod_scale = lod_scale;
   entry.min_anisotropy = min_anisotropy;
   entry.f32_point = f32_point;  // sasrt-nx (2026-11-11, port 75; its formats batch, row 38)
+  entry.cycle_bias = cycle_bias;
   entry.slot = slot;
   return slot;
 }
@@ -2975,6 +2979,8 @@ uint32_t SamplerSlotUncached(const TextureFetch &fetch, RenderScale lod_scale) {
   static const float diag_lod_bias = float(REXCVAR_GET(fable2_diag_tex_lod_bias));
   if (diag_lod_bias != 0.0f) [[unlikely]]
     desc.mipLODBias += diag_lod_bias;
+  const float cycle_bias = ::renut::gpu::diag_cycle::LodBias();  // fable2-nx (2026-11-27): fable2_diag_cycle's R4
+  desc.mipLODBias += cycle_bias;
   // A resolve destination with host levels (HostTexture::extra_levels) has
   // the guest's one level: a filtered fetch reaches the host level whose
   // texel is the guest's, blending between them; a point fetch stays at the
@@ -3007,7 +3013,7 @@ uint32_t SamplerSlotUncached(const TextureFetch &fetch, RenderScale lod_scale) {
                  uint64_t(desc.maxAnisotropy) << 18 | uint64_t(fetch.MinMipLevel()) << 24 |
                  uint64_t(fetch.MaxMipLevel()) << 28 | uint64_t(fetch.MipFilter()) << 32 |
                  uint64_t(uint32_t(fetch.LodBias()) & 0x3FF) << 34 | uint64_t(desc.borderColor) << 44 |
-                 uint64_t(lod_scale.code) << 48;
+                 uint64_t(lod_scale.code) << 48 | uint64_t(uint32_t(cycle_bias) & 15u) << 56;
   auto it = g_samplers.find(key);
   if (it != g_samplers.end())
     return it->second;
