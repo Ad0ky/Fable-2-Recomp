@@ -2251,9 +2251,41 @@ REXCVAR_DEFINE_STRING(fable2_renut_tess_hw_vs, "", "Banjo/Diagnostics",
                       "Fable 2 NX (fable2_renut_tess_hw): only these vertex shaders' quad patches (hex, comma "
                       "separated) by the tessellator; empty: all")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-bool HwTessFor(uint64_t vs_hash) {
+// fable2-nx (2026-11-28, the user: "do a automatic switch between the 3 in one run"): fable2_renut_tess_hw_vs = "cycle":
+// every fable2_renut_tess_hw_cycle_s seconds the next of: none (the emulated grids, the reference), the base terrain's
+// shader alone, the detail layers', the water's, all three. Each change is logged ("[tess-hw] cycle").
+REXCVAR_DEFINE_INT32(fable2_renut_tess_hw_cycle_s, 20, "Banjo/Diagnostics",
+                     "fable2_renut_tess_hw_vs = \"cycle\": seconds each step")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// latch: the draw's PrepareTessellation (the step read from the clock then); MakeKey after it takes the same step.
+bool HwTessFor(uint64_t vs_hash, bool latch = false) {
   if (!HwTessOn())
     return false;
+  static const bool cycle = REXCVAR_GET(fable2_renut_tess_hw_vs) == "cycle";
+  if (cycle) {
+    struct Step {
+      const char *name;
+      uint64_t hash;  // 0: none; 1: all
+    };
+    static constexpr Step kSteps[] = {{"none (emulated grids, the reference)", 0},
+                                      {"base terrain FFDBABD9EAA1C48C", 0xFFDBABD9EAA1C48Cull},
+                                      {"detail layers 49EF4B034B81A132", 0x49EF4B034B81A132ull},
+                                      {"water 99CA2688A4A2C8F8", 0x99CA2688A4A2C8F8ull},
+                                      {"all three", 1}};
+    static const auto t0 = std::chrono::steady_clock::now();
+    static const int64_t period = std::max<int64_t>(5, REXCVAR_GET(fable2_renut_tess_hw_cycle_s));
+    static int step = 0;
+    if (latch) {
+      const int64_t s = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - t0).count();
+      step = int((s / period) % int64_t(std::size(kSteps)));
+    }
+    static int logged = -1;
+    if (step != logged) {
+      logged = step;
+      RGPU_INFO("[tess-hw] cycle: step {} for {} s: {}", step + 1, period, kSteps[step].name);
+    }
+    return kSteps[step].hash == 1 || (kSteps[step].hash != 0 && kSteps[step].hash == vs_hash);
+  }
   static const std::vector<uint64_t> list = [] {
     std::vector<uint64_t> v;
     const std::string text = REXCVAR_GET(fable2_renut_tess_hw_vs);
@@ -6065,7 +6097,7 @@ bool PrepareTessellation(const GuestDevice &device, const DrawCall &call, Geomet
   // fable2-nx (2026-11-27, fable2_renut_tess_hw): the tessellator's: the patches as control points (gl_PrimitiveID from
   // 0, + tessellation[2] in the stage as the instance ID was), kind 4's grid point numbering (the stage's dk_tesVid).
   g.hw_tess_level = 0;
-  if (!triangles && HwTessFor(g_tess_vs_hash)) {
+  if (!triangles && HwTessFor(g_tess_vs_hash, true)) {
     g.vertex_count = patches;
     g.instance_count = 1;
     g.indexed = false;
@@ -12500,7 +12532,7 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
       ab != 178) {
     const ShaderCacheEntry *const guess_ps = depth_only ? nullptr : (device_ps ? device_ps->entry : nullptr);
     const u32 guess_misc = call.primitive | u32(geometry.per_instance) << 8 | f.alpha_test_func << 9 |
-                           u32(ab) << 16;
+                           u32(ab) << 16 | u32(geometry.hw_tess_level != 0) << 30;  // fable2-nx (2026-11-28)
     const FastPipeline &c = g_fast_pipelines[FastPipelineIndex(f.rs_epoch, vs->entry, guess_ps,
                                                                declaration->layout_hash, guess_misc)];
     __builtin_prefetch(&c);
@@ -12946,7 +12978,9 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
                  : pk_targets && SameBytes<80>(f.rs, pk->rs) ? pk->rs_epoch
                                                                   : RenderStateIdLocked(f.rs, targets);
   const uint64_t prebuild_epoch = PrebuildEpochLocked();
-  const u32 misc = call.primitive | u32(geometry.per_instance) << 8 | alpha_test_func << 9 | u32(ab_off) << 16;
+  // fable2-nx (2026-11-28): bit 30 the tessellator's draws (fable2_renut_tess_hw_vs may switch a shader during the run)
+  const u32 misc = call.primitive | u32(geometry.per_instance) << 8 | alpha_test_func << 9 | u32(ab_off) << 16 |
+                   u32(geometry.hw_tess_level != 0) << 30;
   const ShaderCacheEntry *const ps_entry = ps ? ps->entry : nullptr;
   // banjo-nx (2026-11-21, A/B 172): the spec answers kept (SpecKeep) or made.
   SpecKeep &sk = g_spec_keep;
@@ -15680,7 +15714,9 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
                 reuse.layout_hash == declaration->layout_hash && reuse.primitive == call.primitive &&
                 reuse.per_instance == geometry.per_instance && reuse.alpha_test_func == sc.alpha_test_func &&
                 reuse.color_count == targets.color_count && reuse.depth == targets.depth &&
-                reuse.surface_epoch == surface_epoch && reuse.ab_off == ab_off;
+                reuse.surface_epoch == surface_epoch && reuse.ab_off == ab_off &&
+                // fable2-nx (2026-11-28): the tessellator's draws or not (fable2_renut_tess_hw_vs switches during a run)
+                (reuse.key.topology == plume::RenderPrimitiveTopology::PATCH_LIST) == (geometry.hw_tess_level != 0);
   for (u32 i = 0; reused && i < targets.color_count; ++i)
     reused = reuse.colors[i] == targets.colors[i];
   const FetchSpec fetch_spec = FetchSpecWords(sc, *vs, geometry.per_instance, ab_off);  // banjo-nx (banjo_gpu_fetch_spec)
