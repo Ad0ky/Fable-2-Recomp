@@ -2245,11 +2245,38 @@ bool HwTessOn() {
   return false;
 #endif
 }
+// fable2-nx (2026-11-28, the second console run: a flat water-like sheet over the ground; which shader is it): the vertex
+// shaders (hex hashes, comma separated) whose quad patches the tessellator draws; empty: all of them.
+REXCVAR_DEFINE_STRING(fable2_renut_tess_hw_vs, "", "Banjo/Diagnostics",
+                      "Fable 2 NX (fable2_renut_tess_hw): only these vertex shaders' quad patches (hex, comma "
+                      "separated) by the tessellator; empty: all")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+bool HwTessFor(uint64_t vs_hash) {
+  if (!HwTessOn())
+    return false;
+  static const std::vector<uint64_t> list = [] {
+    std::vector<uint64_t> v;
+    const std::string text = REXCVAR_GET(fable2_renut_tess_hw_vs);
+    size_t at = 0;
+    while (at < text.size()) {
+      size_t end = text.find(',', at);
+      if (end == std::string::npos)
+        end = text.size();
+      const std::string item = text.substr(at, end - at);
+      if (item.find_first_not_of(" \t") != std::string::npos)
+        v.push_back(std::stoull(item, nullptr, 16));
+      at = end + 1;
+    }
+    return v;
+  }();
+  if (list.empty())
+    return true;
+  return std::find(list.begin(), list.end(), vs_hash) != list.end();
+}
+uint64_t g_tess_vs_hash = 0;  // the draw's vertex shader (set before PrepareTessellation)
 
 plume::RenderPrimitiveTopology Topology(u32 primitive) {
   switch (primitive) {
-  case kQuadPatch:  // fable2-nx (2026-11-27, fable2_renut_tess_hw)
-    return HwTessOn() ? plume::RenderPrimitiveTopology::PATCH_LIST : plume::RenderPrimitiveTopology::TRIANGLE_LIST;
   case kPointList:
     return plume::RenderPrimitiveTopology::POINT_LIST;
   case kLineList:
@@ -6038,7 +6065,7 @@ bool PrepareTessellation(const GuestDevice &device, const DrawCall &call, Geomet
   // fable2-nx (2026-11-27, fable2_renut_tess_hw): the tessellator's: the patches as control points (gl_PrimitiveID from
   // 0, + tessellation[2] in the stage as the instance ID was), kind 4's grid point numbering (the stage's dk_tesVid).
   g.hw_tess_level = 0;
-  if (!triangles && HwTessOn()) {
+  if (!triangles && HwTessFor(g_tess_vs_hash)) {
     g.vertex_count = patches;
     g.instance_count = 1;
     g.indexed = false;
@@ -8535,7 +8562,9 @@ PipelineKey MakeKey(const GuestDevice &device, const ShaderRecord *vs, const Sha
   key.vertex_shader = vs->entry;
   key.pixel_shader = ps ? ps->entry : nullptr;
   key.layout_hash = declaration->layout_hash;
-  key.topology = Topology(primitive);
+  // fable2-nx (2026-11-27, fable2_renut_tess_hw; 2026-11-28 by vertex shader, fable2_renut_tess_hw_vs)
+  key.topology = primitive == kQuadPatch && HwTessFor(vs->hash) ? plume::RenderPrimitiveTopology::PATCH_LIST
+                                                                 : Topology(primitive);
   key.color_count = t.color_count;
   for (uint32_t i = 0; i < t.color_count; ++i) {
     key.color_formats[i] = t.colors[i]->format;
@@ -15357,6 +15386,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   } else {
     ++g_range_draws;
     g_tess_target_px = std::max(targets.width, targets.height);  // fable2-nx: fable2_renut_tess_small_target_px
+    g_tess_vs_hash = vs->hash;  // fable2-nx (2026-11-28): fable2_renut_tess_hw_vs
     if (call.tessellation ? !PrepareTessellation(device, call, geometry, tessellation)
                           : !PrepareGeometry(device, call, geometry)) {
       ++g_dropped_draws[kDropGeometry];
