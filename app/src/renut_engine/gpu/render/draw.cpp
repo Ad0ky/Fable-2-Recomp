@@ -2306,6 +2306,13 @@ bool HwTessFor(uint64_t vs_hash, bool latch = false) {
   return std::find(list.begin(), list.end(), vs_hash) != list.end();
 }
 uint64_t g_tess_vs_hash = 0;  // the draw's vertex shader (set before PrepareTessellation)
+// fable2-nx (2026-11-28, the cycle's console run: the draws of one patch right with the tessellator, those of 2-36
+// patches (mode 2, indexed: the water, the layers) in the wrong places): those stay emulated unless this is on.
+REXCVAR_DEFINE_BOOL(fable2_renut_tess_hw_multi, false, "Banjo/Diagnostics",
+                    "Fable 2 NX (fable2_renut_tess_hw): draws of more than one patch by the tessellator too")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// The draw's answer, decided once in PrepareTessellation; MakeKey's topology follows it.
+bool g_tess_hw_draw = false;
 
 plume::RenderPrimitiveTopology Topology(u32 primitive) {
   switch (primitive) {
@@ -6097,7 +6104,9 @@ bool PrepareTessellation(const GuestDevice &device, const DrawCall &call, Geomet
   // fable2-nx (2026-11-27, fable2_renut_tess_hw): the tessellator's: the patches as control points (gl_PrimitiveID from
   // 0, + tessellation[2] in the stage as the instance ID was), kind 4's grid point numbering (the stage's dk_tesVid).
   g.hw_tess_level = 0;
-  if (!triangles && HwTessFor(g_tess_vs_hash, true)) {
+  static const bool hw_multi = REXCVAR_GET(fable2_renut_tess_hw_multi);
+  g_tess_hw_draw = !triangles && HwTessFor(g_tess_vs_hash, true) && (patches == 1 || hw_multi);
+  if (g_tess_hw_draw) {
     g.vertex_count = patches;
     g.instance_count = 1;
     g.indexed = false;
@@ -8595,8 +8604,8 @@ PipelineKey MakeKey(const GuestDevice &device, const ShaderRecord *vs, const Sha
   key.pixel_shader = ps ? ps->entry : nullptr;
   key.layout_hash = declaration->layout_hash;
   // fable2-nx (2026-11-27, fable2_renut_tess_hw; 2026-11-28 by vertex shader, fable2_renut_tess_hw_vs)
-  key.topology = primitive == kQuadPatch && HwTessFor(vs->hash) ? plume::RenderPrimitiveTopology::PATCH_LIST
-                                                                 : Topology(primitive);
+  key.topology = primitive == kQuadPatch && g_tess_hw_draw ? plume::RenderPrimitiveTopology::PATCH_LIST
+                                                          : Topology(primitive);
   key.color_count = t.color_count;
   for (uint32_t i = 0; i < t.color_count; ++i) {
     key.color_formats[i] = t.colors[i]->format;
@@ -15421,6 +15430,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     ++g_range_draws;
     g_tess_target_px = std::max(targets.width, targets.height);  // fable2-nx: fable2_renut_tess_small_target_px
     g_tess_vs_hash = vs->hash;  // fable2-nx (2026-11-28): fable2_renut_tess_hw_vs
+    g_tess_hw_draw = false;     // (PrepareTessellation sets it)
     if (call.tessellation ? !PrepareTessellation(device, call, geometry, tessellation)
                           : !PrepareGeometry(device, call, geometry)) {
       ++g_dropped_draws[kDropGeometry];
