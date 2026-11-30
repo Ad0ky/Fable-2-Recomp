@@ -404,19 +404,19 @@ namespace plume {
         uint32_t blendCount = 0;
         // fable2-nx (2026-11-27, hardware tessellation): a fourth stage, the tessellation evaluation one (index 3, after
         // the three before, whose indices stay).
-        const DkShader *shaders[4] = {};  // vertex, geometry, fragment, tessellation evaluation (null when absent)
+        const DkShader *shaders[5] = {};  // vertex, geometry, fragment, tessellation evaluation, control (null when absent)
         // banjo-nx (2026-10-19, CPU proposal 13): the shader of each stage (vertex, geometry, fragment; null when
         // absent), so a bind does not ask deko3d, and a hash of each group of the fixed-function state, so a bind
         // after a pipeline of other state sends only the groups that differ (kStateGroups, Deko3DCommandList).
-        const DkShader *stageShaders[4] = {};
+        const DkShader *stageShaders[5] = {};  // fable2-nx (2026-11-30): index 4 the tessellation control stage
         uint64_t stateHash = 0; // equal hashes: the same fixed-function state (binds skipped)
         // UBO / SSBO slots each stage reads (vertex, geometry, fragment).
-        uint32_t uboMask[4] = {}, ssboMask[4] = {};
-        uint32_t txqMask[4] = {};  // banjo-nx (2026-10-19): Deko3DShaderUsage::txqMask of each stage
+        uint32_t uboMask[5] = {}, ssboMask[5] = {};
+        uint32_t txqMask[5] = {};  // banjo-nx (2026-10-19): Deko3DShaderUsage::txqMask of each stage
         // banjo-nx (2026-10-27, render thread night): the 64-byte lines of the shared constants that hold its
         // bindings' texture and sampler words (bindTextures reads only those).
         uint32_t texLines = 0;
-        std::vector<Deko3DShaderUsage::TexBinding> texBindings[4];
+        std::vector<Deko3DShaderUsage::TexBinding> texBindings[5];
         uint64_t groupHash[9] = {};
         // The bulk: read when the state groups differ from what is bound.
         DkRasterizerState rasterizer{};
@@ -438,7 +438,7 @@ namespace plume {
         // shared text and its defines; not the shader object, which Renut's prebuild workers destroy when a batch is
         // done); 'provisional' while any stage waits, and the device's async epoch it was last refreshed at
         // (Deko3DRefreshPipeline, which also queues a request the queue had no room for).
-        Deko3DVariantRequest pending[4];
+        Deko3DVariantRequest pending[5];
         uint64_t pendingEpoch = 0;
     };
 
@@ -520,8 +520,8 @@ namespace plume {
         uint64_t boundStateHash = 0;
         // banjo-nx (2026-10-28, per-draw night): kDeko3DShadersUnknown until the list's first bind (which binds every
         // stage); then the shaders bound per stage, so that a bind rebinds only the stages that changed.
-        const DkShader *boundShaders[4] = {kDeko3DShadersUnknown, kDeko3DShadersUnknown, kDeko3DShadersUnknown,
-                                           kDeko3DShadersUnknown};
+        const DkShader *boundShaders[5] = {kDeko3DShadersUnknown, kDeko3DShadersUnknown, kDeko3DShadersUnknown,
+                                           kDeko3DShadersUnknown, kDeko3DShadersUnknown};
         // fable2-nx (2026-11-27, hardware tessellation): Deko3DSetTessLevel's level for the next patch draw, and what
         // the command buffer has (patch size 1 and the default levels; -1: not set in it).
         float nextTessLevel = 0.0f;
@@ -567,8 +567,8 @@ namespace plume {
         bool depthDirty = false;
         // Bound textures: the handles last bound per graphics stage, and the buffer the shared constants were last
         // found in (GPU range and CPU address).
-        DkResHandle boundTex[4][32]{};
-        uint32_t boundTexCount[4] = {};
+        DkResHandle boundTex[5][32]{};
+        uint32_t boundTexCount[5] = {};
         // banjo-nx (2026-10-27, render thread night): bindTextures' last whole run (its pipeline, descriptor epoch, image
         // set and shared uniform buffer) and the shared constant lines the renderer wrote since (Deko3DSharedLinesWritten);
         // with the same of all four and none of the pipeline's lines written, its run would bind and push nothing.

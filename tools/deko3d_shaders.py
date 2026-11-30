@@ -27,7 +27,8 @@ NO_UAM = False
 
 def one(spv, out):
     stem = os.path.splitext(os.path.basename(spv))[0]
-    stage = 'frag' if stem.startswith('ps_') else 'vert'
+    # fable2-nx (2026-11-30, hardware tessellation): hs_ / ds_, XenosRecomp's hull and domain stages (banjoTessText)
+    stage = {'ps': 'frag', 'hs': 'tess_ctrl', 'ds': 'tess_eval'}.get(stem[:2], 'vert')
     vk = os.path.join(out, 'vk', stem + '.vk.glsl')
     glsl = os.path.join(out, 'glsl', stem + '.glsl')
     dksh = os.path.join(out, 'dksh', stem + '.dksh')
@@ -70,7 +71,7 @@ def main():
     fails = collections.defaultdict(list)
     warns = collections.Counter()
     warned = collections.defaultdict(list)
-    sizes = {'vs': [], 'ps': []}
+    sizes = {'vs': [], 'ps': [], 'hs': [], 'ds': []}
     with concurrent.futures.ThreadPoolExecutor(a.jobs) as ex:
         for i, (stem, reason, detail, size, warnings) in enumerate(ex.map(lambda s: one(s, a.out), spvs)):
             if reason:
@@ -85,7 +86,7 @@ def main():
                 print(f'{i + 1}/{len(spvs)}', flush=True)
     lines = [f'{len(spvs)} shaders: {sum(len(v) for v in sizes.values())} compiled, '
              f'{sum(len(v) for v in fails.values())} failed']
-    for k in ('vs', 'ps'):
+    for k in ('vs', 'ps', 'hs', 'ds'):
         v = sorted(sizes[k])
         if v:
             lines.append(f'{k}: {len(v)} DKSH, median {v[len(v) // 2]} bytes, max {v[-1]}')

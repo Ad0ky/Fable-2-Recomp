@@ -6,6 +6,9 @@
 #include "renut_engine/gpu/stage_census.h"  // blur-nx (2026-11-17, the Renut audit's census)
 #include "renut_engine/gpu/host_batch.h"  // blur-nx (2026-11-18, the Renut host batch)
 #include "renut_engine/gpu/render/smaa.h"
+#if defined(PLUME_DEKO3D)
+#include "renut_engine/gpu/banjo_renut_deko3d.h"  // fable2-nx (2026-11-30): HasGameShader (the tessellation stages)
+#endif
 #include "renut_engine/gpu/render/ui_scale.h"  // banjo-nx (2026-10-21, internal resolution)  // banjo-nx (2026-10-21): banjo_renut_smaa
 
 #include <algorithm>
@@ -2230,9 +2233,9 @@ const u8 *AddressPtr(u32 address) {
 // fable2-nx (2026-11-27, the console's GPU profile and measurement cycle at 720p handheld: the terrain's tessellation
 // ~49 ms of a 103 ms frame, its patches drawn as 16 x 16 grids by the vertex shader, every layer): the GPU's tessellator
 // draws the quad patches instead. Each patch is one control point (PATCH_LIST); the pipeline's tessellation stage is the
-// draw's vertex shader made into one (render/pipeline.cpp HwTessStages, banjo_renut_deko3d.cpp
-// CreateGameTessEvalShader), at the level the emulation would draw it (PrepareTessellation), so the points and the
-// values at them are the same. deko3d only; off: the emulated grids, as before.
+// draw's vertex shader made into hull and domain stages (XenosRecomp main.cpp banjoTessText; render/pipeline.cpp
+// HwTessStages), at the level the emulation would draw it (PrepareTessellation), so the points and the values at them
+// are the same. deko3d and D3D12 (2026-11-30); off: the emulated grids, as before.
 REXCVAR_DEFINE_BOOL(fable2_renut_tess_hw, false, "Banjo/Enhancements",
                     "Fable 2 NX (deko3d): quad patches drawn by the GPU's tessellator (the vertex shader as a "
                     "tessellation stage) instead of emulated grids; the same points and levels")
@@ -2261,6 +2264,13 @@ bool HwTessFor(uint64_t vs_hash, bool latch = false) {
 #if !defined(PLUME_DEKO3D)
   // fable2-nx (2026-11-30): only a vertex shader whose hull and domain stages the cache has (XenosRecomp banjoTessText).
   if (!FindShaderEntry(vs_hash ^ kTessDomainTag) || !FindShaderEntry(vs_hash ^ kTessHullTag))
+    return false;
+#else
+  // fable2-nx (2026-11-30): the same stages, from the GLSL package (tools/deko3d_shaders.py: hs_ / ds_); a package from
+  // before them has none, and the patches are drawn emulated.
+  if (!banjo::renut_gpu::deko3d::HasGameShader(vs_hash ^ kTessDomainTag) ||
+      !banjo::renut_gpu::deko3d::HasGameShader(vs_hash ^ kTessHullTag) ||
+      !banjo::renut_gpu::deko3d::HasGameShader(kTessPatchVsHash))
     return false;
 #endif
   static const bool cycle = REXCVAR_GET(fable2_renut_tess_hw_vs) == "cycle";

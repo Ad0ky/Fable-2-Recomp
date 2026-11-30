@@ -676,6 +676,33 @@ int main(int argc, char** argv)
                         {
                             shader.hsDxil = hs;
                             shader.dsDxil = ds;
+                            // fable2-nx (2026-11-30, the Switch): with BANJO_DEKO3D_SPIRV_DIR, the stages' deko3d SPIR-V too
+                            // (tools/deko3d_shaders.py: hs_ -> tessellation control, ds_ -> evaluation), named by their
+                            // entries' hashes (hash ^ kTessHullTag / kTessDomainTag), as the renderer looks them up.
+                            if (const char* dekoDir = std::getenv("BANJO_DEKO3D_SPIRV_DIR"); dekoDir && *dekoDir)
+                            {
+                                std::error_code ec;
+                                std::filesystem::create_directories(dekoDir, ec);
+                                const std::pair<DxcCompiler::Stage, const wchar_t*> kinds[2] = {
+                                    {DxcCompiler::Stage::Hull, L"banjoHull"}, {DxcCompiler::Stage::Domain, L"banjoDomain"}};
+                                for (const auto& [stage, entry] : kinds)
+                                {
+                                    const bool hull = stage == DxcCompiler::Stage::Hull;
+                                    const std::string stem = fmt::format("{}_{:016X}", hull ? "hs" : "ds",
+                                                                         hash ^ (hull ? kTessHullTag : kTessDomainTag));
+                                    IDxcBlob* deko = dxcCompiler.compileStage(tessText, stage, entry, true, true);
+                                    const auto path = std::filesystem::path(dekoDir) / (stem + (deko ? ".spv" : ".fail"));
+                                    if (deko)
+                                    {
+                                        writeAllBytes(path.string().c_str(), deko->GetBufferPointer(), deko->GetBufferSize());
+                                        deko->Release();
+                                    }
+                                    else
+                                    {
+                                        writeAllBytes(path.string().c_str(), "dxc", 3);
+                                    }
+                                }
+                            }
                         }
                         else
                         {
@@ -759,6 +786,15 @@ int main(int argc, char** argv)
                     blob->Release();
                 }
                 extra.emplace_back(kTessPatchVsHash, std::move(pv));
+                if (const char* dekoDir = std::getenv("BANJO_DEKO3D_SPIRV_DIR"); dekoDir && *dekoDir)
+                {
+                    if (IDxcBlob* deko = patchCompiler.compileStage(kTessPatchVsText, DxcCompiler::Stage::Vertex, L"main", true, true))
+                    {
+                        const auto path = std::filesystem::path(dekoDir) / fmt::format("vs_{:016X}.spv", kTessPatchVsHash);
+                        writeAllBytes(path.string().c_str(), deko->GetBufferPointer(), deko->GetBufferSize());
+                        deko->Release();
+                    }
+                }
             }
             for (auto& [h, e] : extra)
                 shaders.try_emplace(h, std::move(e));

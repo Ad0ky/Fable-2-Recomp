@@ -376,27 +376,35 @@ bool HwTessStages(const PipelineKey &key, plume::RenderGraphicsPipelineDesc &des
 #endif
 
 #if defined(PLUME_DEKO3D)
-// fable2-nx (2026-11-27, hardware tessellation, fable2_renut_tess_hw): a PATCH_LIST key's stages: the patches' vertex
-// stage and the tessellation stage made from the draw's vertex shader, one of each kept for the run (any thread: the
-// prebuild workers build too). False (logged once a shader) when one cannot be made: the pipeline is not built.
+// fable2-nx (2026-11-27, hardware tessellation, fable2_renut_tess_hw; 2026-11-30: the PC's stages): a PATCH_LIST key's
+// stages from the GLSL package: the patches' vertex shader (kTessPatchVsHash) and the draw's vertex shader's hull
+// (tessellation control) and domain (evaluation) stages (its hash ^ kTessHullTag / kTessDomainTag, XenosRecomp main.cpp
+// banjoTessText), kept for the run (any thread: the prebuild workers build too). False (logged) when one is not there.
 bool HwTessStages(const PipelineKey &key, plume::RenderGraphicsPipelineDesc &desc) {
   static std::mutex mutex;
-  static std::unique_ptr<plume::RenderShader> patch_vs;
-  static std::unordered_map<uint64_t, std::unique_ptr<plume::RenderShader>> stages;
+  static std::unordered_map<uint64_t, std::unique_ptr<plume::RenderShader>> shaders;
   const auto *vs = static_cast<const ShaderCacheEntry *>(key.vertex_shader);
   if (!vs)
     return false;
   std::lock_guard<std::mutex> lock(mutex);
   plume::RenderDevice *device = State().device.get();
-  if (!patch_vs)
-    patch_vs = banjo::renut_gpu::deko3d::CreatePatchVertexShader(device);
-  auto [it, made] = stages.try_emplace(vs->hash);
-  if (made)
-    it->second = banjo::renut_gpu::deko3d::CreateGameTessEvalShader(device, vs->hash);
-  if (!patch_vs || !it->second)
+  auto shader = [&](uint64_t hash) -> plume::RenderShader * {
+    auto [it, made] = shaders.try_emplace(hash);
+    if (made) {
+      it->second = banjo::renut_gpu::deko3d::CreateGameShader(device, hash);
+      RGPU_INFO("[tess-hw] shader {:016X} (for vertex shader {:016X}): {}", hash, vs->hash,
+                it->second ? "made" : "NOT MADE");
+    }
+    return it->second.get();
+  };
+  plume::RenderShader *patch_vs = shader(kTessPatchVsHash);
+  plume::RenderShader *hull = shader(vs->hash ^ kTessHullTag);
+  plume::RenderShader *domain = shader(vs->hash ^ kTessDomainTag);
+  if (!patch_vs || !hull || !domain)
     return false;
-  desc.vertexShader = patch_vs.get();
-  desc.tessEvalShader = it->second.get();
+  desc.vertexShader = patch_vs;
+  desc.tessCtrlShader = hull;
+  desc.tessEvalShader = domain;
   return true;
 }
 #endif

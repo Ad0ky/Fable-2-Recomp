@@ -60,7 +60,7 @@ def main():
                     help='no dictionary, each GLSL in a zstd frame of raw blocks (the distribution build: the '
                          "installer's page reads them out of the NRO without a zstd decoder)")
     a = ap.parse_args()
-    names = sorted(f for f in os.listdir(a.glsl) if re.fullmatch(r'(vs|ps)_[0-9A-F]{16}\.glsl', f))
+    names = sorted(f for f in os.listdir(a.glsl) if re.fullmatch(r'(vs|ps|hs|ds)_[0-9A-F]{16}\.glsl', f))
     if a.only:
         wanted = {f[:-4].upper().replace('VS_', 'vs_').replace('PS_', 'ps_') + '.glsl' for f in os.listdir(a.only)
                   if re.fullmatch(r'(vs|ps)_[0-9A-Fa-f]{16}\.bin', f)}
@@ -101,7 +101,8 @@ def main():
             text = open(os.path.join(a.glsl, n), 'rb').read()
             comp = raw_frame(text) if a.raw else open(os.path.join(zdir, n + '.zst'), 'rb').read()
             h = int(n[3:19], 16)
-            stage = 4 if n.startswith('ps_') else 0
+            # DkStage: 0 vertex, 1 tessellation control (hs_), 2 evaluation (ds_), 4 fragment (fable2-nx, 2026-11-30)
+            stage = {'ps': 4, 'hs': 1, 'ds': 2}.get(n[:2], 0)
             mask = [0] * 8
             for m in re.finditer(rb'#define SPIRV_CROSS_CONSTANT_ID_(\d+) ', text):
                 i = int(m.group(1))

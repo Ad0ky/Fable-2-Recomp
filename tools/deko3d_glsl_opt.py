@@ -3455,7 +3455,7 @@ def check_one(item):
     import subprocess
     import tempfile
     name, text = item
-    stage = 'frag' if name.startswith('ps_') else 'vert'
+    stage = {'ps': 'frag', 'hs': 'tess_ctrl', 'ds': 'tess_eval'}.get(name[:2], 'vert')  # fable2-nx (2026-11-30)
     variants = [text]
     if 'SPIRV_CROSS_CONSTANT_ID_903' in text:
         nl = text.find('\n') + 1
@@ -3490,9 +3490,14 @@ def main():
     sources = {}
     texts = {}
     for name in sorted(os.listdir(a.src)):
-        if not re.fullmatch(r'(vs|ps)_[0-9A-F]{16}\.glsl', name):
+        if not re.fullmatch(r'(vs|ps|hs|ds)_[0-9A-F]{16}\.glsl', name):
             continue
         sources[name] = open(os.path.join(a.src, name), encoding='utf-8').read()
+        # fable2-nx (2026-11-30): the tessellation stages (hs_, ds_) as they come (the passes are the vertex and pixel
+        # shaders' own), and the patches' vertex shader (vs_5041544348565330, XenosRecomp kTessPatchVsHash)
+        if name[:2] in ('hs', 'ds') or name == 'vs_5041544348565330.glsl':
+            texts[name] = sources[name]
+            continue
         texts[name] = optimise(sources[name], a.passes, 'frag' if name.startswith('ps_') else 'vert', name[3:19])
     failed = []
     if a.check:
