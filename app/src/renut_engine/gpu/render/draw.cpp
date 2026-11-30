@@ -2238,12 +2238,9 @@ REXCVAR_DEFINE_BOOL(fable2_renut_tess_hw, false, "Banjo/Enhancements",
                     "tessellation stage) instead of emulated grids; the same points and levels")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 bool HwTessOn() {
-#if defined(PLUME_DEKO3D)
-  static const bool on = IsDeko3D() && REXCVAR_GET(fable2_renut_tess_hw);
+  // fable2-nx (2026-11-30): D3D12 too (hull and domain stages from the shader cache); not Vulkan.
+  static const bool on = !IsVulkan() && REXCVAR_GET(fable2_renut_tess_hw);
   return on;
-#else
-  return false;
-#endif
 }
 // fable2-nx (2026-11-28, the second console run: a flat water-like sheet over the ground; which shader is it): the vertex
 // shaders (hex hashes, comma separated) whose quad patches the tessellator draws; empty: all of them.
@@ -2261,6 +2258,11 @@ REXCVAR_DEFINE_INT32(fable2_renut_tess_hw_cycle_s, 20, "Banjo/Diagnostics",
 bool HwTessFor(uint64_t vs_hash, bool latch = false) {
   if (!HwTessOn())
     return false;
+#if !defined(PLUME_DEKO3D)
+  // fable2-nx (2026-11-30): only a vertex shader whose hull and domain stages the cache has (XenosRecomp banjoTessText).
+  if (!FindShaderEntry(vs_hash ^ kTessDomainTag) || !FindShaderEntry(vs_hash ^ kTessHullTag))
+    return false;
+#endif
   static const bool cycle = REXCVAR_GET(fable2_renut_tess_hw_vs) == "cycle";
   if (cycle) {
     struct Step {
@@ -2308,8 +2310,16 @@ bool HwTessFor(uint64_t vs_hash, bool latch = false) {
 uint64_t g_tess_vs_hash = 0;  // the draw's vertex shader (set before PrepareTessellation)
 // fable2-nx (2026-11-28, the cycle's console run: the draws of one patch right with the tessellator, those of 2-36
 // patches (mode 2, indexed: the water, the layers) in the wrong places): those stay emulated unless this is on.
-REXCVAR_DEFINE_BOOL(fable2_renut_tess_hw_multi, false, "Banjo/Diagnostics",
+REXCVAR_DEFINE_BOOL(fable2_renut_tess_hw_multi, true, "Banjo/Diagnostics",
                     "Fable 2 NX (fable2_renut_tess_hw): draws of more than one patch by the tessellator too")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// fable2-nx (2026-11-30, hardware tessellation phase 2): the screen pixels a segment of a patch edge may span; each edge
+// gets the power of two of segments (up to the draw's level) that keeps under it (the hull stage measures the edge
+// between the patch's corners: XenosRecomp main.cpp banjoTessText). 0: every edge at the draw's level, as emulated.
+// Not pixel-identical: far patches get fewer triangles.
+REXCVAR_DEFINE_DOUBLE(fable2_renut_tess_hw_target_px, 0.0, "Banjo/Enhancements",
+                      "Fable 2 NX (fable2_renut_tess_hw): screen pixels a tessellated edge segment may span (each edge "
+                      "its own level, a power of two up to the draw's); 0: the draw's level everywhere")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 // The draw's answer, decided once in PrepareTessellation; MakeKey's topology follows it.
 bool g_tess_hw_draw = false;
@@ -6112,6 +6122,15 @@ bool PrepareTessellation(const GuestDevice &device, const DrawCall &call, Geomet
     g.indexed = false;
     g.hw_tess_level = segments;
     tessellation[0] = 4;
+    static const float target_px = float(REXCVAR_GET(fable2_renut_tess_hw_target_px));
+    tessellation[3] = std::bit_cast<u32>(target_px);  // fable2-nx (2026-11-30): the hull stage's (phase 2)
+    {  // fable2-nx (2026-11-30): which draws the tessellator takes (the first 8, then one in 65536)
+      static uint64_t hw_seen = 0;
+      if (hw_seen < 8 || (hw_seen & 65535) == 0)
+        RGPU_INFO("[tess-hw] draw {}: {} patches from {}, level {}, target {} px (vertex shader {:016X})", hw_seen,
+                  patches, call.base_vertex, segments, target_px, g_tess_vs_hash);
+      ++hw_seen;
+    }
     return true;
   }
   // banjo-nx (banjo_gpu_tess_grid): the same triangles, indexed by grid vertex.

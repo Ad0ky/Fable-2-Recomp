@@ -11,7 +11,8 @@
 // banjo-nx: rewritten shaders (BANJO_HLSL_OVERRIDE) that fell back to their own text.
 static std::atomic<size_t> banjoOverrideFallbacks{0};
 static std::atomic<size_t> banjoKillShaders{0}, banjoDepthShaders{0};  // banjo-nx (banjo_gpu_depth_only)
-static std::atomic<size_t> indexedLiteralShaders{0};  // vivapinata-nx: shaders reading a literal array of their own through a0 or aL
+static std::atomic<size_t> indexedLiteralShaders{0};
+static std::atomic<size_t> banjoTessFailures{0};  // fable2-nx (2026-11-30): vertex shaders whose tessellation stages failed  // vivapinata-nx: shaders reading a literal array of their own through a0 or aL
 #endif
 
 #include <mutex>
@@ -52,6 +53,11 @@ struct RecompiledShader
     std::vector<ShaderRecompiler::VertexInput> vertexInputs;
     // The file (and container index) the shader came from, naming its HLSL dump.
     std::string sourceName;
+    // fable2-nx (2026-11-30, hardware tessellation): a vertex shader's hull and domain stages (banjoTessText), written to
+    // the cache as entries of their own (hash ^ kTessHullTag, hash ^ kTessDomainTag).
+    IDxcBlob* hsDxil = nullptr;
+    IDxcBlob* dsDxil = nullptr;
+    std::vector<uint8_t> hsSpirv, dsSpirv;
 #endif
 };
 
@@ -64,6 +70,203 @@ struct ShaderFailure
 
 static std::mutex g_failureMutex;
 static std::vector<ShaderFailure> g_failures;
+
+#ifdef RENUT_RECOMP
+// fable2-nx (2026-11-30, hardware tessellation; the console's measurement cycle: Fable 2's terrain patches, 16 x 16 for
+// every patch of every layer drawn as grids by the vertex shader, ~49 ms of a 103 ms 720p handheld frame). For a vertex
+// shader, its text with the vertex shader made a function (banjoVsBody) and two entry points: banjoHull (the patch's
+// levels) and banjoDomain (the body at each point the tessellator makes: the point's (u, v) given to the body as the
+// emulated grid's vertex k = v (L + 1) + u at level L = g_Tessellation.y, kind 4 of renutVertexRegisters, so a level
+// that divides L puts every point on that grid and the body computes what the grid draw does there). The patch comes
+// from the patches' vertex shader (kTessPatchVsHash: its vertex index, one control point a patch). False when the
+// shader's entry point does not have the expected form (it is then drawn emulated).
+static constexpr XXH64_hash_t kTessHullTag = 0x48554C4C54455353ull;    // "HULLTESS", xored with the vertex shader's hash
+static constexpr XXH64_hash_t kTessDomainTag = 0x444F4D4E54455353ull;  // "DOMNTESS"
+static constexpr XXH64_hash_t kTessPatchVsHash = 0x5041544348565330ull;  // "PATCHVS0"
+
+static const char* kTessPatchVsText =
+    "struct BanjoTessCP { float patch : BANJOPATCH; };\n"
+    "BanjoTessCP main(uint id : SV_VertexID)\n"
+    "{\n"
+    "    BanjoTessCP c;\n"
+    "    c.patch = float(id);\n"
+    "    return c;\n"
+    "}\n";
+
+static bool banjoTessText(const std::string& vs, std::string& out)
+{
+    const size_t m = vs.rfind("\nvoid main(\n");
+    if (m == std::string::npos)
+        return false;
+    const size_t paramsBegin = m + 12;
+    const size_t paramsEnd = vs.find("\n)\n{", paramsBegin);
+    if (paramsEnd == std::string::npos)
+        return false;
+    // A line starting with '#' is a preprocessor directive around some outputs (oKill, DXIL only): kept in its place in
+    // the parameters, the output structure and the call's arguments.
+    struct Param { std::string dir, type, name, semantic, directive; };
+    std::vector<Param> params;
+    size_t at = paramsBegin;
+    while (at < paramsEnd)
+    {
+        size_t eol = vs.find('\n', at);
+        if (eol == std::string::npos || eol > paramsEnd)
+            eol = paramsEnd;
+        std::string line = vs.substr(at, eol - at);
+        at = eol + 1;
+        size_t a = line.find_first_not_of(" \t,");
+        if (a == std::string::npos)
+            continue;
+        line = line.substr(a);
+        while (!line.empty() && (line.back() == ',' || line.back() == ' ' || line.back() == '\t' || line.back() == '\r'))
+            line.pop_back();
+        if (line[0] == '#')
+        {
+            Param d;
+            d.directive = line;
+            params.push_back(d);
+            continue;
+        }
+        const size_t colon = line.find(" : ");
+        if (colon == std::string::npos)
+            return false;
+        Param p;
+        p.semantic = line.substr(colon + 3);
+        const std::string decl = line.substr(0, colon);
+        const size_t s1 = decl.find(' ');
+        const size_t s2 = decl.rfind(' ');
+        if (s1 == std::string::npos || s2 == s1)
+            return false;
+        p.dir = decl.substr(0, s1);
+        p.type = decl.substr(s1 + 1, s2 - s1 - 1);
+        p.name = decl.substr(s2 + 1);
+        if (p.dir == "in" && p.name != "iVertexId" && p.name != "iInstanceId")
+            return false;
+        if (p.dir != "in" && p.dir != "out")
+            return false;
+        params.push_back(p);
+    }
+    std::string bodyParams, fields, args;
+    bool first = true;
+    for (const Param& p : params)
+    {
+        if (!p.directive.empty())
+        {
+            bodyParams += "\n" + p.directive;
+            args += "\n" + p.directive;
+            fields += p.directive + "\n";
+            continue;
+        }
+        bodyParams += std::string("\n\t") + (first ? "" : ", ") + p.dir + " " + p.type + " " + p.name;
+        args += std::string("\n\t\t") + (first ? "" : ", ");
+        first = false;
+        if (p.dir == "in")
+            args += p.name == "iVertexId" ? "banjoVid" : "banjoPatch";
+        else
+        {
+            args += "o." + p.name;
+            fields += "\t" + p.type + " " + p.name + " : " + p.semantic + ";\n";
+        }
+    }
+    std::string head = vs.substr(0, m + 1);
+    for (size_t k = head.find("[shader(\"vertex\")]"); k != std::string::npos; k = head.find("[shader(\"vertex\")]"))
+        head.erase(k, 18);
+    const char* topology = std::getenv("BANJO_TESS_TOPOLOGY");
+    out = head;
+    out += "void banjoVsBody(" + bodyParams + "\n)\n";
+    out += vs.substr(paramsEnd + 3);
+    // fable2-nx (2026-11-30, the PC's hardware run with fable2_renut_tess_hw_target_px: the terrain's blended layers
+    // missing over whole patches): the layers' vertex shaders (49EF4B03..., 99CA2688...) drop the vertices where the
+    // layer's weight is under g_ThemeWeightDiscardThreshold (no position: w = 0), so a patch with a dropped corner got
+    // other levels than the base layer's same patch, and the layer no longer lay on it. The corners are measured by a
+    // copy of the body that drops none (the threshold made the lowest float): every layer measures the same points.
+    std::string corner = "banjoVsBody";
+    {
+        const std::string kKill = "g_ThemeWeightDiscardThreshold";
+        const std::string def = "#define " + kKill + " ";
+        const size_t d = head.find(def);
+        if (d != std::string::npos && vs.find(kKill, paramsEnd) != std::string::npos)
+        {
+            const size_t e = head.find('\n', d);
+            const std::string value = head.substr(d + def.size(), e == std::string::npos ? std::string::npos : e - d - def.size());
+            corner = "banjoVsCorner";
+            out += "\n#undef " + kKill + "\n#define " + kKill + " float4(-3.0e38, -3.0e38, -3.0e38, -3.0e38)\n";
+            out += "void banjoVsCorner(" + bodyParams + "\n)\n";
+            out += vs.substr(paramsEnd + 3);
+            out += "\n#undef " + kKill + "\n" + def + value + "\n";
+        }
+    }
+    out += "\n// fable2-nx (2026-11-30): hardware tessellation (XenosRecomp main.cpp banjoTessText)\n";
+    out += "struct BanjoTessCP { float patch : BANJOPATCH; };\n";
+    out += "struct BanjoTessFactors { float edges[4] : SV_TessFactor; float inside[2] : SV_InsideTessFactor; };\n";
+    out += "struct BanjoTessOut\n{\n" + fields + "};\n";
+    // The levels: g_Tessellation.y (L) on every edge, or (g_Tessellation.w, a float: the pixels a segment may span on
+    // screen, 0 = off) each edge's own power of two up to L from its length on screen, the body run at the patch's
+    // corners (the grid's points (0,0) (L,0) (0,L) (L,L)). An edge's corners are the same for the patches on both sides
+    // of it, so both give it the same level: no cracks. An edge with a corner behind the eye keeps L. Quad domain: edge 0 u = 0,
+    // 1 v = 0, 2 u = 1, 3 v = 1; inside 0 along u (edges 1 and 3), 1 along v (0 and 2).
+    out += "BanjoTessFactors banjoTessConstants(InputPatch<BanjoTessCP, 1> ip)\n"
+           "{\n"
+           "    BanjoTessFactors t;\n"
+           "    const uint level = max(g_Tessellation.y, 1u);\n"
+           "    const float target = asfloat(g_Tessellation.w);\n"
+           "    float e0 = float(level), e1 = float(level), e2 = float(level), e3 = float(level);\n"
+           "    [branch] if (target > 0.0)\n"
+           "    {\n"
+           "        float4 c[4];\n"
+           "        [loop] for (uint k = 0; k < 4; k++)\n"
+           "        {\n"
+           "            BanjoTessOut o = (BanjoTessOut)0;\n"
+           "            const uint banjoVid = ((k >> 1) * level) * (level + 1u) + (k & 1u) * level;\n"
+           "            const uint banjoPatch = uint(ip[0].patch);\n"
+           "            " + corner + "(" + args + "\n            );\n"
+           "            c[k] = o.oPos;\n"
+           "        }\n"
+           "        const float2 h = g_ViewportSize * 0.5;\n"
+           "        float2 s[4];\n"
+           "        bool v[4];\n"
+           "        [unroll] for (uint j = 0; j < 4; j++)\n"
+           "        {\n"
+           "            v[j] = c[j].w > 1e-4;\n"
+           "            s[j] = v[j] ? c[j].xy / c[j].w * h : float2(0.0, 0.0);\n"
+           "        }\n"
+           "        const float4 len = float4(distance(s[0], s[2]), distance(s[0], s[1]), distance(s[1], s[3]), distance(s[2], s[3]));\n"
+           "        const float4 seg = clamp(exp2(ceil(log2(max(len / target, 1.0)))), 1.0, float(level));\n"
+           "        // an edge with a corner behind the eye keeps L (its neighbour patch measures the same corners)\n"
+           "        e0 = v[0] && v[2] ? seg.x : float(level);\n"
+           "        e1 = v[0] && v[1] ? seg.y : float(level);\n"
+           "        e2 = v[1] && v[3] ? seg.z : float(level);\n"
+           "        e3 = v[2] && v[3] ? seg.w : float(level);\n"
+           "    }\n"
+           "    t.edges[0] = e0;\n"
+           "    t.edges[1] = e1;\n"
+           "    t.edges[2] = e2;\n"
+           "    t.edges[3] = e3;\n"
+           "    t.inside[0] = max(e1, e3);\n"
+           "    t.inside[1] = max(e0, e2);\n"
+           "    return t;\n"
+           "}\n";
+    out += "[domain(\"quad\")]\n[partitioning(\"integer\")]\n";
+    out += std::string("[outputtopology(\"") + (topology && *topology ? topology : "triangle_ccw") + "\")]\n";
+    out += "[outputcontrolpoints(1)]\n[patchconstantfunc(\"banjoTessConstants\")]\n"
+           "BanjoTessCP banjoHull(InputPatch<BanjoTessCP, 1> ip, uint i : SV_OutputControlPointID)\n"
+           "{\n"
+           "    return ip[0];\n"
+           "}\n";
+    out += "[domain(\"quad\")]\n"
+           "BanjoTessOut banjoDomain(BanjoTessFactors tf, float2 uv : SV_DomainLocation, const OutputPatch<BanjoTessCP, 1> cp)\n"
+           "{\n"
+           "    BanjoTessOut o = (BanjoTessOut)0;\n"
+           "    const uint level = max(g_Tessellation.y, 1u);\n"
+           "    const uint2 p = uint2(round(uv * float(level)));\n"
+           "    const uint banjoVid = p.y * (level + 1u) + p.x;\n"
+           "    const uint banjoPatch = uint(cp[0].patch);\n"
+           "    banjoVsBody(" + args + "\n    );\n"
+           "    return o;\n"
+           "}\n";
+    return true;
+}
+#endif
 
 int main(int argc, char** argv)
 {
@@ -436,6 +639,58 @@ int main(int argc, char** argv)
                 }
 #endif
 
+#ifdef RENUT_RECOMP
+                // fable2-nx (2026-11-30, hardware tessellation): the vertex shader's hull and domain stages. A stage that does
+                // not compile leaves both out: the renderer draws that shader's patches emulated.
+                if (!recompiler.isPixelShader && std::getenv("BANJO_TESS_STAGES_OFF") == nullptr)
+                {
+                    std::string tessText;
+                    if (banjoTessText(recompiler.out, tessText))
+                    {
+                        if (std::getenv("BANJO_TESS_DUMP") != nullptr && !hlslDumpDir.empty())
+                        {
+                            const auto path = std::filesystem::path(hlslDumpDir) / fmt::format("tess_{:016X}.hlsl", hash);
+                            writeAllBytes(path.string().c_str(), tessText.data(), tessText.size());
+                        }
+                        auto spirvOf = [&](DxcCompiler::Stage stage, const wchar_t* entry, std::vector<uint8_t>& smol)
+                        {
+                            IDxcBlob* blob = dxcCompiler.compileStage(tessText, stage, entry, true);
+                            if (blob == nullptr)
+                                return false;
+                            const bool ok = smolv::Encode(blob->GetBufferPointer(), blob->GetBufferSize(), smol,
+                                                          smolv::kEncodeFlagStripDebugInfo);
+                            blob->Release();
+                            return ok;
+                        };
+                        IDxcBlob* hs = nullptr;
+                        IDxcBlob* ds = nullptr;
+                        bool ok = true;
+#ifdef XENOS_RECOMP_DXIL
+                        hs = dxcCompiler.compileStage(tessText, DxcCompiler::Stage::Hull, L"banjoHull", false);
+                        ds = dxcCompiler.compileStage(tessText, DxcCompiler::Stage::Domain, L"banjoDomain", false);
+                        ok = hs != nullptr && ds != nullptr;
+#endif
+                        ok = ok && spirvOf(DxcCompiler::Stage::Hull, L"banjoHull", shader.hsSpirv) &&
+                             spirvOf(DxcCompiler::Stage::Domain, L"banjoDomain", shader.dsSpirv);
+                        if (ok)
+                        {
+                            shader.hsDxil = hs;
+                            shader.dsDxil = ds;
+                        }
+                        else
+                        {
+                            if (hs)
+                                hs->Release();
+                            if (ds)
+                                ds->Release();
+                            shader.hsSpirv.clear();
+                            shader.dsSpirv.clear();
+                            banjoTessFailures.fetch_add(1, std::memory_order_relaxed);
+                        }
+                    }
+                }
+#endif
+
                 size_t currentProgress = ++progress;
                 if ((currentProgress % 10) == 0 || (currentProgress == shaders.size() - 1))
                     fmt::println("Recompiling shaders... {}%", currentProgress / float(shaders.size()) * 100.0f);
@@ -468,6 +723,48 @@ int main(int argc, char** argv)
                      banjoKillShaders.load(), banjoDepthShaders.load());
         fmt::println("vivapinata-nx: {} shaders read a literal array through a0 or aL: those literals go to the constant buffer",
                      indexedLiteralShaders.load());
+#endif
+#ifdef RENUT_RECOMP
+        // fable2-nx (2026-11-30, hardware tessellation): the hull and domain stages as entries of their own, and the
+        // patches' vertex shader (one, kTessPatchVsHash).
+        {
+            size_t stages = 0;
+            std::vector<std::pair<XXH64_hash_t, RecompiledShader>> extra;
+            for (auto& [hash, shader] : shaders)
+            {
+                if (shader.hsSpirv.empty() || shader.dsSpirv.empty())
+                    continue;
+                RecompiledShader hs, ds;
+                hs.dxil = shader.hsDxil;
+                hs.spirv = std::move(shader.hsSpirv);
+                ds.dxil = shader.dsDxil;
+                ds.spirv = std::move(shader.dsSpirv);
+                std::copy(std::begin(shader.floatConstants), std::end(shader.floatConstants), std::begin(ds.floatConstants));
+                std::copy(std::begin(shader.floatConstants), std::end(shader.floatConstants), std::begin(hs.floatConstants));
+                ds.textureFetchMask = hs.textureFetchMask = shader.textureFetchMask;
+                extra.emplace_back(hash ^ kTessHullTag, std::move(hs));
+                extra.emplace_back(hash ^ kTessDomainTag, std::move(ds));
+                ++stages;
+            }
+            if (stages)
+            {
+                thread_local DxcCompiler patchCompiler;
+                RecompiledShader pv;
+#ifdef XENOS_RECOMP_DXIL
+                pv.dxil = patchCompiler.compileStage(kTessPatchVsText, DxcCompiler::Stage::Vertex, L"main", false);
+#endif
+                if (IDxcBlob* blob = patchCompiler.compileStage(kTessPatchVsText, DxcCompiler::Stage::Vertex, L"main", true))
+                {
+                    smolv::Encode(blob->GetBufferPointer(), blob->GetBufferSize(), pv.spirv, smolv::kEncodeFlagStripDebugInfo);
+                    blob->Release();
+                }
+                extra.emplace_back(kTessPatchVsHash, std::move(pv));
+            }
+            for (auto& [h, e] : extra)
+                shaders.try_emplace(h, std::move(e));
+            fmt::println("fable2-nx: hardware tessellation stages for {} vertex shaders ({} failed)", stages,
+                         banjoTessFailures.load());
+        }
 #endif
         fmt::println("Creating shader cache...");
 

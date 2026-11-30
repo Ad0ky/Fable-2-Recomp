@@ -1,5 +1,7 @@
 #include "dxc_compiler.h"
 
+#include <cstdlib>  // fable2-nx (2026-11-30): getenv
+
 DxcCompiler::DxcCompiler()
 {
     HRESULT hr = DxcCreateInstance(CLSID_DxcCompiler, IID_PPV_ARGS(&dxcCompiler));
@@ -9,6 +11,75 @@ DxcCompiler::DxcCompiler()
 DxcCompiler::~DxcCompiler()
 {
     dxcCompiler->Release();
+}
+
+// fable2-nx (2026-11-30): see dxc_compiler.h.
+IDxcBlob* DxcCompiler::compileStage(const std::string& shaderSource, Stage stage, const wchar_t* entry, bool compileSpirv,
+                                    bool deko3d)
+{
+    DxcBuffer source{};
+    source.Ptr = shaderSource.c_str();
+    source.Size = shaderSource.size();
+
+    const wchar_t* args[32]{};
+    uint32_t argCount = 0;
+    args[argCount++] = stage == Stage::Hull ? L"-T hs_6_0" : stage == Stage::Domain ? L"-T ds_6_0" : L"-T vs_6_0";
+    args[argCount++] = L"-E";
+    args[argCount++] = entry;
+    args[argCount++] = L"-HV 2021";
+    args[argCount++] = L"-all-resources-bound";
+    if (compileSpirv)
+    {
+        args[argCount++] = L"-spirv";
+        args[argCount++] = L"-fvk-use-dx-layout";
+        if (stage == Stage::Domain && !deko3d)
+            args[argCount++] = L"-fvk-invert-y";
+        if (deko3d)
+            args[argCount++] = L"-DBANJO_DEKO3D";
+    }
+    else
+    {
+        args[argCount++] = L"-Wno-ignored-attributes";
+        args[argCount++] = L"-Qstrip_reflect";
+    }
+    args[argCount++] = L"-Qstrip_debug";
+#ifdef REBLUE_RECOMP
+    args[argCount++] = L"-DREBLUE_RECOMP";
+#elif defined(RENUT_RECOMP)
+    args[argCount++] = L"-DRENUT_RECOMP";
+#elif defined(UNLEASHED_RECOMP)
+    args[argCount++] = L"-DUNLEASHED_RECOMP";
+#endif
+
+    IDxcResult* result = nullptr;
+    HRESULT hr = dxcCompiler->Compile(&source, args, argCount, nullptr, IID_PPV_ARGS(&result));
+    IDxcBlob* object = nullptr;
+    if (SUCCEEDED(hr) && result != nullptr)
+    {
+        HRESULT status;
+        if (SUCCEEDED(result->GetStatus(&status)))
+        {
+            if (FAILED(status))
+            {
+                if (result->HasOutput(DXC_OUT_ERRORS))
+                {
+                    IDxcBlobUtf8* errors = nullptr;
+                    if (SUCCEEDED(result->GetOutput(DXC_OUT_ERRORS, IID_PPV_ARGS(&errors), nullptr)) && errors != nullptr)
+                    {
+                        if (std::getenv("BANJO_TESS_ERRORS") != nullptr)
+                            fputs(errors->GetStringPointer(), stderr);
+                        errors->Release();
+                    }
+                }
+            }
+            else
+            {
+                result->GetOutput(DXC_OUT_OBJECT, IID_PPV_ARGS(&object), nullptr);
+            }
+        }
+        result->Release();
+    }
+    return object;
 }
 
 IDxcBlob* DxcCompiler::compile(const std::string& shaderSource, bool compilePixelShader, bool compileLibrary, bool compileSpirv,

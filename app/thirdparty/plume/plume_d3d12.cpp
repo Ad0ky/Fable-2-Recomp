@@ -554,6 +554,8 @@ namespace plume {
         case RenderPrimitiveTopology::TRIANGLE_FAN:
             return D3D_PRIMITIVE_TOPOLOGY_TRIANGLEFAN;
 #   endif
+        case RenderPrimitiveTopology::PATCH_LIST:  // fable2-nx (2026-11-30): one control point a patch
+            return D3D_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST;
         default:
             assert(false && "Unknown primitive topology.");
             return D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
@@ -571,6 +573,8 @@ namespace plume {
         case RenderPrimitiveTopology::TRIANGLE_STRIP:
         case RenderPrimitiveTopology::TRIANGLE_FAN:
             return D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        case RenderPrimitiveTopology::PATCH_LIST:  // fable2-nx (2026-11-30)
+            return D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH;
         default:
             assert(false && "Unknown primitive topology type.");
             return D3D12_PRIMITIVE_TOPOLOGY_TYPE_UNDEFINED;
@@ -3103,6 +3107,13 @@ namespace plume {
         psoDesc.VS.BytecodeLength = (vertexShader != nullptr) ? vertexShader->d3d.size() : 0;
         psoDesc.GS.pShaderBytecode = (geometryShader != nullptr) ? geometryShader->d3d.data() : nullptr;
         psoDesc.GS.BytecodeLength = (geometryShader != nullptr) ? geometryShader->d3d.size() : 0;
+        // fable2-nx (2026-11-30, hardware tessellation): the hull and domain stages.
+        const D3D12Shader *hullShader = static_cast<const D3D12Shader *>(desc.tessCtrlShader);
+        const D3D12Shader *domainShader = static_cast<const D3D12Shader *>(desc.tessEvalShader);
+        psoDesc.HS.pShaderBytecode = (hullShader != nullptr) ? hullShader->d3d.data() : nullptr;
+        psoDesc.HS.BytecodeLength = (hullShader != nullptr) ? hullShader->d3d.size() : 0;
+        psoDesc.DS.pShaderBytecode = (domainShader != nullptr) ? domainShader->d3d.data() : nullptr;
+        psoDesc.DS.BytecodeLength = (domainShader != nullptr) ? domainShader->d3d.size() : 0;
         psoDesc.PS.pShaderBytecode = (pixelShader != nullptr) ? pixelShader->d3d.data() : nullptr;
         psoDesc.PS.BytecodeLength = (pixelShader != nullptr) ? pixelShader->d3d.size() : 0;
         psoDesc.SampleMask = UINT_MAX;

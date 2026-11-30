@@ -42,6 +42,13 @@ struct ShaderCacheEntry {
   uint32_t shaderFlags;
 };
 
+// fable2-nx (2026-11-30, hardware tessellation; XenosRecomp main.cpp banjoTessText): a vertex shader's hull and domain
+// stages are entries of their own, at its hash xor these tags; the patches' vertex shader (one control point a patch,
+// its vertex index as the patch) at kTessPatchVsHash.
+constexpr uint64_t kTessHullTag = 0x48554C4C54455353ull;
+constexpr uint64_t kTessDomainTag = 0x444F4D4E54455353ull;
+constexpr uint64_t kTessPatchVsHash = 0x5041544348565330ull;
+
 // ShaderCacheEntry::shaderFlags: the pixel shader kills pixels (a kill instruction, not the alpha test) / writes depth.
 constexpr uint32_t kShaderFlagPixelKill = 1;
 constexpr uint32_t kShaderFlagPixelDepth = 2;

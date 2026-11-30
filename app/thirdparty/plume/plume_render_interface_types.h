@@ -1331,8 +1331,10 @@ namespace plume {
         const RenderShader *vertexShader = nullptr;
         const RenderShader *geometryShader = nullptr;
         const RenderShader *pixelShader = nullptr;
-        // fable2-nx (2026-11-27, hardware tessellation; deko3d only): the tessellation evaluation stage (PATCH_LIST).
+        // fable2-nx (2026-11-27, hardware tessellation): the tessellation evaluation (domain) stage (PATCH_LIST), and
+        // (2026-11-30, D3D12) the control (hull) stage.
         const RenderShader *tessEvalShader = nullptr;
+        const RenderShader *tessCtrlShader = nullptr;
         RenderComparisonFunction depthFunction = RenderComparisonFunction::NEVER;
         bool depthClipEnabled = false;
         int32_t depthBias = 0;
