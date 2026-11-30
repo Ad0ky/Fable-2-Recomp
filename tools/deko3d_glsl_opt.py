@@ -3494,9 +3494,12 @@ def main():
             continue
         sources[name] = open(os.path.join(a.src, name), encoding='utf-8').read()
         # fable2-nx (2026-11-30): the tessellation stages (hs_, ds_) as they come (the passes are the vertex and pixel
-        # shaders' own), and the patches' vertex shader (vs_5041544348565330, XenosRecomp kTessPatchVsHash)
+        # shaders' own), and the patches' vertex shader (vs_5041544348565330, XenosRecomp kTessPatchVsHash). The domain
+        # stage (ds_) takes vskill, as its vertex shader does (2026-12-01, the console: the terrain's water and detail
+        # layers drawn everywhere, flickering): render/pipeline.cpp gives the pipeline constant 914 by the game's vertex
+        # shader, whose kill flag the pixel shader then read at location 30, which the domain stage did not write.
         if name[:2] in ('hs', 'ds') or name == 'vs_5041544348565330.glsl':
-            texts[name] = sources[name]
+            texts[name] = pass_vskill(sources[name]) if name[:2] == 'ds' and 'vskill' in a.passes.split(',') else sources[name]
             continue
         texts[name] = optimise(sources[name], a.passes, 'frag' if name.startswith('ps_') else 'vert', name[3:19])
     failed = []

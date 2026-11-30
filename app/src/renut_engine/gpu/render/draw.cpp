@@ -6132,6 +6132,9 @@ bool PrepareTessellation(const GuestDevice &device, const DrawCall &call, Geomet
     g.indexed = false;
     g.hw_tess_level = segments;
     tessellation[0] = 4;
+    // fable2-nx (2026-12-01): the patch is the control point's vertex index, which counts from the draw's first vertex
+    // (base_vertex) already: the prologue's patch is tessellation[2] + it, so 0 here.
+    tessellation[2] = 0;
     static const float target_px = float(REXCVAR_GET(fable2_renut_tess_hw_target_px));
     tessellation[3] = std::bit_cast<u32>(target_px);  // fable2-nx (2026-11-30): the hull stage's (phase 2)
     {  // fable2-nx (2026-11-30): which draws the tessellator takes (the first 8, then one in 65536)
