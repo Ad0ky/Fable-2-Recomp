@@ -3499,7 +3499,18 @@ def main():
         # layers drawn everywhere, flickering): render/pipeline.cpp gives the pipeline constant 914 by the game's vertex
         # shader, whose kill flag the pixel shader then read at location 30, which the domain stage did not write.
         if name[:2] in ('hs', 'ds') or name == 'vs_5041544348565330.glsl':
-            texts[name] = pass_vskill(sources[name]) if name[:2] == 'ds' and 'vskill' in a.passes.split(',') else sources[name]
+            # 2026-12-01 (the console's cycle run: the base terrain alone on the tessellator a mosaic of dark cells, every
+            # layer on it dark with glowing patches): `invariant gl_Position` too, as pass invariant gives every vertex
+            # shader (dishonored-nx): the terrain's layers are drawn over the base layer with an equal depth, and uam
+            # compiled each domain stage's position arithmetic its own way, so a layer missed the base's depth.
+            text = sources[name]
+            if name[:2] == 'ds':
+                passes = a.passes.split(',')
+                if 'vskill' in passes:
+                    text = pass_vskill(text)
+                if 'invariant' in passes:
+                    text = pass_invariant(text)
+            texts[name] = text
             continue
         texts[name] = optimise(sources[name], a.passes, 'frag' if name.startswith('ps_') else 'vert', name[3:19])
     failed = []
