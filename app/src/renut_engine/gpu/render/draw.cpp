@@ -6132,9 +6132,10 @@ bool PrepareTessellation(const GuestDevice &device, const DrawCall &call, Geomet
     g.indexed = false;
     g.hw_tess_level = segments;
     tessellation[0] = 4;
-    // fable2-nx (2026-12-01): the patch is the control point's vertex index, which counts from the draw's first vertex
-    // (base_vertex) already: the prologue's patch is tessellation[2] + it, so 0 here.
-    tessellation[2] = 0;
+    // tessellation[2] stays the draw's first patch (base_vertex): the control points count from 0 (the draw's first
+    // vertex is 0 for these, Draw*Locked), and the prologue's patch is tessellation[2] + that index. (2026-12-01: an earlier
+    // build set it 0, which put every layer patch of a one-patch draw "from 1-3" on patch 0: the console's
+    // detail layers missing.)
     static const float target_px = float(REXCVAR_GET(fable2_renut_tess_hw_target_px));
     tessellation[3] = std::bit_cast<u32>(target_px);  // fable2-nx (2026-11-30): the hull stage's (phase 2)
     {  // fable2-nx (2026-11-30): which draws the tessellator takes (the first 8, then one in 65536)
@@ -13373,7 +13374,9 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     if (geometry.hw_tess_level)  // fable2-nx (2026-11-27, fable2_renut_tess_hw)
       plume::Deko3DSetTessLevel(cmd, float(geometry.hw_tess_level));
 #endif
-    cmd->drawInstanced(geometry.vertex_count, geometry.instance_count, base_draw ? geometry.whole_base : 0u, 0);
+    // fable2-nx (2026-12-01): a tessellator draw's control points from 0 (tessellation[2] gives its first patch)
+    cmd->drawInstanced(geometry.vertex_count, geometry.instance_count,
+                       base_draw && !geometry.hw_tess_level ? geometry.whole_base : 0u, 0);
   }
   f.seq = chain.seq;
   if (targets_changed) {
