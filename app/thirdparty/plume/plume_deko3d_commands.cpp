@@ -626,7 +626,12 @@ namespace plume {
         indexAddress = 0;
         boundIndexFormat = DkIdxFormat_Uint16;
         boundRestart = 1;  // sasrt-nx (2026-10-30)
-        boundTexCount[0] = boundTexCount[1] = boundTexCount[2] = 0;
+        // fable2-nx (2026-12-01, the console's tessellated terrain: dark, its layers missing, the water glowing): every
+        // stage's, the tessellation stages' (3, 4) too. They kept the last command buffer's count, so a stage whose
+        // textures were the same as there was not bound in this one: its texture reads (the terrain's blend weights and
+        // light map, read by the vertex shader) found no texture.
+        for (uint32_t &count : boundTexCount)
+            count = 0;
         texPipeline = nullptr;  // banjo-nx (2026-10-27)
         texLinesWritten = ~0u;
         sharedBase = 0;
