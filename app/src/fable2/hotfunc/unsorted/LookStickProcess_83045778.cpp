@@ -9,13 +9,14 @@
 // indirect-dispatch table. This strong definition intercepts both direct bl
 // calls and bctrl dispatch. __imp__LookStickProcess_83045778 remains the original.
 #include "renut_pch.h"  // fable2-nx: the generated project is "renut" (the base keeps its name)
+#include "../guest_calls.h"  // sync 76053388: the game's functions are called with the context in x27
 
-extern "C" void InputAccumulate_83041408(PPCContext& ctx, uint8_t* base);
-extern "C" void InputModeDispatch_83045410(PPCContext& ctx, uint8_t* base);
-extern "C" void MemSet_SdkRuntime_82CA3190(PPCContext& ctx, uint8_t* base);
-extern "C" void VectorMathThunk_821F4D88(PPCContext& ctx, uint8_t* base);
-extern "C" void __restgprlr_25(PPCContext& ctx, uint8_t* base);
-extern "C" void __savegprlr_25(PPCContext& ctx, uint8_t* base);
+REX_EXTERN(InputAccumulate_83041408);
+REX_EXTERN(InputModeDispatch_83045410);
+REX_EXTERN(MemSet_SdkRuntime_82CA3190);
+REX_EXTERN(VectorMathThunk_821F4D88);
+REX_EXTERN(__restgprlr_25);
+REX_EXTERN(__savegprlr_25);
 
 // Non-volatile equivalents of the pch's REX_LOAD_*/REX_STORE_* macros
 // (identical address math, bswap, and byte order; no volatile).

@@ -18,6 +18,8 @@
 #include <cstddef>
 #include <cstdint>
 
+#include <rex/hot_data.h>  // port 1493: REX_IN_PROGRAM, LoadPlain
+
 namespace rex::syscount {
 
 enum : unsigned {
@@ -75,8 +77,22 @@ enum : unsigned {
   kCensusWaitPoll = 81,
   kCensusWaitPollTimeout = 82,
   kCensusWaitSignalled = 83,  // single-object waits of any timeout that succeeded
-  kCensusCount = 84,
+  // renut-ultimate (2026-11-30, port 405): what ports 403 and 404 act on, for the porting and rebasing prompts' census
+  // run ("[census] threading" line). Ports 401 and 402's are kObjLookup and kCritSecWait above.
+  kCensusMutantWait = 84,       // single-object waits on a mutant (thread_mutant_acquire_fast's calls)
+  kCensusMutantRelease = 85,    // mutant releases
+  kCensusEventPulse = 86,       // PulseEvent calls (KePulseEvent, NtPulseEvent)
+  kCensusSignalWaitEvent = 87,  // SignalObjectAndWait calls that wait on an event (thread_event_pulse_exact's arm)
+  kCensusCount = 88,
 };
+
+// renut-ultimate (2026-11-30, port 405): Switch profiler ids (RexSwitchPerfAdd, the "system" line's window counts;
+// REX_SYS_SWITCH_COUNT, nothing off the Switch, where the census ids above count the same calls). Rare calls only.
+inline constexpr unsigned kSwitchLateGrant = 60;        // an event's address-wait release taken by a thread that began
+                                                         // waiting after it (thread_event_pulse_exact off: its case)
+inline constexpr unsigned kSwitchEventPulse = 61;       // PulseEvent calls
+inline constexpr unsigned kSwitchNotifyNobody = 63;     // port 1698: std::condition_variable notifies with nobody waiting (no call)
+inline constexpr unsigned kSwitchSignalWaitEvent = 62;  // SignalObjectAndWait calls that wait on an event
 
 #if !defined(__SWITCH__)
 // Out of line: the table lives in the runtime library (a DLL on Windows, whose data is not exported).
@@ -106,10 +122,35 @@ size_t ExportCensus(const char** names, uint64_t* counts, size_t capacity);
 
 #if defined(__SWITCH__)
 extern "C" void RexSwitchPerfAdd(unsigned id, uint64_t value);
-#define REX_SYS_COUNT(id, n) RexSwitchPerfAdd((id), static_cast<uint64_t>(n))
+// Game-code batch 4, idea 260 (2026-12-14): whether anybody reads the counters, looked at here and not behind a call
+// (switch_perf.cpp; false in a build that writes no report).
+namespace rex::syscount {
+// (port 1493: read in place, hidden and as one plain load: rex/hot_data.h)
+REX_IN_PROGRAM extern std::atomic<bool> g_switch_counting;
+}
+// Port 1696 (host code round, 2026-12-27): is there a reader for the frame's times that nothing but the 10 s reports prints? Not in a
+// player's build (log_level "off"): what is measured for them every frame (looks at the clock, sums under a lock) is then not measured.
+// Apart from g_switch_counting: renut_report_pacing_only prints them at log_level "warn", and a log switched on during play does too
+// (ReportsMayCome, logging.cpp).
+namespace rex::syscount {
+REX_IN_PROGRAM extern std::atomic<bool> g_frame_reports;
+[[gnu::always_inline]] inline bool ReportIsWritten() { return LoadPlain(g_frame_reports); }
+inline void ReportsMayCome() { g_frame_reports.store(true, std::memory_order_relaxed); }
+}
+#define REX_SYS_COUNT(id, n)                                                     \
+  do {                                                                           \
+    if (::rex::LoadPlain(::rex::syscount::g_switch_counting))                    \
+      RexSwitchPerfAdd((id), static_cast<uint64_t>(n));                          \
+  } while (0)
+#define REX_SYS_SWITCH_COUNT(id, n) REX_SYS_COUNT((id), (n))  // port 405
 #define REX_SYS_CENSUS(id, n) ((void)0)
 #define REX_SYS_CENSUS_SITE(id) ((void)0)
 #else
+namespace rex::syscount {
+inline bool ReportIsWritten() { return true; }  // (port 1696)
+inline void ReportsMayCome() {}
+}
+#define REX_SYS_SWITCH_COUNT(id, n) ((void)0)  // port 405
 #define REX_SYS_CENSUS_SITE(id) ::rex::syscount::CensusSite((id))
 #define REX_SYS_COUNT(id, n) ::rex::syscount::Census((id), static_cast<uint64_t>(n))
 #define REX_SYS_CENSUS(id, n) ::rex::syscount::Census((id), static_cast<uint64_t>(n))

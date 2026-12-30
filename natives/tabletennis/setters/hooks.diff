@@ -1,0 +1,1086 @@
+diff --git a/app/src/renut_engine/gpu/d3d/hooks/draw.cpp b/app/src/renut_engine/gpu/d3d/hooks/draw.cpp
+index f12247ee..a0e148cf 100644
+--- a/app/src/renut_engine/gpu/d3d/hooks/draw.cpp
++++ b/app/src/renut_engine/gpu/d3d/hooks/draw.cpp
+@@ -45,6 +45,7 @@
+ #include "renut_engine/gpu/render/surfaces.h"
+ #include "renut_engine/gpu/render/textures.h"  // port 618: NoteResolvedTextureVa
+ #include "renut_engine/gpu/backend/video.h"
++#include "renut_engine/gpu/d3d/hooks/tt_bindings.h"  // tabletennis-nx (2026-12-29)
+ #include "profiler/profiler.h"  // katamari-nx: the frame boundary at Present
+ #include <atomic>
+ #include <rex/cvar.h>
+@@ -486,8 +487,8 @@ void TtResolve_hook(u32 device, u32 flags, u32 rect_va, u32 dest_texture, u32 po
+ void Rr6EndVertices(u32 /*device*/) {}
+ 
+ // rr6-nx: the setters that keep a binding on Renut's own objects in this XDK (zuma-nx's reading of sub_82124A50).
+-u32 g_rr6_vs = 0, g_rr6_ps = 0;
+-void Rr6SetVertexShader(u32 device, u32 shader) {
++u32 &g_rr6_vs = native::tt::g_bound.vertex_shader, &g_rr6_ps = native::tt::g_bound.pixel_shader;  // tabletennis-nx (2026-12-29)
++[[gnu::noinline]] void Rr6SetVertexShader(u32 device, u32 shader) {  // (what the short way leaves, as the next: TT_QUICK_HOOK below)
+   u32 old = 0;
+   if (shader != g_rr6_vs) {
+     native::Rr6Bind(shader);
+@@ -497,8 +498,8 @@ void Rr6SetVertexShader(u32 device, u32 shader) {
+   native::SetVertexShader(native::DeviceAt(device), shader);
+   native::Rr6Unbind(old);  // after the setter, as in state.cpp's Rr6Rebind
+ }
+-constexpr u32 kTtDeviceOffsetPixelShader = 12944;  // tabletennis-nx: XDK 2.0.2417's current pixel shader (SetPixelShader's store)
+-void Rr6SetPixelShader(u32 device, u32 shader) {
++constexpr u32 kTtDeviceOffsetPixelShader = native::tt::kGamesPixelShader;  // tabletennis-nx: XDK 2.0.2417's current pixel shader (SetPixelShader's store)
++[[gnu::noinline]] void Rr6SetPixelShader(u32 device, u32 shader) {
+   u32 old = 0;
+   if (shader != g_rr6_ps) {
+     native::Rr6Bind(shader);
+@@ -521,7 +522,7 @@ void Rr6SetPixelShader(u32 device, u32 shader) {
+ // own current shader at +20476 (an unused private word of Renut's device), AddRefs the new one and releases the old
+ // itself, then calls this bind, which here hands the shader to Renut (the original stores it at +12948, Renut's tile
+ // rectangles, with a reference of its own, and writes the program packet's words). The references are the game's.
+-void TtVertexShaderBind_hook(u32 device, u32 shader) {
++[[gnu::noinline]] void TtVertexShaderBind_hook(u32 device, u32 shader) {
+   native::SetVertexShader(native::DeviceAt(device), shader);
+ }
+ 
+@@ -988,6 +989,10 @@ RENUT_QUICK_HOOK(D3DDevice_SetPixelShader_hook,
+                      ::renut::gpu::native::setters::AsksForRecords())  // port 1831
+                    ::renut::gpu::ask_ahead::Shader(ctx.r4.u32);
+                  return true;)
++// tabletennis-nx (2026-12-29): this game's (d3d/hooks/tt_bindings.h).
++TT_QUICK_HOOK(Rr6SetVertexShader, return ::renut::gpu::native::tt::SetVertexShader(d, ctx.r4.u32);)
++TT_QUICK_HOOK(Rr6SetPixelShader, return ::renut::gpu::native::tt::SetPixelShader(d, ctx.r4.u32);)
++TT_QUICK_HOOK(TtVertexShaderBind_hook, ::renut::gpu::native::tt::BindVertexShader(d, ctx.r4.u32); return true;)
+ }  // namespace banjo::renut_gpu
+ BANJO_RENUT_UNHOOKED_HOOK_SHARED(unlinked_82237FE8, D3DDevice_BeginExport_hook);  // D3DDevice_BeginExport  // rr6-nx: not hooked in this XDK; Katamari 82237FE8
+ BANJO_RENUT_UNHOOKED_HOOK_SHARED(unlinked_82237D80, D3DDevice_EndExport_hook);  // D3DDevice_EndExport  // rr6-nx: not hooked in this XDK; Katamari 82237D80
+diff --git a/app/src/renut_engine/gpu/d3d/hooks/resource.cpp b/app/src/renut_engine/gpu/d3d/hooks/resource.cpp
+index 341c06fa..1316b94c 100644
+--- a/app/src/renut_engine/gpu/d3d/hooks/resource.cpp
++++ b/app/src/renut_engine/gpu/d3d/hooks/resource.cpp
+@@ -58,6 +58,7 @@
+ #include "renut_engine/gpu/guest/resources.h"
+ #include "renut_engine/gpu/render/surfaces.h"
+ #include "renut_engine/gpu/render/textures.h"
++#include "renut_engine/gpu/d3d/hooks/tt_bindings.h"  // tabletennis-nx (2026-12-29)
+ #include "renut_engine/gpu/render/resolved_va_table.h"  // port 618: GuestPixelWord
+ #include "renut_engine/gpu/backend/video.h"
+ #include "renut_engine/gpu/host30_ab.h"  // renut-ultimate (2026-12-18): group A/B targets 695-699
+@@ -1711,6 +1712,33 @@ u32 D3DDevice_CreateIndexBuffer_hook(u32 length, u32 usage, u32 format) {
+ // Sync at base 74c526033 (port 778, fixed ctx): these functions are hooked at file scope too (BANJO_RENUT_HOOK), so their
+ // REX_EXTERN declarations go at file scope as well: on the Switch a guest function's name is an object now, and one
+ // declared in the unnamed namespace and again at file scope is ambiguous (the prompts' "reference is ambiguous").
++// tabletennis-nx (2026-12-29): d3d/hooks/tt_bindings.h.
++REXCVAR_DEFINE_BOOL(tt_bind_short_way, true, "Tabletennis",
++                    "The setters of textures, vertex and index buffers, declarations and shaders bind the game's own objects in one go on "
++                    "the drawing device, with the words of each shadow header kept beside its address. false: through the general functions")
++    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
++REXCVAR_DEFINE_BOOL(tt_bind_short_way_verify, false, "Tabletennis",
++                    "Every bind by tt_bind_short_way is held against what the general functions would leave (the shadow's words, the "
++                    "device's, the counts and the fence); differences are logged and counted ([tt bind])")
++    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
++REXCVAR_DEFINE_BOOL(tt_mesh_draw_in_one, true, "Tabletennis",
++                    "With tt_bind_short_way: the game's function that binds a mesh's buffers and draws it (sub_820EE710) is one host function, "
++                    "which asks for the next mesh's lines from the last frame's list. false: the game's own code")
++    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
++REXCVAR_DEFINE_BOOL(tt_states_in_one, true, "Tabletennis",
++                    "The render and sampler states of an effect's pass, and their defaults at its end, are gathered and set with one change of "
++                    "each word of the device (d3d/state_list.h); so are all states and samplers when the game begins a way of drawing "
++                    "(sub_82226048, sub_8215B638). false: a setter's call a state")
++    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
++REXCVAR_DEFINE_BOOL(tt_state_lists_kept, true, "Tabletennis",
++                    "With tt_states_in_one: what a pass's list of states comes to, and the defaults at its end, is worked out once and kept with a "
++                    "copy of the list, which each use compares (d3d/kept_states.h). tt_states_in_one_verify holds it against the setters. Off: "
++                    "worked out at each pass")
++    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
++REXCVAR_DEFINE_BOOL(tt_states_in_one_verify, false, "Tabletennis",
++                    "With tt_states_in_one: the same states are set by their setters as well, from the same start, and the device compared byte "
++                    "for byte; differences are logged and counted ([tt bind])")
++    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+ REX_IMPORT(__imp__sub_82354358, Rr6GuestAddRef, u32(u32));  // wik-nx: RR6 sub_82254608 (D3DResource_AddRef, struct signature)  // tabletennis-nx: Wik sub_8233DCE0 (D3DResource_AddRef, struct signature)
+ REX_IMPORT(__imp__sub_823543C0, Rr6GuestRelease, u32(u32));  // wik-nx: RR6 sub_82254B88 (D3DResource_Release, struct signature)  // tabletennis-nx: Wik sub_8233E260 (D3DResource_Release, struct signature)
+ REX_IMPORT(__imp__sub_82354440, Rr6GuestGetType, u32(u32));  // wik-nx: RR6 sub_82254670 (D3DResource_GetType, struct signature)  // tabletennis-nx: Wik sub_8233DD48 (D3DResource_GetType, struct signature)
+@@ -1756,6 +1784,20 @@ template <class Fresh>
+   return shadow;
+ }
+ 
++// tabletennis-nx (2026-12-29): with the setters' short way on, what a shadow holds is kept beside its address (tt::g_kept). So the general
++// functions write a shadow only when the game's header has other words, and take the entry away first, under the lock.
++bool TtShortWayOn() {
++  static std::atomic<int8_t> slot{0};
++  return ::rex::LatchedFlag(slot, [] { return bool(REXCVAR_GET(tt_bind_short_way)); });
++}
++template <native::KeptKind kKind>
++bool TtShadowHolds(u32 va, u32 shadow) {
++  return native::ImageOf<kKind>(GuestPtr<const u8>(va)) == native::ImageOfShadow<kKind>(GuestPtr<const u8>(shadow));
++}
++void TtForget(u32 va, native::KeptKind kind) {  // g_rr6_shadow_mutex held
++  native::tt::g_kept.Forget(native::KeptHeaders::KeyOf(va, kind));
++}
++
+ bool Rr6IsRenutObject(u32 resource) {
+   if (const int fast = records::OursFast(resource); fast >= 0)  // rr6-nx (2026-11-08, rr6_records_lockfree)
+     return fast != 0;
+@@ -1797,8 +1839,17 @@ u32 Rr6ShadowTexture(u32 texture) {
+   if (!shadow)
+     return 0;
+   auto *t = GuestPtr<be_u32>(shadow);
+-  for (u32 i = 0; i < 6; ++i)
+-    t[7 + i] = u32(g[4 + i]);  // the fetch constant: XDK 2135's +16 to N&B's +0x1C
++  const auto fill = [&] {
++    for (u32 i = 0; i < 6; ++i)
++      t[7 + i] = u32(g[4 + i]);  // the fetch constant: XDK 2135's +16 to N&B's +0x1C
++  };
++  if (!TtShortWayOn()) {
++    fill();
++  } else if (!TtShadowHolds<native::KeptKind::kTexture>(texture, shadow)) {
++    std::lock_guard lock(g_rr6_shadow_mutex);
++    TtForget(texture, native::KeptKind::kTexture);
++    fill();
++  }
+   return shadow;
+ }
+ 
+@@ -2446,6 +2497,12 @@ u32 Rr6IndexBufferShadow(u32 index_buffer) {
+   if (!shadow)
+     return 0;
+   auto *h = GuestPtr<be_u32>(shadow);
++  if (TtShortWayOn()) {
++    if (u32(h[1]) && TtShadowHolds<KeptKind::kIndices>(index_buffer, shadow))
++      return shadow;
++    std::lock_guard lock(g_rr6_shadow_mutex);
++    TtForget(index_buffer, KeptKind::kIndices);
++  }
+   const bool is32 = (u32(g[0]) & 0x80000000u) != 0;
+   h[0] = (is32 ? 0xC0000000u : 0x20000000u) | 0x100002u;  // as D3DDevice_CreateIndexBuffer_hook's (format 6 / 1)
+   h[1] = 1u;
+@@ -2467,6 +2524,12 @@ u32 Rr6VertexBufferShadow(u32 vertex_buffer) {
+   if (!shadow)
+     return 0;
+   auto *h = GuestPtr<be_u32>(shadow);
++  if (TtShortWayOn()) {
++    if (u32(h[1]) && TtShadowHolds<KeptKind::kVertices>(vertex_buffer, shadow))
++      return shadow;
++    std::lock_guard lock(g_rr6_shadow_mutex);
++    TtForget(vertex_buffer, KeptKind::kVertices);
++  }
+   h[0] = 0x100001u;
+   h[1] = 1u;
+   h[5] = 0xFFFF0000u;
+@@ -2520,6 +2583,65 @@ u32 Rr6AddRefAny(u32 resource) {
+   return Rr6AddRef(resource);
+ }
+ 
++// tabletennis-nx (2026-12-29): the setters' short way (d3d/hooks/tt_bindings.h): what it keeps, and what it leaves to a call.
++namespace tt {
++constinit Bindings g_bound{};
++constinit KeptHeaders g_kept{};
++constinit GroupSeq g_groups{};
++static bool CheckingBindings() {
++  static std::atomic<int8_t> slot{0};
++  return ::rex::LatchedFlag(slot, [] { return bool(REXCVAR_GET(tt_bind_short_way_verify)); });
++}
++u32 FillShadow(u32 key) {
++  const u32 va = key & ~3u;
++  const KeptKind kind = KeptKind(key & 3);
++  const u32 shadow = kind == KeptKind::kTexture   ? Rr6ShadowTexture(va)
++                     : kind == KeptKind::kIndices ? Rr6IndexBufferShadow(va)
++                                                  : Rr6VertexBufferShadow(va);
++  if (!shadow)
++    return 0;
++  // (The words as the shadow has them: under the lock nobody else writes them.)
++  std::lock_guard lock(g_rr6_shadow_mutex);
++  const u8 *const at = GuestPtr<const u8>(shadow);
++  g_kept.Keep(key, shadow,
++              kind == KeptKind::kTexture   ? ImageOfShadow<KeptKind::kTexture>(at)
++              : kind == KeptKind::kIndices ? ImageOfShadow<KeptKind::kIndices>(at)
++                                           : ImageOfShadow<KeptKind::kVertices>(at));
++  return shadow;
++}
++[[gnu::cold]] void DestroyUnbound(u32 resource) {
++  std::atomic_thread_fence(std::memory_order_acquire);
++  Rr6GuestDestroy(resource);
++  Rr6DropShadow(resource);
++}
++// Open while the setters have their drawing device, it is the one whose fence an unbind takes (GlobalDevice), and SetTexture(0) leaves the fetch
++// constant alone.
++void RefreshBindings() {
++  using ::banjo::renut_gpu::TtAbOn;  // (each way leaves the device, the slots and the counts as the other does: they may change at any frame)
++  static std::atomic<int8_t> states_slot{0};
++  const u64 plain = g_setter_hot.plain;
++  g_bound.states_device =
++      ::rex::LatchedFlag(states_slot, [] { return bool(REXCVAR_GET(tt_states_in_one)); }) && TtAbOn(100503) ? StatesDevice(plain) : 0;
++  g_bound.starts_device = TtAbOn(100505) ? g_bound.states_device : 0;
++  static std::atomic<int8_t> states_verify_slot{0};
++  g_bound.states_checked = ::rex::LatchedFlag(states_verify_slot, [] { return bool(REXCVAR_GET(tt_states_in_one_verify)); });
++  static std::atomic<int8_t> lists_slot{0};
++  g_bound.lists_kept = ::rex::LatchedFlag(lists_slot, [] { return bool(REXCVAR_GET(tt_state_lists_kept)); }) && TtAbOn(100504);
++  if (!TtShortWayOn())
++    return;
++  void *host;
++  const bool open = plain != kNoPlainDevice && !g_setter_hot.null_clears && u32(plain) == GlobalDevice() &&
++                    (g_bound.heap_bytes || records::HeapBlock(&g_bound.heap_va, &g_bound.heap_bytes, &host));
++  g_bound.device = open && !CheckingBindings() && TtAbOn(100501) ? u32(plain) : 0;
++  g_bound.checked = open && CheckingBindings() ? u32(plain) : 0;
++  static std::atomic<int8_t> mesh_slot{0};
++  g_bound.mesh_device = ::rex::LatchedFlag(mesh_slot, [] { return bool(REXCVAR_GET(tt_mesh_draw_in_one)); }) && TtAbOn(100502) ? g_bound.device : 0;
++  g_bound.textures_device = TtAbOn(100508) ? g_bound.device : 0;
++  g_bound.asks_meshes = TtAbOn(100506);
++  g_groups.Frame();
++}
++}  // namespace tt
++
+ // Port 951 (hydro-thunder-nx): the texture the game's own CreateTexture makes, for the device's automatic front buffer.
+ u32 CreateTexture(u32 width, u32 height, u32 depth, u32 levels, u32 usage, u32 format, u32 pool, u32 type) {
+   return D3DDevice_CreateTexture_hook(width, height, depth, levels, usage, format, pool, type);
+@@ -2565,6 +2687,7 @@ void RefSeqFrame() {
+     seen_lines = list_once;
+   }
+   g_ref_seq.Frame();
++  tt::RefreshBindings();
+ }
+ 
+ } // namespace renut::gpu::native
+@@ -2576,6 +2699,32 @@ struct QuickHook<D3DResource_AddRef_hook> {
+   static constexpr bool kHas = true;
+   [[gnu::always_inline]] static bool Run(PPCContext &ctx, uint8_t *base) { return QuickRefCount<true>(ctx, base); }
+ };
++// tabletennis-nx (2026-12-29): the game's calls for Renut's own objects (shaders, declarations, buffers), as the two above but without the list of
++// what is counted next: there is little left to ask for ahead.
++template <bool Up>
++[[gnu::always_inline]] inline bool QuickOwnRefCount(PPCContext &ctx, uint8_t *base) {
++#if defined(__SWITCH__)
++  const u32 resource = ctx.r3.u32;
++  u64 count;
++  if (!::renut::gpu::native::tt::Ours(resource) || !CountReference<Up>(base + resource, &count)) [[unlikely]]
++    return false;
++  ctx.r3.u64 = count;
++  return true;
++#else
++  (void)ctx, (void)base;
++  return false;
++#endif
++}
++template <>
++struct QuickHook<Rr6AddRef> {
++  static constexpr bool kHas = true;
++  [[gnu::always_inline]] static bool Run(PPCContext &ctx, uint8_t *base) { return QuickOwnRefCount<true>(ctx, base); }
++};
++template <>
++struct QuickHook<Rr6Release> {
++  static constexpr bool kHas = true;
++  [[gnu::always_inline]] static bool Run(PPCContext &ctx, uint8_t *base) { return QuickOwnRefCount<false>(ctx, base); }
++};
+ template <>
+ struct QuickHook<D3DResource_Release_hook> {
+   static constexpr bool kHas = true;
+diff --git a/app/src/renut_engine/gpu/d3d/hooks/state.cpp b/app/src/renut_engine/gpu/d3d/hooks/state.cpp
+index 412348af..66f3734d 100644
+--- a/app/src/renut_engine/gpu/d3d/hooks/state.cpp
++++ b/app/src/renut_engine/gpu/d3d/hooks/state.cpp
+@@ -22,6 +22,8 @@
+ 
+ #include "renut_engine/gpu/d3d/d3d_native.h"
+ #include "renut_engine/gpu/d3d/d3d_native_setters.h"  // port 1402
++#include "renut_engine/gpu/d3d/hooks/tt_bindings.h"  // tabletennis-nx (2026-12-29)
++#include "renut_engine/gpu/d3d/kept_states.h"        // tabletennis-nx (2026-12-29), state_list.h with it
+ #include "renut_engine/gpu/guest/guest_memory.h"
+ #include "renut_engine/gpu/banjo_renut_tuning.h"  // blur-nx (2026-11-10, port 76; its key 213): OcclusionQueriesOn
+ #include "renut_engine/gpu/log.h"
+@@ -45,7 +47,10 @@
+ #include <algorithm>
+ #include <bit>
+ #include <chrono>
++#include <ranges>
++#include <span>
+ #include <thread>  // port 1091
++#include <vector>
+ 
+ #include <rex/cvar.h>
+ #include "renut_engine/gpu/d3d/gpu_constants_rule.h"  // port 2022 (tested)
+@@ -153,8 +158,12 @@ u32 AddRefResource(u32 resource) {
+ // 2.0.2135's own objects"). Renut's state code sees the object's shadow. What each slot holds as the game knows it is kept
+ // here: one title device in this game (1 CreateDevice call site).
+ constexpr u32 kRr6Samplers = 26, kRr6Streams = 16, kRr6Targets = 4;
+-u32 g_rr6_textures[kRr6Samplers] = {}, g_rr6_streams[kRr6Streams] = {}, g_rr6_targets[kRr6Targets] = {};
+-u32 g_rr6_depth = 0, g_rr6_indices = 0, g_rr6_declaration = 0;
++// tabletennis-nx (2026-12-29): with the setters' short way in one block (d3d/hooks/tt_bindings.h).
++u32 (&g_rr6_textures)[kRr6Samplers] = native::tt::g_bound.textures;
++u32 (&g_rr6_streams)[kRr6Streams] = native::tt::g_bound.streams;
++u32 (&g_rr6_targets)[kRr6Targets] = native::tt::g_bound.targets;
++u32 &g_rr6_depth = native::tt::g_bound.depth, &g_rr6_indices = native::tt::g_bound.indices,
++    &g_rr6_declaration = native::tt::g_bound.declaration;
+ 
+ // Binds the new and returns the old, for the caller to unbind after the native setter: that setter fences what it replaces
+ // (TagResourceFence), and an old object unbound first may be gone by then, its fence landing in the record heap's free list.
+@@ -167,7 +176,120 @@ inline u32 Rr6Rebind(u32 &slot, u32 value) {
+   return old;
+ }
+ 
+-void Rr6SetTexture(u32 device, u32 sampler, u32 texture) {
++// tabletennis-nx (2026-12-29): tt_bind_short_way_verify. A bind goes the short way, as the hooks take it, and then every word is held against
++// what the general functions make of the same call. False: the short way left the call to them, or nothing is checked.
++namespace bind_check {
++using namespace native;
++std::atomic<u64> g_calls{0}, g_general{0}, g_different{0};
++u32 Word(u32 va) { return *GuestPtr<const be_u32>(va); }
++void Hold(bool same, const char *what, u32 slot, u32 to) {
++  if (!same && g_different.fetch_add(1, std::memory_order_relaxed) < 32)
++    RGPU_WARN("[tt bind] {} differs: slot {}, object {:08X}", what, slot, to);
++}
++// A word of the device: as it was, as it is with the states set in one go, and with the setters; the chunks marked by both.
++void HoldWord(bool same, const char *what, u32 at, u32 key, u32 was, u32 in_one, u32 by_setters, u64 marks, u64 setters_marks) {
++  if (!same && g_different.fetch_add(1, std::memory_order_relaxed) < 32)
++    RGPU_WARN("[tt bind] {} differs: the device's word +{:X} (item {:08X}): was {:08X}, is {:08X}, with the setters {:08X}; marked {:016X}, by the "
++              "setters {:016X}",
++              what, at, key, was, in_one, by_setters, marks, setters_marks);
++}
++void CountCall() {
++  const u64 n = g_calls.fetch_add(1, std::memory_order_relaxed) + 1;
++  if (n % 1000000 == 0)
++    RGPU_INFO("[tt bind] {} calls checked, {} left to the general way, {} differences", n, g_general.load(), g_different.load());
++}
++template <KeptKind kKind, u32 kWords, class Call, class Rest>
++bool Run(u32 device, u32 slot, u32 slot_at, u32 fetch_at, u32 to, u32 old, Call call, Rest rest) {
++  const u64 plain = g_setter_hot.plain;
++  if (tt::g_bound.checked != device || u32(plain) != device) [[likely]]
++    return false;
++  const setters::PlainDevice d = tt::ShortDevice(plain);
++  constexpr u32 kBinds = 0x00F80000;
++  const bool of_game = to && !tt::Ours(to), old_of_game = old && !tt::Ours(old);
++  const u32 to_was = of_game ? Word(to) : 0, old_was = old_of_game ? Word(old) : 0, previous = d.W(slot_at);
++  u32 was[kWords + 1];
++  for (u32 i = 0; i < kWords; ++i)
++    was[i] = d.W(fetch_at + 4 * i);
++  CountCall();
++  if (!call(d)) {
++    g_general.fetch_add(1, std::memory_order_relaxed);
++    return false;
++  }
++  const u32 fence = d.W(off::FenceTag);
++  if (to != old && of_game)
++    Hold(((Word(to) ^ (to_was + kOneBind)) & kBinds) == 0, "the new object's count", slot, to);
++  if (to != old && old_of_game && ((old_was - kOneBind) & kBindsAndReferences)) {
++    Hold(((Word(old) ^ (old_was - kOneBind)) & kBinds) == 0, "the old object's count", slot, old);
++    Hold(Word(old + 4) == fence, "the old object's fence", slot, old);
++  }
++  const u32 shadow = d.W(slot_at);
++  if (!to) {
++    Hold(!shadow, "the empty slot", slot, to);
++  } else if (shadow) {
++    Hold(ImageOf<kKind>(GuestPtr<const u8>(to)) == ImageOfShadow<kKind>(GuestPtr<const u8>(shadow)), "the shadow's words", slot, to);
++    const u32 general = kKind == KeptKind::kTexture ? Rr6TextureShadow(to) : kKind == KeptKind::kIndices ? Rr6IndexBufferShadow(to) : Rr6VertexBufferShadow(to);
++    Hold(general == shadow, "the shadow", slot, to);
++    const u32 common = kKind == KeptKind::kTexture ? 0x100003u
++                       : kKind == KeptKind::kVertices ? 0x100001u : (Word(to) >> 31 ? 0xC0000000u : 0x20000000u) | 0x100002u;
++    Hold(Word(shadow) == common && Word(shadow + 4) == 1 && Word(shadow + 20) == 0xFFFF0000u, "the shadow's head", slot, to);
++  } else {
++    Hold(false, "the shadow (none)", slot, to);
++  }
++  if (kKind == KeptKind::kTexture && previous)
++    Hold(Word(previous + 8) == fence, "the old shadow's fence", slot, previous);
++  const u64 marks = g_touch[SlotOfMark(u32(plain >> 32))].chunks;
++  bool marked = previous == shadow || (marks & setters::TouchBitInChunks(slot_at)), same = true;
++  for (u32 i = 0; i < kWords; ++i) {
++    const bool other = d.W(fetch_at + 4 * i) != was[i];
++    marked = marked && (!other || (marks & setters::TouchBitInChunks(fetch_at + 4 * i)));
++    same = same && !other;
++  }
++  Hold(marked, "a changed word's mark", slot, to);
++  if (!to)
++    Hold(same, "the fetch words", slot, to);
++  else if (shadow)
++    Hold(rest(d, GuestPtr<const u8>(shadow)), "the device's words", slot, to);
++  return true;
++}
++bool Texture(u32 device, u32 sampler, u32 texture) {
++  if (sampler >= kRr6Samplers)
++    return false;
++  const u32 at = setters::Fetch(sampler, 0);
++  return Run<KeptKind::kTexture, 6>(
++      device, sampler, off::Textures + sampler * 4, at, texture, g_rr6_textures[sampler],
++      [&](setters::PlainDevice d) { return tt::SetTexture(d, sampler, texture); },
++      [&](setters::PlainDevice d, const u8 *shadow) {
++        const TextureFetchChange c =
++            ChangedFetchWords(shadow, d.bytes + at, d.B(setters::kMaxMipLevel + sampler), d.B(setters::kMinMipLevel + sampler));
++        return !(c.pair[0] | c.pair[1] | c.pair[2]);
++      });
++}
++bool Stream(u32 device, u32 stream, u32 buffer, u32 offset, u32 stride) {
++  if (stream >= kRr6Streams)
++    return false;
++  const u32 at = off::VertexFetch + (17 - stream) * 8;
++  return Run<KeptKind::kVertices, 2>(
++             device, stream, off::StreamSources + stream * 4, at, buffer, g_rr6_streams[stream],
++             [&](setters::PlainDevice d) {
++               const bool done = tt::SetStreamSource(d, stream, buffer, offset, stride);
++               Hold(!done || d.B(off::StreamStrides + stream) == u8(stride >> 2), "the stride", stream, buffer);
++               return done;
++             },
++             [&](setters::PlainDevice d, const u8 *shadow) {
++               const auto *h = reinterpret_cast<const be_u32 *>(shadow);
++               return d.W(at) == GpuAddress(u32(h[6]) + offset) && d.W(at + 4) == u32(h[7]) - offset;
++             });
++}
++bool Indices(u32 device, u32 buffer) {
++  return Run<KeptKind::kIndices, 0>(
++      device, 0, off::IndexBuffer, 0, buffer, g_rr6_indices, [&](setters::PlainDevice d) { return tt::SetIndices(d, buffer); },
++      [](setters::PlainDevice, const u8 *) { return true; });
++}
++}  // namespace bind_check
++
++QUICK_HOOKS_REST void Rr6SetTexture(u32 device, u32 sampler, u32 texture) {
++  if (bind_check::Texture(device, sampler, texture))
++    return;
+   const u32 old = sampler < kRr6Samplers ? Rr6Rebind(g_rr6_textures[sampler], texture) : 0;
+   native::SetTexture(native::DeviceAt(device), sampler, native::Rr6TextureShadow(texture));
+   native::Rr6Unbind(old);
+@@ -231,18 +353,22 @@ u32 Rr6GetDepthStencil(u32 device) {
+     native::Rr6AddRefAny(surface);
+   return surface;
+ }
+-void Rr6SetStreamSource(u32 device, u32 stream, u32 vertex_buffer, u32 offset, u32 stride) {
++QUICK_HOOKS_REST void Rr6SetStreamSource(u32 device, u32 stream, u32 vertex_buffer, u32 offset, u32 stride) {
++  if (bind_check::Stream(device, stream, vertex_buffer, offset, stride))
++    return;
+   const u32 old = stream < kRr6Streams ? Rr6Rebind(g_rr6_streams[stream], vertex_buffer) : 0;
+   native::SetStreamSource(native::DeviceAt(device), stream, native::Rr6VertexBufferShadow(vertex_buffer), offset,
+                           stride);  // tabletennis-nx
+   native::Rr6Unbind(old);
+ }
+-void Rr6SetIndices(u32 device, u32 index_buffer) {
++QUICK_HOOKS_REST void Rr6SetIndices(u32 device, u32 index_buffer) {
++  if (bind_check::Indices(device, index_buffer))
++    return;
+   const u32 old = Rr6Rebind(g_rr6_indices, index_buffer);
+   native::SetIndices(native::DeviceAt(device), native::Rr6IndexBufferShadow(index_buffer));  // tabletennis-nx
+   native::Rr6Unbind(old);
+ }
+-void Rr6SetVertexDeclaration(u32 device, u32 declaration) {
++QUICK_HOOKS_REST void Rr6SetVertexDeclaration(u32 device, u32 declaration) {
+   const u32 old = Rr6Rebind(g_rr6_declaration, declaration);
+   native::SetVertexDeclaration(native::DeviceAt(device), declaration);
+   native::Rr6Unbind(old);
+@@ -1350,7 +1476,20 @@ RENUT_QUICK_HOOK(D3DDevice_SetRenderTarget_hook, NoteSurfaceHeader(ctx.r5.u32);
+ RENUT_QUICK_HOOK(D3DDevice_SetDepthStencilSurface_hook, NoteSurfaceHeader(ctx.r4.u32);
+                  setters::SetDepthStencilSurface(d.id, d.base, ctx.r4.u32); return true;)
+ RENUT_QUICK_HOOK(D3D_SetSurfaceInfo_hook, setters::SetSurfaceInfo(d.id, d.base, ctx.r4.u32); return true;)
++// tabletennis-nx (2026-12-29): this game's setters (d3d/hooks/tt_bindings.h).
++namespace tt = ::renut::gpu::native::tt;
++TT_QUICK_HOOK(Rr6SetTexture, return tt::SetTexture(d, ctx.r4.u32, ctx.r5.u32);)
++TT_QUICK_HOOK(Rr6SetStreamSource, return tt::SetStreamSource(d, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32, ctx.r7.u32);)
++TT_QUICK_HOOK(Rr6SetIndices, return tt::SetIndices(d, ctx.r4.u32);)
++TT_QUICK_HOOK(Rr6SetVertexDeclaration, return tt::SetVertexDeclaration(d, ctx.r4.u32);)
+ }  // namespace banjo::renut_gpu
++namespace renut::gpu::native::tt {
++bool SetIndicesSlow(u64 plain, u8 *base, u32 to) { return SetIndices<Way::kSlow>(PlainDevice(plain, base), to); }
++bool SetStreamSourceSlow(u64 plain, u8 *base, u32 stream, u32 to, u32 offset, u32 stride) {
++  return SetStreamSource<Way::kSlow>(PlainDevice(plain, base), stream, to, offset, stride);
++}
++bool SetTextureSlow(u64 plain, u8 *base, u32 sampler, u32 to) { return SetTexture<Way::kSlow>(PlainDevice(plain, base), sampler, to); }
++}  // namespace renut::gpu::native::tt
+ 
+ // Render states, by their index in N&B's table (off_82E506F0).
+ BANJO_RENUT_HOOK(sub_82355600, SetRenderStateHook<10>);  // D3DDevice_SetRenderState_ZEnable  // rr6-nx: the game's state table; Katamari 824DC2F8  // wik-nx: RR6 sub_82255838 (D3DDevice_SetRenderState_ZEnable, struct signature)  // tabletennis-nx: Wik sub_8233ED80 (D3DDevice_SetRenderState_ZEnable, struct signature)
+@@ -1656,9 +1795,14 @@ void TtUnbindIndicesStreams(PPCRegister &r3, PPCRegister &r4, PPCRegister &r10,
+                             PPCRegister &r30, PPCRegister &r31) {
+   *GuestPtr<be_u32>(r11.u32 - 28296) = r10.u32;  // stw r10,-28296(r11): the game's counter
+   const u32 device = r30.u32;
+-  Rr6SetIndices(device, 0);
++  // tabletennis-nx (2026-12-29): the short way (an empty slot stays as it is).
++  const u64 plain = native::g_setter_hot.plain;
++  const bool short_way = native::tt::ShortWay(plain, device);
++  if (!short_way || !native::tt::SetIndices(native::tt::ShortDevice(plain), 0))
++    Rr6SetIndices(device, 0);
+   for (u32 stream = 0; stream < 4; ++stream)
+-    Rr6SetStreamSource(device, stream, 0, 0, 0);
++    if (!short_way || !native::tt::SetStreamSource(native::tt::ShortDevice(plain), stream, 0, 0, 0))
++      Rr6SetStreamSource(device, stream, 0, 0, 0);
+   r29.u64 = device + 12580;
+   r31.u64 = 0;
+   r11.u64 = 0x82630000u;
+@@ -1668,15 +1812,585 @@ void TtUnbindIndicesStreams(PPCRegister &r3, PPCRegister &r4, PPCRegister &r10,
+ 
+ // sub_820EE710: inlined SetStreamSource(1, NULL) at 0x820EE798..0x820EE7DC (the device in r31).
+ void TtUnbindStream1(PPCRegister &r31) {
++  const u64 plain = native::g_setter_hot.plain;
++  if (native::tt::ShortWay(plain, r31.u32) && native::tt::SetStreamSource(native::tt::ShortDevice(plain), 1, 0, 0, 0))
++    return;
+   Rr6SetStreamSource(r31.u32, 1, 0, 0, 0);
+ }
+ 
++// tabletennis-nx (2026-12-29): sub_820EE710 in one go (d3d/hooks/tt_bindings.h, MeshDraw). The game's function goes from line to line, each
++// known only once the one before is here (group, buffers, Direct3D headers), and calls a setter for each buffer; here they are read together,
++// the lines asked for a draw ahead, and the buffers bound in place. The same binds in the same order, and the draw's call.
++namespace {
++// tt_bind_short_way_verify: the game's own function runs, and has to bind and draw what ReadMeshDraw read.
++[[gnu::cold, gnu::noinline]] void CheckedMeshDraw(PPCContext &ctx, uint8_t *base, PPCFunc *original) {
++  const native::tt::MeshDraw m = native::tt::ReadMeshDraw(ctx, [](u32 va) { return GuestPtr<const u8>(va); });
++  rex::ppc::CallGuest(original, ctx, base);
++  const native::tt::Bindings &b = native::tt::g_bound;
++  const bool same = b.indices == m.indices && b.streams[0] == m.vertices && b.streams[1] == m.second_vertices && ctx.r3.u32 == TtDevice() &&
++                    ctx.r4.u32 == m.primitive && ctx.r5.u32 == 0 && ctx.r6.u32 == 0 && ctx.r7.u32 == m.count;
++  const native::setters::PlainDevice d = native::tt::ShortDevice(native::g_setter_hot.plain);
++  bind_check::Hold(same, "a mesh draw", 0, m.key);
++  bind_check::Hold(d.B(native::off::StreamStrides) == u8(m.stride >> 2) && d.B(native::off::StreamStrides + 1) == u8(m.second_stride >> 2),
++                   "a mesh draw's strides", 0, m.key);
++}
++[[gnu::cold, gnu::noinline]] void MeshDrawByGame(PPCContext &ctx, uint8_t *base, PPCFunc *original) {
++  const u32 device = TtDevice();
++  ::banjo::renut_gpu::PreservedNonVolatiles keep(ctx);
++  if (native::tt::g_bound.checked == device && device)
++    CheckedMeshDraw(ctx, base, original);
++  else
++    rex::ppc::CallGuest(original, ctx, base);
++}
++}  // namespace
++BANJO_RENUT_HOOK_RAW(sub_820EE710) {
++  namespace tt = native::tt;
++  const u64 plain = native::g_setter_hot.plain;
++  const native::setters::PlainDevice d(plain, base);
++  const u32 device = u32(*d.Guest(kTtDeviceGlobal));
++  if (u32(plain) != device || tt::g_bound.mesh_device != device) [[unlikely]] {
++    MeshDrawByGame(ctx, base, &__imp__sub_820EE710);
++    return;
++  }
++  if (const u32 old = tt::g_bound.indices)
++    __builtin_prefetch(d.Guest<u8>(old), 1);
++  if (const u32 old = tt::g_bound.streams[0])
++    __builtin_prefetch(d.Guest<u8>(old), 1);
++  const u32 key = (ctx.r3.u32 + 4 * ctx.r4.u32) | u32((ctx.r6.u32 & 0xFF) != 0);
++  const native::GroupDraw *const e = tt::g_groups.Find(key);
++  if (e) [[likely]]
++    tt::AskForMesh(d, e);
++  const tt::MeshDraw m = tt::ReadMeshDraw(ctx, [&](u32 va) { return d.Guest<u8>(va); });
++  using native::KeptHeaders, native::KeptKind;
++  tt::g_groups.Add() = {m.key, m.index_struct, m.vertex_struct, m.indices, m.vertices,
++                        KeptHeaders::SetOf(KeptHeaders::KeyOf(m.indices, KeptKind::kIndices)) |
++                            KeptHeaders::SetOf(KeptHeaders::KeyOf(m.vertices, KeptKind::kVertices)) << 16,
++                        m.second, m.second_vertices};
++  if (!tt::SetIndices<tt::Way::kUnlisted>(d, m.indices)) [[unlikely]]
++    Rr6SetIndices(device, m.indices);
++  if (!tt::SetStreamSource<tt::Way::kUnlisted>(d, 0, m.vertices, 0, m.stride)) [[unlikely]]
++    Rr6SetStreamSource(device, 0, m.vertices, 0, m.stride);
++  if (!tt::SetStreamSource<tt::Way::kUnlisted>(d, 1, m.second_vertices, 0, m.second_stride)) [[unlikely]]
++    Rr6SetStreamSource(device, 1, m.second_vertices, 0, m.second_stride);
++  if (e && tt::g_bound.asks_meshes) [[likely]]
++    tt::AskForNextMesh(d, e);
++  QueuePlainDraw(device, m.primitive, 0, m.count, 0, true);  // what D3DDevice_DrawIndexedVertices_hook does (hooks/draw.cpp; a function without a result: no caller reads a register after it)
++}
++
++// tabletennis-nx (2026-12-29): the textures of an effect's pass, for the native of the game's effects (cpu/hot/natives/n_8244A540.h): (sampler, texture)
++// each. The same binds one after the other, in one function: what they need is known before the first, so their lines are asked for together
++// (each header at both ends, where its shadow is kept, the header of the one it replaces). Returned is the first one, from `from` on, that has to
++// go to the general setter, with all before it bound, or `count`.
++u32 TtSetTextures(u8 *base, u32 device, const u32 *textures, u32 count, u32 from) {
++  namespace tt = native::tt;
++  const native::setters::PlainDevice d(native::g_setter_hot.plain, base);
++  if (u32(d.id) != device || tt::g_bound.textures_device != device) [[unlikely]]
++    return from;
++  if (count - from > 1) {
++    for (u32 k = from; k < count; ++k) {
++      const u32 sampler = textures[2 * k], to = textures[2 * k + 1];
++      if (sampler >= native::setters::kTextureSamplers) [[unlikely]]
++        break;
++      const u32 old = tt::g_bound.textures[sampler];
++      if (to) [[likely]]
++        tt::AskForObject(d, native::KeptHeaders::KeyOf(to, native::KeptKind::kTexture));
++      if (old != to && old)
++        __builtin_prefetch(d.Guest<u8>(old), 1);
++    }
++  }
++  for (; from < count; ++from)
++    if (!tt::SetTexture<tt::Way::kUnlisted>(d, textures[2 * from], textures[2 * from + 1])) [[unlikely]]
++      break;
++  return from;
++}
++
++// tabletennis-nx (2026-12-29): the states of an effect's pass, and their defaults at its end, for the natives of the game's effects
++// (cpu/hot/natives/draw_state.h), set in one go (d3d/state_list.h). A state is an item with a number. Returned is the first item from
++// `from` on that has to go to its setter, with all before it set, or the number of items. Every item has to with another device, or if the
++// device's own tables of setters (+96, +484), which the game calls through, do not hold the functions that are hooked here. They are filled
++// when the device is made (InitializeStateTables) and only read after that: looked at once a frame (TtStatesDevice).
++namespace {
++constexpr u32 kTtRenderSetters = 96, kTtSamplerSetters = 484, kTtDefaultItems = 128 + 1024;
++struct TtSetters {
++  u32 at;
++  u32 word[4];
++};
++constexpr TtSetters Setters(u32 at, u32 a, u32 b, u32 c, u32 d) {
++  return {at, {__builtin_bswap32(a), __builtin_bswap32(b), __builtin_bswap32(c), __builtin_bswap32(d)}};
++}
++// (setter_table_test.py: the hooks' SetRenderStateHook<n> and SetSamplerStateHook<n> stand at these addresses.)
++constexpr TtSetters kTtSetters[] = {
++    Setters(kTtRenderSetters + 4 * 10, 0x82355600, 0x82355688, 0x82355650, 0x82354F48),
++    Setters(kTtRenderSetters + 4 * 14, 0x82354F10, 0x82354FC8, 0x82355398, 0x823554E0),
++    Setters(kTtRenderSetters + 4 * 18, 0x82355100, 0x82355198, 0x82355068, 0x823552A8),
++    Setters(kTtRenderSetters + 4 * 22, 0x82355320, 0x82355230, 0x82354F80, 0x82355438),
++    Setters(kTtRenderSetters + 4 * 26, 0x823554A8, 0x823556D0, 0x82355720, 0x823557A0),
++    Setters(kTtRenderSetters + 4 * 50, 0x82355A98, 0x82355AB0, 0x82355B70, 0x82355C80),
++    Setters(kTtRenderSetters + 4 * 78, 0x823562B8, 0x82356370, 0x82356428, 0x823564E0),  // (states 77 to 80: from row 57 on one behind)
++    Setters(kTtSamplerSetters + 4 * 0, 0x82357038, 0x82357088, 0x823570D8, 0x82356FC8),
++    Setters(kTtSamplerSetters + 4 * 4, 0x82356A88, 0x823568F8, 0x82356C18, 0x82356E28),
++    Setters(kTtSamplerSetters + 4 * 8, 0x82356EC8, 0x82356D08, 0x82356B80, 0x823569F0),
++    Setters(kTtSamplerSetters + 4 * 12, 0x82356C70, 0x82356F48, 0x82357128, 0x82356D80),
++    Setters(kTtSamplerSetters + 4 * 16, 0x82357180, 0x823571D8, 0x82357230, 0x82357288),
++};
++bool SettersAreOurs(const u8 *device) {
++  return std::ranges::all_of(kTtSetters, [&](const TtSetters &s) { return !std::memcmp(device + s.at, s.word, 16); });
++}
++// Whether the states of `device` can be set here.
++[[gnu::always_inline]] inline bool TtStatesHere(u64 plain, u32 device) {
++  return u32(plain) == device && native::tt::g_bound.states_device == device;
++}
++[[gnu::always_inline]] inline bool TtStartsHere(u64 plain, u32 device) {  // .. and those at the start of a way of drawing, in one go
++  return u32(plain) == device && native::tt::g_bound.starts_device == device;
++}
++[[gnu::always_inline]] inline u64 TtPair(const u8 *at) {  // two words of the game's
++  u64 raw;
++  std::memcpy(&raw, at, 8);
++  return __builtin_bswap64(raw);
++}
++}  // namespace
++// The device whose states can be set here: the drawing one, or 0.
++u32 native::tt::StatesDevice(u64 plain) {
++  return plain != native::kNoPlainDevice && SettersAreOurs(GuestPtr<const u8>(u32(plain))) ? u32(plain) : 0;
++}
++
++namespace {
++// tt_states_in_one_verify: `in_one` sets states, and `by_setters` the same ones from the same start. The device keeps what the setters left. Each
++// changed word needs its chunk's mark. The words before the masks of what is pending are not states, and not this thread's alone: the last is
++// the device's reference count, which a thread that loads effects and textures moves (D3DX: AddRef and Release of the device). Neither compared
++// nor put back.
++template <class InOne, class BySetters>
++[[gnu::cold, gnu::noinline]] void HoldStates(const char *what, native::setters::PlainDevice d, u32 key, InOne in_one, BySetters by_setters) {
++  constexpr u32 kFirst = offsetof(d3d::Device, m_Pending) / 4, kWords = 0x3000 / 4;
++  using Words = std::array<be_u32, kWords>;
++  static Words before, after;  // (one thread sets the drawing device's states)
++  bind_check::Hold(SettersAreOurs(d.bytes), "the device's table of setters", 0, u32(d.id));
++  Words &device = *reinterpret_cast<Words *>(d.bytes);
++  u64 &marks = native::g_touch[native::SlotOfMark(u32(d.id >> 32))].chunks;
++  const u64 marks_before = std::exchange(marks, 0);
++  before = device;
++  in_one();
++  const u64 marks_in_one = std::exchange(marks, 0);
++  after = device;
++  for (u32 k = kFirst; k < kWords; ++k)
++    if (u32(after[k]) != u32(before[k]))
++      device[k] = before[k];
++  by_setters();
++  const u64 marks_by_setters = marks, unmarked = marks_by_setters & ~marks_in_one;
++  marks |= marks_before | marks_in_one;
++  // (A word that a setter changes and the next one changes back has a mark of the setters alone: that is as it should be.)
++  u32 k = kFirst;
++  while (k < kWords && u32(after[k]) == u32(device[k]) && (u32(after[k]) == u32(before[k]) || !(unmarked & native::TouchBit(4 * k))))
++    ++k;
++  const bool same = k == kWords;
++  k = same ? 0 : k;
++  bind_check::HoldWord(same, what, 4 * k, key, before[k], after[k], device[k], marks_in_one, marks_by_setters);
++  bind_check::CountCall();
++}
++
++// `render`: +16 how many, +20 (offset, value) each; `samplers`: +128, +132 (sampler << 16 | offset, value). The items: one list after the other.
++[[gnu::always_inline]] inline u32 PassStates(native::setters::PlainDevice d, const u8 *render, const u8 *samplers, u32 from, u32 first, u32 items) {
++  u32 k = from;
++  if (k < first) {
++    native::setters::RenderStates states{d};
++    do {
++      const u64 one = TtPair(render + 20 + 8 * size_t(k));
++      if (!states.Set(u32(one >> 32), u32(one))) [[unlikely]]
++        return k;
++    } while (++k < first);
++    states.Done();
++  }
++  if (k < items) {
++    native::setters::SamplerStates states{d};
++    do {
++      const u64 one = TtPair(samplers + 132 + 8 * size_t(k - first));
++      if (!states.Set(u32(one >> 48), u32(one >> 32) & 0xFFFF, u32(one))) [[unlikely]]
++        return k;
++    } while (++k < items);
++    states.Done();
++  }
++  return k;
++}
++
++// The passes' lists and the defaults', worked out once (d3d/kept_states.h). One device's states are set here, by the thread that draws with it.
++native::setters::KeptLists g_kept_passes, g_kept_defaults;
++
++[[gnu::cold, gnu::noinline]] native::setters::KeptList *KeepPass(const u8 *render, const u8 *samplers, u32 first, u32 items) {
++  using namespace native::setters;
++  if (items > KeptList::kMostRows)
++    return nullptr;
++  KeptList &l = g_kept_passes.Place(u64(render), u64(samplers));
++  l.key[0] = u64(render), l.key[1] = u64(samplers);
++  l.bytes[0] = 8 * first, l.bytes[1] = 8 * (items - first);
++  // (What is worked out is the copy: another thread may be writing the list.)
++  std::memcpy(l.data, render + 20, l.bytes[0]);
++  std::memcpy(l.data + l.bytes[0], samplers + 132, l.bytes[1]);
++  ListOutcome o;
++  bool all = true;
++  for (u32 k = 0; k < items && all; ++k) {
++    const u64 one = TtPair(l.data + 8 * size_t(k));
++    all = k < first ? o.AddRender(u32(one >> 32), u32(one)) : o.AddSampler(u32(one >> 48), u32(one >> 32) & 0xFFFF, u32(one));
++  }
++  l.usual = !all;
++  if (all)
++    l.Keep(o);
++  return &l;
++}
++// All of a pass's states by its kept lists. False: nothing done.
++[[gnu::always_inline]] inline bool KeptPass(native::setters::PlainDevice d, const u8 *render, const u8 *samplers, u32 first, u32 items) {
++  using namespace native::setters;
++  const KeptList *l = g_kept_passes.Find(u64(render), u64(samplers));
++  if (!l || l->bytes[0] != 8 * first || l->bytes[1] != 8 * (items - first) || !SameRows(l->data, render + 20, 8 * first) ||
++      !SameRows(l->data + 8 * size_t(first), samplers + 132, 8 * (items - first))) [[unlikely]] {
++    l = KeepPass(render, samplers, first, items);
++    if (!l)
++      return false;
++  }
++  return !l->usual && ApplyList(d, *l);
++}
++// Every item from `from` on, or as far as it goes.
++[[gnu::always_inline]] inline u32 PassStatesBest(native::setters::PlainDevice d, const u8 *render, const u8 *samplers, u32 from, u32 first, u32 items) {
++  if (native::tt::g_bound.lists_kept && !from && KeptPass(d, render, samplers, first, items)) [[likely]]
++    return items;
++  return PassStates(d, render, samplers, from, first, items);
++}
++[[gnu::cold, gnu::noinline]] u32 PassStatesChecked(native::setters::PlainDevice d, const u8 *render, const u8 *samplers, u32 from, u32 first,
++                                                   u32 items) {
++  u32 to = from;
++  HoldStates("a pass's states", d, from, [&] { to = PassStatesBest(d, render, samplers, from, first, items); }, [&] {
++    for (u32 k = from; k < to; ++k) {
++      const u64 one = k < first ? TtPair(render + 20 + 8 * size_t(k)) : TtPair(samplers + 132 + 8 * size_t(k - first));
++      if (k < first)
++        native::setters::kRenderStateFns<native::setters::PlainDevice>[u32(one >> 34)](d, u32(one));
++      else
++        native::setters::kSamplerStateFns<native::setters::PlainDevice>[u32(one >> 34) & 0x3FFF](d, u32(one >> 48), u32(one));
++    }
++  });
++  return to;
++}
++}  // namespace
++u32 TtPassStates(u8 *base, u32 device, const u8 *render, const u8 *samplers, u32 from) {
++  const u32 first = u32(*reinterpret_cast<const be_u32 *>(render + 16)), items = first + u32(*reinterpret_cast<const be_u32 *>(samplers + 128));
++  const native::setters::PlainDevice d(native::g_setter_hot.plain, base);
++  if (from >= items || !TtStatesHere(d.id, device)) [[unlikely]]
++    return from;
++  if (native::tt::g_bound.states_checked) [[unlikely]]
++    return PassStatesChecked(d, render, samplers, from, first, items);
++  return PassStatesBest(d, render, samplers, from, first, items);
++}
++
++// `state`: an effect's; +320 a bit for each of 128 render states, +384 for each of 32 x 32 sampler states, which bit 0 and 1 of +692 let count.
++// `render`, `samplers`: the game's tables of defaults. An item is a bit.
++namespace {
++template <class Render, class Sampler>
++[[gnu::always_inline]] inline u32 PassDefaults(const u8 *state, const u8 *render, const u8 *samplers, u32 from, Render &&states, Sampler &&sampler_states) {
++  const u32 keep = u32(*reinterpret_cast<const be_u32 *>(state + 692));
++  const auto left = [from](u64 bits, u32 item) {  // the bits of the word that begins with `item`, from `from` on
++    if (from > item) [[unlikely]]
++      return from - item > 63 ? 0 : bits & (~u64(0) >> (from - item));
++    return bits;
++  };
++  const auto take = [](u64 &bits) {
++    const u32 b = u32(__builtin_clzll(bits));
++    bits &= ~(u64(1) << 63 >> b);
++    return b;
++  };
++  if (keep & 1) {
++    for (u32 item = 0; item < 128; item += 64)
++      for (u64 bits = left(TtPair(state + 320 + item / 8), item); bits;) {
++        const u32 b = take(bits);
++        const u64 one = TtPair(render + 8 * size_t(item + b));
++        if (!states.Set(u32(one >> 32), u32(one))) [[unlikely]]
++          return item + b;
++      }
++    states.Done();
++  }
++  if (keep & 2) {
++    for (u32 item = 128; item < kTtDefaultItems; item += 512) {  // 16 samplers; most often none is set
++      const u8 *const at = state + 384 + (item - 128) / 8;
++      u64 any = 0;
++      for (u32 k = 0; k < 64; k += 8)
++        any |= native::LoadRaw<u64>(at + k);
++      if (!any) [[likely]]
++        continue;
++      for (u32 k = 0; k < 8; ++k)
++        for (u64 bits = left(TtPair(at + 8 * k), item + 64 * k); bits;) {
++          const u32 b = take(bits);
++          const u64 one = TtPair(samplers + 8 * size_t(b & 31));
++          if (!sampler_states.Set(2 * k + (item - 128) / 32 + (b >> 5), u32(one >> 32) & 0xFFFF, u32(one))) [[unlikely]]
++            return item + 64 * k + b;
++        }
++    }
++    sampler_states.Done();
++  }
++  return kTtDefaultItems;
++}
++// The setters themselves, one by one.
++struct OneRenderState {
++  native::setters::PlainDevice d;
++  u32 end = ~0u, count = 0;
++  bool Set(u32 offset, u32 value) {
++    if (offset / 4 < native::setters::kRenderStates)
++      native::setters::kRenderStateFns<native::setters::PlainDevice>[offset / 4](d, value);
++    return true;
++  }
++  void Done() {}
++};
++struct OneSamplerState {
++  native::setters::PlainDevice d;
++  bool Set(u32 sampler, u32 offset, u32 value) {
++    if (sampler < native::setters::kTextureSamplers && offset / 4 < native::setters::kSamplerStates)
++      native::setters::kSamplerStateFns<native::setters::PlainDevice>[offset / 4](d, sampler, value);
++    return true;
++  }
++  void Done() {}
++};
++struct NoState {
++  bool Set(auto...) { return false; }
++  void Done() {}
++};
++
++// The defaults: which states (the bits of the effect's state, 16 + 128 bytes) and, of the game's tables, the rows of those states (the tables
++// change with each way of drawing, most of them in rows that a list does not have).
++constexpr u32 kTtStateBits = 16 + 128;
++[[gnu::always_inline]] inline u64 DefaultsKey(const u8 *state, u32 keep) { return u64(native::LoadRaw<u32>(state + 516)) << 32 | keep; }
++[[gnu::cold, gnu::noinline]] native::setters::KeptList *KeepDefaults(const u8 *state, const u8 *render, const u8 *samplers, u32 keep) {
++  using namespace native::setters;
++  const u64 key = DefaultsKey(state, keep);
++  KeptList &l = g_kept_defaults.Place(key, u64(render));
++  l.key[0] = key, l.key[1] = u64(render);
++  l.usual = true, l.rows = 0;
++  std::memcpy(l.data, state + 320, 16);
++  std::memcpy(l.data + 16, state + 384, 128);
++  u64 row[KeptList::kMostRows];
++  u16 place[KeptList::kMostRows];
++  u32 rows = 0;
++  ListOutcome o;
++  // `at`: a row's place, from `render` on. The rows are copied first, and the copy is worked out.
++  const auto add = [&](size_t at) {
++    if (rows == KeptList::kMostRows || at > 0xFFF8)
++      return false;
++    row[rows] = native::LoadRaw<u64>(render + at), place[rows++] = u16(at);
++    return true;
++  };
++  l.bytes[0] = kTtStateBits, l.bytes[1] = 0;
++  for (u32 k = 0; k < 2 && keep & 1; ++k)
++    for (u64 bits = TtPair(l.data + 8 * k); bits; bits &= ~(u64(1) << 63 >> __builtin_clzll(bits))) {
++      if (!add(8 * size_t(64 * k + u32(__builtin_clzll(bits)))))
++        return &l;
++      const u64 one = __builtin_bswap64(row[rows - 1]);
++      if (!o.AddRender(u32(one >> 32), u32(one)))
++        return &l;
++    }
++  if (keep & 2) {
++    u32 asked[32], any = 0;
++    for (u32 s = 0; s < 32; ++s)
++      any |= asked[s] = __builtin_bswap32(native::LoadRaw<u32>(l.data + 16 + 4 * s));
++    for (; any; any &= any - 1) {
++      const u32 bit = u32(__builtin_ctz(any));
++      if (!add(size_t(samplers - render) + 8 * size_t(31 - bit)))
++        return &l;
++      const u64 one = __builtin_bswap64(row[rows - 1]);
++      for (u32 s = 0; s < 32; ++s)
++        if (asked[s] >> bit & 1 && !o.AddSampler(s, u32(one >> 32) & 0xFFFF, u32(one)))
++          return &l;
++    }
++  }
++  l.bytes[1] = (10 * rows + 7) & ~7u;
++  if (kTtStateBits + l.bytes[1] > sizeof l.data)
++    return l.bytes[1] = 0, &l;
++  std::memcpy(l.data + kTtStateBits, row, 8 * rows);
++  std::memcpy(l.data + kTtStateBits + 8 * rows, place, 2 * rows);
++  l.rows = rows;
++  l.Keep(o);
++  return &l;
++}
++[[gnu::always_inline]] inline bool KeptDefaults(native::setters::PlainDevice d, const u8 *state, const u8 *render, const u8 *samplers) {
++  using namespace native::setters;
++  const u32 keep = u32(*reinterpret_cast<const be_u32 *>(state + 692)) & 3;
++  const KeptList *l = g_kept_defaults.Find(DefaultsKey(state, keep), u64(render));
++  const auto same = [&] {
++    if (!SameRows(l->data, state + 320, 16) || !SameRows(l->data + 16, state + 384, 128))
++      return false;
++    const u8 *value = l->data + kTtStateBits, *place = value + 8 * size_t(l->rows);
++    u64 other = 0;
++    for (u32 n = l->rows; n; --n, value += 8, place += 2)
++      other |= native::LoadRaw<u64>(render + native::LoadRaw<u16>(place)) ^ native::LoadRaw<u64>(value);
++    return !other;
++  };
++  if (!l || !same()) [[unlikely]]
++    l = KeepDefaults(state, render, samplers, keep);
++  return !l->usual && ApplyList(d, *l);
++}
++[[gnu::always_inline]] inline u32 PassDefaultsBest(native::setters::PlainDevice d, const u8 *state, const u8 *render, const u8 *samplers, u32 from) {
++  if (native::tt::g_bound.lists_kept && !from && KeptDefaults(d, state, render, samplers)) [[likely]]
++    return kTtDefaultItems;
++  return PassDefaults(state, render, samplers, from, native::setters::RenderStates{d}, native::setters::SamplerStates{d});
++}
++[[gnu::cold, gnu::noinline]] u32 PassDefaultsChecked(native::setters::PlainDevice d, const u8 *state, const u8 *render, const u8 *samplers, u32 from) {
++  using namespace native::setters;
++  u32 to = from;
++  HoldStates("a pass's defaults", d, from, [&] { to = PassDefaultsBest(d, state, render, samplers, from); }, [&] {
++    if (to == kTtDefaultItems)  // (a list that stops for a setter: nothing to compare, the native goes on)
++      PassDefaults(state, render, samplers, from, OneRenderState{d}, OneSamplerState{d});
++    else
++      PassDefaults(state, render, samplers, from, RenderStates{d}, SamplerStates{d});
++  });
++  return to;
++}
++}  // namespace
++u32 TtPassDefaults(u8 *base, u32 device, const u8 *state, const u8 *render, const u8 *samplers, u32 from) {
++  const native::setters::PlainDevice d(native::g_setter_hot.plain, base);
++  if (!TtStatesHere(d.id, device)) [[unlikely]]
++    return PassDefaults(state, render, samplers, from, NoState{}, NoState{});
++  if (native::tt::g_bound.states_checked) [[unlikely]]
++    return PassDefaultsChecked(d, state, render, samplers, from);
++  return PassDefaultsBest(d, state, render, samplers, from);
++}
++
++// The start of a way of drawing (sub_82226048): nine states of each of the samplers 0 to 15, the same for all. False: nothing done.
++bool TtSamplersAnew(u8 *base, u32 device, u32 lod_bias) {
++  using namespace native::setters;
++  const PlainDevice d(native::g_setter_hot.plain, base);
++  if (!TtStartsHere(d.id, device)) [[unlikely]]
++    return false;
++  // Clamped or not, the filters, how far, the bias, the threshold: by their numbers (0-2, 4-6, 9, 14).
++  static constexpr u32 kValues[kSamplerStates] = {0, 0, 0, 0, 4, 4, 0, 0, 0, 2, 0, 0, 0, 0, 3};
++  static constexpr StateChange kStates = EverySamplerState(0, kValues);
++  StateChange c = kStates;
++  Gather(c, kLodBiasRow, LodBiasField(lod_bias));
++  if (native::tt::g_bound.states_checked) [[unlikely]] {
++    bool done = false;
++    HoldStates("the samplers' first states", d, lod_bias, [&] { done = ApplyToSamplers0To15(d, c); }, [&] {
++      for (u32 s = 0; s < 16 && done; ++s)
++        for (const u32 state : {6, 4, 5, 9, 0, 1, 2, 7, 14})
++          kSamplerStateFns<PlainDevice>[state](d, s, state == kLodBiasState ? lod_bias : kValues[state]);
++    });
++    return done;
++  }
++  return ApplyToSamplers0To15(d, c);
++}
++
++// tabletennis-nx (2026-12-29): sub_8215B638 in one go: the states and the first sampler's texture that the game holds back, sent to the device.
++// It keeps each state it asks for (kTtAsked) and the one the device has (kTtSent), a word a state of its own numbering, and a bit for each that
++// is to be sent; every start of a way of drawing (sub_82226048) sends them all. The game's function tests the bits one after another and
++// calls a setter or two for each; here the states are gathered and each word of the device changes once.
++namespace {
++constexpr u32 kTtHeld = 0x825FBEFC, kTtAsked = 0x825FBFB8, kTtSent = 0x825FBF60;                      // a bit, a word, a word for each state
++constexpr u32 kTtHeldTextures = 0x825FBE94, kTtAskedTextures = 0x825FBF00, kTtSentTextures = 0x825FBE98;  // four bits, three words a sampler
++constexpr u32 kTtHeldNumbers = 0x000D16F9 | 0x8100;  // the numbers of the states it sends (18: textures unbound, 8 and 15: only kept)
++
++// The device's states for the bits in `held`: set<State>(value) for each, in the game's order.
++template <class Set>
++[[gnu::always_inline]] inline void HeldStates(native::setters::PlainDevice d, u32 held, Set &&set) {
++  const auto asked = [&](u32 k) { return u32(*d.Guest(kTtAsked + 4 * k)); };
++  const auto listed = [&](u32 list, u32 k) { return u32(*d.Guest(list + 4 * asked(k))); };
++  const auto has = [&](u32 k) { return (held >> k & 1) != 0; };
++  if (has(0))
++    set.template operator()<14>(listed(0x825E4EE4, 0));  // cull
++  if (has(9))
++    set.template operator()<53>(listed(0x825E4EF0, 9));  // color write enable
++  if (has(12)) {
++    set.template operator()<77>(asked(12));  // high precision blend
++    set.template operator()<15>(asked(12));  // blending
++  }
++  if (has(10))
++    set.template operator()<24>(asked(10));  // alpha test
++  if (has(3)) {  // how it blends: a pair of factors, or one of twelve
++    struct Blend {
++      u8 source, destination, operation;
++    };
++    static constexpr Blend kBlends[12] = {{6, 7, 0}, {1, 1, 0}, {1, 1, 1}, {7, 6, 0}, {10, 1, 0}, {1, 0, 0},
++                                          {10, 11, 0}, {6, 1, 0}, {1, 1, 4}, {1, 1, 2}, {1, 1, 3}, {6, 1, 4}};
++    const u32 blend = asked(3);
++    set.template operator()<20>(!(blend & 0x4000) && blend < 12 ? kBlends[blend].operation : 0);
++    if (blend & 0x4000) {
++      set.template operator()<18>(blend & 0xBFFF);
++      set.template operator()<19>(blend >> 16);
++    } else if (blend < 12) {
++      set.template operator()<18>(kBlends[blend].source);
++      set.template operator()<19>(kBlends[blend].destination);
++    }
++  }
++  if (has(4))
++    set.template operator()<26>(listed(0x825E4F30, 4));  // alpha func
++  if (has(16))
++    set.template operator()<13>(listed(0x825E4F50, 16));  // fill
++  if (has(5))
++    set.template operator()<25>(asked(5));  // alpha ref
++  if (has(6))
++    set.template operator()<11>(listed(*d.Guest(0x825D9198) == 0x1A220197u ? 0x825E4F5C : 0x825E4F30, 6));  // z func
++  if (has(19))
++    set.template operator()<10>(asked(19));  // z enable
++  if (has(7))
++    set.template operator()<12>(asked(7));  // z write
++}
++}  // namespace
++REX_EXTERN(sub_8215AD30);
++BANJO_RENUT_HOOK_RAW(sub_8215B638) {
++  namespace tt = native::tt;
++  using namespace native::setters;
++  const PlainDevice d(native::g_setter_hot.plain, base);
++  const u32 device = u32(*d.Guest(kTtDeviceGlobal));
++  if (!TtStartsHere(d.id, device)) [[unlikely]] {
++    ::banjo::renut_gpu::PreservedNonVolatiles keep(ctx);
++    rex::ppc::CallGuest(&__imp__sub_8215B638, ctx, base);
++    return;
++  }
++  const auto word = [&](u32 va) -> be_u32 & { return *const_cast<be_u32 *>(d.Guest(va)); };
++  u32 textures = word(kTtHeldTextures);
++  if (textures & 1) {  // the first sampler's goes to the effects, by its name in them
++    const u32 texture = word(kTtAskedTextures);
++    word(kTtSentTextures) = texture;
++    ctx.r3.u64 = 0x82628240, ctx.r4.u64 = u32(word(0x825FBD60));
++    ctx.r5.u64 = *d.Guest<u8>(0x825D8B4D) ? texture : u32(word(0x825FBE00));
++    const u32 r1 = ctx.r1.u32;
++    ctx.r1.u64 = r1 - 176;
++    sub_8215AD30(ctx, base);
++    ctx.r1.u64 = r1;
++    textures = word(kTtHeldTextures);
++  }
++  for (u32 bits = textures & 0x11111110; bits; bits &= bits - 1) {
++    const u32 at = 3 * u32(__builtin_ctz(bits));  // 12 bytes a sampler
++    word(kTtSentTextures + at) = word(kTtAskedTextures + at);
++  }
++  const u32 held = word(kTtHeld);
++  if (held >> 18 & 1) {  // the textures from this one up to the eighth are bound no more
++    const u32 from = word(kTtAsked + 4 * 18);
++    const bool short_way = tt::ShortWay(d.id, device);
++    for (u32 n = from; n < 8; ++n)
++      if ((tt::g_bound.textures[n] | d.Raw(native::off::Textures + 4 * n)) && (!short_way || !tt::SetTexture(d, n, 0)))  // (else: nothing to do)
++        Rr6SetTexture(device, n, 0);
++  }
++  if (tt::g_bound.states_checked) [[unlikely]] {
++    HoldStates("states held back", d, held, [&] {
++      RenderStates states{d};
++      HeldStates(d, held, [&]<u32 State>(u32 value) { states.Put<State>(value); });
++      states.Done();
++    }, [&] { HeldStates(d, held, [&]<u32 State>(u32 value) { kRenderStateFns<PlainDevice>[State](d, value); }); });
++  } else {
++    RenderStates states{d};
++    HeldStates(d, held, [&]<u32 State>(u32 value) { states.Put<State>(value); });
++    states.Done();
++  }
++  const u32 sent = (held | (held & 0x8100 ? 0x8100 : 0)) & kTtHeldNumbers;
++  const u32 *const asked = &d.Guest<u32>(kTtAsked)[0];
++  u32 *const to = const_cast<u32 *>(d.Guest<u32>(kTtSent));
++  for (u32 k = 0; k < 20; ++k)
++    to[k] = sent >> k & 1 ? asked[k] : to[k];
++  word(kTtHeld) = 0, word(kTtHeldTextures) = 0;
++  rex::memory::MarkStoreCardsAt(base, kTtSent, 1);  // (all of these words lie in one page)
++}
++
+ // sub_8215B638: inlined SetTexture(n, NULL) for n from the word in r11 up to 7 (0x8215B728..0x8215B778: the 2417
+ // device's textures at +0x31A0 + 4n, past Renut's snapshot). r27 and r30 as the loop leaves them.
+ void TtUnbindTextures(PPCRegister &r11, PPCRegister &r27, PPCRegister &r30) {
+   const u32 device = TtDevice();
++  const u64 plain = native::g_setter_hot.plain;
++  const bool short_way = native::tt::ShortWay(plain, device);
+   for (u32 n = r11.u32; n < 8; ++n)
+-    Rr6SetTexture(device, n, 0);
++    if (!short_way || !native::tt::SetTexture(native::tt::ShortDevice(plain), n, 0))
++      Rr6SetTexture(device, n, 0);
+   r27.u64 = 0x80000u;
+   r30.u64 = 12736;
+ }

@@ -17,12 +17,19 @@
 #include <string>
 
 #include <cstdint>
+#include <memory>  // sasrt-nx (2026-12-02): SasrtKickCopies
+#include <utility>  // sasrt-nx (2026-12-03): SasrtKickFetchRanges
 #include <vector>
 
 #include <rex/types.h>
 
 #include "renut_engine/gpu/d3d/d3d.h"
 #include "renut_engine/gpu/backend/video.h"
+#include "renut_engine/gpu/banjo_renut_tuning.h"  // pgr4-nx (2026-12-09): RENUT_SWITCH_HOT
+#include "renut_engine/gpu/guest/recorded_objects_rule.h"  // banjo-nx (2026-12-30; tested: tools/tests/recorded_objects_test.py)
+#include "renut_engine/gpu/render/export_zone_rule.h"  // banjo-nx (2026-12-30; tested: tools/tests/export_zone_test.py)
+#include "renut_engine/gpu/render/pass_state.h"  // port 1628
+#include "renut_engine/gpu/render/recorded_view_rule.h"  // banjo-nx (2026-12-30; tested: tools/tests/recorded_view_test.cpp)
 
 struct ShaderCacheEntry;  // banjo-nx (2026-10-27): ShaderSortableByHash
 
@@ -32,7 +39,12 @@ namespace renut::gpu {
 // 'data' (physical memory, through any of its views) was written since interval 'proven' (CardsInterval at the time),
 // reading and clearing its cards as the vertex copies' proof does; and the current interval (one per kick).
 bool GuestRangeCardsClean(const u8 *data, size_t bytes, uint64_t proven);
+// Port 2024: whether every page of it was written since then (the same reading of its cards).
+bool GuestRangeRewritten(const u8 *data, size_t bytes, uint64_t proven);
 uint64_t CardsInterval();
+// tabletennis-nx (2026-12-29): the first of the physical pages 'page'..'last' (below 0x20000) that a check of the cards found
+// written in interval 'since' or later, or last + 1. Only as new as the last GuestRangeCardsClean over them.
+uint32_t NextPageWritten(uint32_t page, uint32_t last, uint32_t since);
 
 struct DrawCall {
   u32 primitive = 0;  // D3DPRIMITIVETYPE (Xenos primitive type)
@@ -50,6 +62,9 @@ struct DrawCall {
   // tessellation factors. Drawn as one instance per patch
   // (renutVertexRegisters in shader_common.h).
   bool tessellation = false;
+  // Port 1183 (own_declaration_rule.h): the number of the vertex declaration of the game's own set when the draw was made
+  // (resources.h OwnDeclaration), 0: none, or not taken. In the padding before the pointers.
+  u32 own_declaration = 0;
 
   // Draw*UP / Begin*Vertices: stream 0 comes from here instead of its fetch
   // constant, and indices (when indexed) from up_indices: copies the renderer
@@ -60,6 +75,7 @@ struct DrawCall {
   const u8 *up_indices = nullptr;
   bool up_indices_32 = false;
 };
+static_assert(sizeof(DrawCall) == 64);  // port 1183: no larger than before it
 
 // Reads the guest vertex buffers (and vertex fetch buffers) the draws recorded
 // since the last call use into their host copies. Draws leave the reads for
@@ -67,6 +83,42 @@ struct DrawCall {
 // ring is kicked; the game may write them after the draw call until then.
 // Also before the command list is submitted.
 void FlushVertexFillsLocked();
+// sasrt-nx (2026-12-02, sasrt_renut_kick_stream_copies; draw.cpp): the dynamic vertex streams copied at the kick for
+// frames ahead. Game thread: SasrtNoteKickStreams at a draw's capture, SasrtTakeKickCopies at QueueKickFlush; render
+// thread: SasrtSetKickCopies around the kick's flush, SasrtKickCopiesFrame once a frame.
+struct SasrtKickCopies;
+void SasrtNoteKickStreams(const u8 *device_bytes);
+// pgr4-nx (2026-12-10, the game thread's host code): whether SasrtNoteKickStreams does anything this run (its key,
+// latched): the delta chain asks once at each rebase and calls it only then, not at every draw's capture.
+bool SasrtKickNotesOn();
+// Port 1175 (mf2_nx; draw.cpp): whether vertex shaders are to keep their position's program (ShaderRecord::position).
+bool CoverProofWanted();
+bool ViewCullWanted();  // port 2166: whether they are to keep ShaderRecord::view_program
+bool CoverProofTakes();  // renut_handover_cover_proof itself, on a renderer with the hand-over
+bool RestoreExchangeWanted();  // port 1181 (mf2_nx): ShaderRecord::texcoord0 and copies_fetch too
+bool CopyScanWanted();         // port 1533: those fields are to be read (the exchange, or its census)
+bool UnseenPassesWanted();     // port 1538: ShaderRecord::unseen too
+bool UnreadTexturesWanted();   // port 1549: ShaderRecord::unseen and unread_ask
+bool AlphaProofWanted();       // port 1547: HostTexture::alpha_*
+struct StraightShader;
+std::shared_ptr<const StraightShader> StraightShaderWanted(const u8 *container);  // ports 1547 and 1978: ShaderRecord::straight; null: nobody asks for it
+struct PixelProgram;
+void NoteUnseenShader(const PixelProgram *p);  // port 1544: a shader scanned for it (null: neither a blur nor a mix)
+std::string UnseenPassesReport();              // its 10 s line; empty with the key off
+// sasrt-nx (2026-12-03, the vertex explosions at frames ahead 1, parts 1 and 2): the vertex fetch constants noted are
+// 64-95: those UploadVertexFetchData fetches from (64 + bit: the data the vertex shaders read by address, bone palettes
+// and instance data) as well as the streams' (78-95, d3d::kFirstVertexFetchIndex on). And the replayed recordings' draws:
+// a recording thread collects each recorded draw's vertex fetch ranges (SasrtKickFetchRanges) in its recording; the game
+// thread notes them all at each run of it (SasrtNoteKickRanges), as SasrtNoteKickStreams notes a draw captured directly.
+// Port 536's keys: sasrt_renut_kick_fetch_notes (the 64-95 rule; off: the bound streams only) and
+// sasrt_renut_kick_recording_notes (the recordings; SasrtKickRecordingNotesOn: it and the kick copies on).
+bool SasrtKickRecordingNotesOn();
+constexpr u32 kSasrtKickFetchFirst = 64, kSasrtKickFetchSlots = 32;
+u32 SasrtKickFetchRanges(const u8 *device_bytes, std::pair<u32, u32> *out);  // out: kSasrtKickFetchSlots entries
+void SasrtNoteKickRanges(const std::pair<u32, u32> *ranges, size_t count);
+std::shared_ptr<SasrtKickCopies> SasrtTakeKickCopies();
+void SasrtSetKickCopies(std::shared_ptr<SasrtKickCopies> copies);
+void SasrtKickCopiesFrame();
 
 // banjo-nx (2026-10-27, the user's "export checks first", record-time translation): a texture fetch slot's guest
 // extent (TextureGuestExtent: the base level's pages and bytes, the mip chain's), worked out by the recording threads
@@ -77,11 +129,18 @@ struct SlotExtent {
 };
 struct DrawSlotExtents {
   u32 mask = 0;  // slots whose extent is known (bit r)
+  // banjo-nx (2026-12-30, banjo_renut_exports_told): slots whose texture lies nowhere near an export (export_zone_rule.h), as long as the
+  // set is the one of number 'zone' (the recording's; 0: not looked at). Their extents are not recorded: nothing else asks for them.
+  u32 clear = 0;
+  u32 zone = 0;
   SlotExtent slot[d3d::kTextureFetchSlots];
 };
 // Set by Replay around a replayed draw whose device's texture slots it has the extents of; null otherwise.
 extern const DrawSlotExtents *g_draw_slot_extents;
 bool RecordExtentsOn();
+// banjo-nx (2026-12-30, banjo_renut_exports_told, A/B 5220): the memory of the last seconds' exports. A recording thread takes its number from
+// export_zone::Told (0: do not look, the extents as before; so with the key off and in the A/B's off half).
+extern export_zone::Zone g_export_zone;
 
 // banjo-nx (2026-10-27, the user's Phase A: resources resolved when bound, Unleashed's model where N&B allows it).
 // The recording threads (command_buffers.cpp NewOp) resolve each texture slot whose address or fetch words an op
@@ -91,7 +150,16 @@ bool RecordExtentsOn();
 struct TextureObject;
 // Any thread: the object of (va, header words), made on first use; null when the table is full (the draw then takes
 // the path without objects).
-TextureObject *FindTextureObject(u32 va, const u32 header[6]);
+// banjo-nx (2026-12-30, renut_named_textures): 'words' are the header's six and behind them the slot's fetch constant as the device has it (six
+// words, as stored; zeros while NameTexturesOn says no), so that one object says all that a slot of a draw is made of.
+constexpr u32 kTextureNameWords = 12;
+TextureObject *FindTextureObject(u32 va, const u32 words[kTextureNameWords]);
+extern std::atomic<int8_t> g_name_textures;  // -1: not asked yet; 0 too once the table is nearly full (then by the header alone again)
+bool NameTexturesMake();
+[[gnu::always_inline]] inline bool NameTexturesOn() {
+  const int8_t on = g_name_textures.load(std::memory_order_relaxed);
+  return on >= 0 ? on != 0 : NameTexturesMake();
+}
 // banjo-nx (2026-10-27, geometry objects): a stream source's object by what its whole copy is resolved from (the
 // stream's fetch words, its source's address, the stride byte | stream << 8, the source header's first two Format
 // words), an index buffer's by its header's Common, Address and Size: the recording threads' lookups (thread-safe,
@@ -103,12 +171,23 @@ bool GeometryObjectsRecorded();  // banjo_renut_geometry_objects (the recording'
 // banjo-nx (2026-10-28, total CPU: the recording threads' lookups): the same lookups in two steps, so a caller with
 // several takes their table lines together (the misses overlap): ...Hash gives the key's hash and fetches the line of
 // its first table slot, ...At looks the key up from that hash.
-uint64_t TextureObjectHash(u32 va, const u32 header[6]);
-TextureObject *FindTextureObjectAt(uint64_t hash, u32 va, const u32 header[6]);
+// banjo-nx (2026-12-30, banjo_renut_empty_slots_named, A/B 4162): whether a recording names a slot that the game left empty (address 0) by its fetch
+// constant, behind a header of zeros.
+bool NameEmptySlotsOn();
+// banjo-nx (2026-12-30, banjo_renut_objects_in_order): 'at' takes the object's place in its table (guest/recorded_objects_rule.h).
+uint64_t TextureObjectHash(u32 va, const u32 words[kTextureNameWords]);
+TextureObject *FindTextureObjectAt(uint64_t hash, u32 va, const u32 words[kTextureNameWords],
+                                   const recorded_objects::TextureSlot **at = nullptr);
 uint64_t StreamObjectHash(const u32 key[6]);
-GeometryObject *FindStreamObjectAt(uint64_t hash, const u32 key[6]);
+GeometryObject *FindStreamObjectAt(uint64_t hash, const u32 key[6], const recorded_objects::GeometrySlot<6> **at = nullptr);
 uint64_t IndexObjectHash(const u32 key[3]);
-GeometryObject *FindIndexObjectAt(uint64_t hash, const u32 key[3]);
+GeometryObject *FindIndexObjectAt(uint64_t hash, const u32 key[3], const recorded_objects::GeometrySlot<3> **at = nullptr);
+static_assert(kTextureNameWords == recorded_objects::kNameWords);
+constexpr size_t kTextureObjectBytes = 192, kGeometryObjectBytes = 192;
+recorded_objects::Tables ObjectTablesMade();  // the tables, as far as there are any yet
+// Whether an object is the one of this key (banjo_renut_objects_in_order_verify).
+bool TextureObjectIs(const TextureObject *o, u32 va, const u32 words[kTextureNameWords]);
+bool GeometryObjectIs(const GeometryObject *o, const u32 *key, u32 words);
 bool LookupTablesOn();  // banjo_renut_record_lookups (command_buffers.cpp RecordResources' batched lookups and memos)
 // banjo-nx (2026-10-28, ARM audit): Replay's stream, a stage further for the resources: an object's lines the draw reads
 // (a geometry object's key line and answers, a texture object's answer lines), an op ahead; then, at the op's own
@@ -122,6 +201,9 @@ void PrefetchGeometryCopies(const GeometryObject *o, bool index);
 // offset (PrefetchCards' lines), and the offset PhysicalOf gives for AddressPtr(address) (UINT32_MAX: no cards there).
 // Replay takes them from a record's header words alone (PrefetchRecordCards). Prefetches only.
 void PrefetchCardsAt(u32 offset);
+// pgr4-nx (2026-12-08, A/B 513): the lines PagesClean reads for the physical pages [page, page + pages): each view's
+// cards and the serial groups, at the range's first and last 64 pages (a texture's guest extent). Prefetches only.
+void PrefetchCardRange(u32 page, u32 pages);
 // banjo-nx (2026-11-21, batch 2's cache-warming helper): whether 'o' is one of the geometry objects' pool (the helper on
 // another core reads an object only then: the pool is never freed).
 bool GeometryObjectPooled(const GeometryObject *o);
@@ -145,6 +227,10 @@ template <u32 kWords>
 struct DrawResources {
   TextureObject *slot[d3d::kTextureFetchSlots] = {};
   u32 mask = 0;  // slots whose object the recording gave (bit r)
+  // banjo-nx (2026-12-30, renut_object_slots_stood): the slots whose device words and object no op of this replay has named since the draws' last
+  // fill of them, which sets it (render/draw.cpp RefillObjectTexturesLocked): they are what that fill read, without a look at them. On the line
+  // every op's record writes anyway.
+  mutable u32 stood = 0;
   u32 ib[3] = {};  // the index buffer header's Common, Address, Size when the draw was recorded
   bool ib_valid = false;
   // The vertex buffer headers' first two Format words (CPU base, size) of the draw's bound stream sources (bit s).
@@ -183,7 +269,19 @@ struct ReplayConstants {
   // vertex shader's 64 groups, then the pixel shader's; into the recording's arena, or the device image after a sorted
   // run), instead of the device image; null: the image.
   const u8 *const *groups = nullptr;
+  // banjo-nx (2026-12-29, banjo_constants_where_recorded): every pointer of 'groups' is into the recording, whose bytes stay as they are until
+  // the command stage has read them (command_buffers.cpp KeepForStage).
+  static constexpr u8 kStay = 1, kCheck = 2;  // (kCheck: banjo_constants_where_recorded_verify)
+  u8 groups_stay = 0;
+  // banjo-nx (2026-12-30, banjo_renut_shaders_in_ops): the draw's shader records as its op names them (resources.h RecordedShadersOf), and the
+  // recording's generation of them (0: none are named).
+  u32 shader_generation = 0;
+  const u32 *shaders = nullptr;
+  u32 view = recorded_view::kAsk;  // banjo-nx (2026-12-30, banjo_renut_view_cull_recorded): what the draw's recording says of the view (its op's word)
 };
+u8 RecordedConstantsStay();  // what groups_stay is for a recording's replay, by the keys and the A/B half
+// banjo-nx (2026-12-29): the draws since KeepForStage last asked have named places in the recording that is replayed (the renderer's turn).
+extern bool g_recording_named;
 // banjo-nx (2026-10-28, banjo_renut_replay_group_pointers_verify): set by Replay (the image kept as well); the reads
 // that found other bytes than the image's (the 10 s "recording from marks" line).
 extern bool g_group_pointers_verify;
@@ -194,6 +292,23 @@ extern uint64_t g_group_pointer_reads, g_group_pointer_differ;
 // snapshot's.
 bool DrawStateLocked(const u8 *device_state, const DrawCall &call,
                      const ReplayConstants *replay = nullptr);
+// banjo-nx (2026-12-29, banjo_renut_replay_direct / A/B 4103): DrawStateLocked for the draws of one replay by ReplayLean, with what does not
+// change within a buffer asked once (ReplayWayLocked, before its first draw). 'direct' false: DrawStateLocked for each.
+struct ReplayWay {
+  uint64_t fw = 0, ft = 0;  // the fast draw's switches
+  bool direct = false, split = false, split_gate = false, unlock_relaxed = false, view_cull = false;  // (the two before the last: port 2127; the last: 2166)
+  bool small = false, check = false;  // banjo-nx (2026-12-30, banjo_renut_short_draw): the short form may be asked; ... and is looked at
+  u8 views = 0;  // banjo-nx (2026-12-30, banjo_renut_view_cull_recorded): 1: the words of the recordings are gone by; 2: and compared
+};
+ReplayWay ReplayWayLocked();
+bool DrawReplayedLocked(const u8 *device_state, const DrawCall &call, const ReplayConstants &replay, const ReplayWay &way);
+// banjo-nx (2026-12-30, banjo_renut_view_cull_recorded / A/B 4110; view_cull.inl): the word of a draw being recorded, by its recording thread
+// ('words': the device as its last op saw it, 'device': its constants, 'vs_set': the groups of them set in this recording, 'shader' and
+// 'generation': the vertex shader's record as the op names it); and whether a replayed draw with a word greater than kDrawn is left out.
+u32 RecordedViewOf(recorded_view::Device &views, const u8 *words, const u8 *device, const DrawCall &call, uint64_t vs_set, u32 shader,
+                   u32 generation);
+bool LeftOutAsRecordedLocked(const DrawCall &call, const ReplayConstants &replay, bool first, const ReplayWay &way);
+void AskMeshObject(const u8 *device_state, const DrawCall &call);  // port 1831: a hint for the draw about to be made
 
 // banjo-nx (2026-11-23, the Nutty Acres GPU work, banjo_renut_tile_twin_merge; render/draw.cpp): set by
 // backend/queued.cpp around the draw of an upper predicated tile whose twin for the lower tile came with it: that twin's
@@ -248,8 +363,8 @@ enum DrawField : u32 {
 // too: the fast draw kept the draw before's vertex layout for Culdcept Saga's board panels (FVF quads), which then drew
 // wrong or not at all on deko3d (found with a field-forcing bisection in Ryujinx: forcing kFieldDecl alone brought them
 // back).
-// fable2-nx (2026-11-24): Fable 2's device holds it at 0x2FA0 (draw.cpp's kDeviceDeclarationOffset; Katamari 0x2F98).
-constexpr u32 kDeviceOwnDeclarationBegin = 0x2FA0, kDeviceOwnDeclarationEnd = 0x2FA0 + 52 + 15 * 12;
+constexpr u32 kDeviceOwnDeclarationBegin = d3d::kDeviceOffsetOwnDeclaration,  // port 1099: d3d.h has the numbers
+              kDeviceOwnDeclarationEnd = kDeviceOwnDeclarationBegin + 52 + 15 * 12;
 constexpr u32 FieldOfOffset(u32 at) {
   if (at < 0x480)
     return 0;
@@ -273,11 +388,11 @@ constexpr u32 FieldOfOffset(u32 at) {
     return kFieldMisc;
   // Title update 3's CDevice (banjo-nx 2026-10-29): 4 bytes more from 0x2AC0 and 8 from 0x2E30 (the base's 0x2E2C),
   // the same from 0x3390 (d3d.h); the base's boundaries in the comments of DrawField moved with their fields.
-  if (at < 0x2E00)  // fable2-nx (N&B TU3->Fable 2): 0x2E04->0x2E00
+  if (at < d3d::kDeviceOffsetPrivateStates)
     return kFieldUnread;
   if (at >= d3d::kDeviceOffsetVertexDeclaration && at < d3d::kDeviceOffsetVertexDeclaration + 4)
     return kFieldDecl;
-  if (at < 0x2F00)  // fable2-nx (N&B TU3->Fable 2): 0x2F08->0x2F00
+  if (at < d3d::kDeviceOffsetPrivateStatesEnd)
     return kFieldPrivate;
   if (at < d3d::kDeviceOffsetIndexBuffer)
     return kFieldTail;
@@ -289,7 +404,7 @@ constexpr u32 FieldOfOffset(u32 at) {
     return kFieldStreams;
   if (at < d3d::kDeviceOffsetTextures + 4 * d3d::kTextureFetchSlots)
     return kFieldTexWords;
-  if (at < 0x3184)  // fable2-nx (N&B TU3->Fable 2): 0x318C->0x3184
+  if (at < d3d::kDeviceOffsetScissorRect)
     return kFieldTail;
   if (at < d3d::kDeviceOffsetPixelShader)
     return kFieldScissor;
@@ -311,6 +426,9 @@ struct ChainHint {
   uint64_t seq = 0;
   uint64_t changed[2] = {};
   u32 fields = kFieldsAll;  // banjo-nx (2026-10-26)
+  // pgr4-nx (2026-12-07, diagnostics: renut_material_classes with renut_steady_census): the material key without the clip
+  // planes and targets changed at this draw, and was met in the last four frames (a per-material pool's hit).
+  bool census_material_changed = false, census_material_met = false;
   // banjo-nx (2026-10-28, host packets): the replayed op's packet key (its whole device state and the call's primitive
   // kind; guest/command_buffers.cpp PacketKeyOf), 0 when it has none (an immediate draw, keys off).
   uint64_t packet_key = 0;
@@ -319,12 +437,34 @@ struct ChainHint {
 // dropped (a shader or declaration record or a host shader went: render/draw.cpp g_packet_epoch).
 void PrefetchHostPacket(uint64_t key);
 void InvalidateHostPacketsLocked();
-extern ChainHint g_chain_hint;
+// Port 1760: whether a vertex shader's host may read the number of its vertex (gl_VertexID): true where that is not known (not deko3d).
+bool HostMayReadVertexId(const plume::RenderShader *host);
+// Port 1814 (2026-12-27): what every queued draw writes or asks on the renderer's side around its DrawStateLocked, on one line: it lay on five
+// (the hint, the two numbers, the count, the switches), and with no render thread (renut_direct) the game's code has pushed them out of
+// the L1 between two draws. The render thread's alone, but for the 10 s line, which takes the count.
+struct alignas(64) DrawSide {
+  ChainHint hint;                     // g_chain_hint
+  uint64_t seq_last = 1;              // NextChainSeq
+  uint64_t chain_seq = 0;             // backend/queued.cpp g_chain_seq: the chain's last draw
+  std::atomic<uint32_t> draws{0};     // CountImmediateDraw
+  uint8_t hand_over = 0;              // backend/queued.cpp HandOverSwitches: 0: not asked in this A/B half (ResetDrawSwitches)
+};
+static_assert(sizeof(ChainHint) == 40 && sizeof(DrawSide) == 64);
+inline DrawSide g_draw_side;
+inline constexpr ChainHint &g_chain_hint = g_draw_side.hint;
+// 2026-10-20 (CountDrawSource's 0 before port 1814): a draw from a device copy queued by the game thread, not a replay's.
+inline void CountImmediateDraws(uint32_t draws) {  // (pgr4-nx, host slice 2, 2026-12-30: several at once)
+  g_draw_side.draws.store(g_draw_side.draws.load(std::memory_order_relaxed) + draws, std::memory_order_relaxed);
+}
+inline void CountImmediateDraw() { CountImmediateDraws(1); }
 // banjo-nx (2026-10-20): the next ChainHint::seq, shared by every producer of hints (backend/queued.cpp's delta chain,
 // guest/command_buffers.cpp's replays): a producer whose number is not its previous one + 1 had another draw in between
 // and marks every chunk changed. banjo-nx (2026-10-27, render thread night): inline (a call into draw.cpp a draw).
-inline uint64_t g_chain_seq_counter = 1;  // the first hint is 2
-inline uint64_t NextChainSeq() { return ++g_chain_seq_counter; }
+// ssasr-nx (2026-11-27, batch 5 N6): a cache line of its own. The render thread adds to it at every delta it applies
+// (backend/queued.cpp); the linker had put it on the line of render_thread.cpp's g_wake_batch and g_notify_idle, which
+// every push on the game thread reads (the console's 5B profile: 14 samples on that load in QueuePrefetchedPlain).
+// Port 1814: on DrawSide's line, which no push reads. (The first hint is 2.)
+inline uint64_t NextChainSeq() { return ++g_draw_side.seq_last; }
 constexpr u32 kChainHeadChunks = 30;
 constexpr u32 kChainTailBegin = 10112;
 // The chain chunk of a device byte outside the float constants.
@@ -382,6 +522,11 @@ struct ClearRect {
 // it there unless its viewport spans the screen (see ComputeViewport).
 void SetTilesLocked(const ClearRect *rects, u32 count);
 
+// Port 1061 (clos2-nx, 2026-12-26, renut_resolve_strips_whole): the strips the next ResolveTargetsLocked's clear was joined from
+// (backend/queued.cpp JoinClear), 'rects' alive until the call with 0: what a clear wipes elsewhere in the EDRAM is asked for
+// each strip, as before the join (on the console every tile is the same EDRAM: the union is more of it than any strip filled).
+void SetClearStripsLocked(const ClearRect *rects, u32 count);
+
 // The predication mask of the RunCommandBuffer being replayed, which the
 // replayed draws' own masks narrow; ~0 outside a replay. Returns the previous.
 u32 SetReplayPredicationLocked(u32 mask);
@@ -395,13 +540,31 @@ void ClearStateLocked(const u8 *device_state, u32 flags, const ClearRect *rect,
 // 'dest_format': the destination header's fetch constant when the resolve was
 // issued, or nullptr to read the header now.
 struct HostTexture;
+struct ShaderRecord;  // port 1603: guest/resources.h
 
 // banjo-nx (2026-10-19, banjo_renut_depth_words_lazy): 'dest' (a depth resolve destination) is read through its words:
 // writes them now if its last resolve did not (from the unchanged source), and from now on at every resolve.
 void EnsureDepthWordsLocked(HostTexture &dest);
+// Port 937 (mua2-nx, 2026-12-08, mua2_renut_lut_readback, draw.cpp): a colour resolve destination at this base page is read as a
+// texture of another dimension (MUA2's 1024x32 colour-grading LUT sampled as 32x32x32): its resolves are copied back
+// to guest memory from now on.
+void NoteLutAliasPage(u32 base_page);
+// Port 2024: Renut itself writes the resolves into the memory at this base page (port 937's tables, 1320's, the read-backs of
+// 16 KB or more): what the store cards say there is not the CPU's.
+bool ResolvesCopiedBackAt(u32 base_page);
+struct TextureFetch;
+// Port 2024: the fetch constant of the texture header at 'texture_va' as it is now; false when its memory is gone.
+bool TextureHeaderNow(u32 texture_va, TextureFetch &fetch);
+// Port 1320 (renut_reinterpreted_resolves, draw.cpp): the colour resolve destination 'dest' (level 'level' of the texture 'fetch'
+// describes) lies where a texture of another format is being made from guest memory: its content is copied back there, and its
+// later resolves are. Records a copy: a caller inside a draw has not begun the draw's framebuffer yet.
+void ReadBackReinterpretedLocked(HostTexture &dest, const TextureFetch &fetch, u32 level);
 // renut-ultimate (2026-11-13, sasrt-nx's resolve project R1, sasrt_gpu_diag_depth_words): the 10 s line's text (empty
 // with the key off); it starts the counts again.
 std::string DepthWordsCensusReport();
+// Late depth resolves (renut_depth_resolve_late, A/B 1021; draw.cpp "Late depth resolves"): the key, for the queue (its held
+// clears of a multisampled target are joined when a depth resolve of that target is held with them).
+bool DepthResolveLateOn();
 // vivapinata-nx (2026-11-12, vivapinata_depth_resolve_skip_unread): a depth resolve destination is read (sampled, or
 // its words): its resolves are drawn from now on, and a resolve left out is drawn now.
 void DepthResolveReadLocked(HostTexture &dest, int path = 0);  // path: 0 slot, 1 alias, 2 words (the log)
@@ -424,14 +587,49 @@ constexpr u32 kResolveTargetWords = 8;
 // renut-ultimate (2026-11-14): the offset is the XDK's (d3d.h); blur-nx's 0x3218 is past Katamari's device snapshot.
 constexpr u32 kClearViewportOffset = d3d::kDeviceOffsetViewport;
 static_assert(kClearViewportOffset + 16 <= d3d::kDeviceSnapshotSize);
-void ReadClearViewport(const u8 *device_state, float viewport[4]);
+// Port 2178 (naughty-bear-nx 4680d612, renut_clear_scissor; draw.cpp): D3D clamps a clear to the scissor rect too while the scissor test is on.
+static_assert(d3d::kDeviceOffsetScissorTestEnable + 4 <= d3d::kDeviceSnapshotSize && d3d::kDeviceOffsetScissorRect + 16 <= d3d::kDeviceSnapshotSize);
+void CutClearToScissor(const u8 *device_state, float viewport[4]);
+// (Port 1887: both in line: a few instructions each.)
+[[gnu::always_inline]] inline void ReadClearViewport(const u8 *device_state, float viewport[4]) {  // blur-nx (2026-11-13, #55)
+  uint32_t words[4];
+  std::memcpy(words, device_state + kClearViewportOffset, sizeof(words));
+  for (uint32_t &word : words)
+    word = __builtin_bswap32(word);
+  std::memcpy(viewport, words, sizeof(words));
+  uint32_t scissor_on;  // port 2178 (as it lies there: any bit)
+  std::memcpy(&scissor_on, device_state + d3d::kDeviceOffsetScissorTestEnable, sizeof(scissor_on));
+  if (scissor_on) [[unlikely]]
+    CutClearToScissor(device_state, viewport);
+}
 void ClearTargetsLocked(const u32 *target_words, const float *viewport, u32 flags, const ClearRect *rect,
                         const float color[4], float depth, u32 stencil);
-void ReadResolveTargets(const u8 *device_state, u32 targets[kResolveTargetWords]);
+static_assert(d3d::kDeviceOffsetDepthStencil == d3d::kDeviceOffsetRenderTargets + 16);
+static_assert(d3d::kDeviceOffsetRenderTargets + kResolveTargetWords * 4 <= d3d::kDeviceSnapshotSize);
+[[gnu::always_inline]] inline void ReadResolveTargets(const u8 *device_state, u32 targets[kResolveTargetWords]) {
+  uint32_t words[kResolveTargetWords];
+  std::memcpy(words, device_state + d3d::kDeviceOffsetRenderTargets, sizeof(words));
+  for (u32 i = 0; i < kResolveTargetWords; ++i)
+    targets[i] = __builtin_bswap32(words[i]);
+}
 void ResolveTargetsLocked(const u32 *targets, u32 flags, const ClearRect *source_rect,
                           u32 dest_texture_va, const d3d::TextureFetchConstant *dest_format,
                           i32 dest_x, i32 dest_y, u32 dest_level, u32 dest_slice,
                           const float clear_color[4], float clear_depth, u32 clear_stencil);
+// Port 1251 (nfsmw-nx and MPayne3-nx, 2026-12-26; render/readback_owner_rule.h): a small resolve is copied back to guest memory a
+// frame or two later, and only while the memory is still its texture's. The claim is taken on the game's thread as it calls
+// Resolve (the pages the copy would write, as they are then); 'number' 0: nothing the readbacks take. The render thread
+// gives it to the next ResolveTargetsLocked, and {} after it.
+struct ReadbackClaim {
+  uint64_t number = 0;
+  bool referenced = false;  // the destination's reference count was not 0
+};
+namespace detail {
+ReadbackClaim ClaimResolveReadback(u32 texture_va, const d3d::TextureFetchConstant &format, const ClearRect *rect, i32 dest_x,
+                                   i32 dest_y, u32 level, u32 slice);
+// (Port 1626, second part: the claim itself stays in the queued resolve, which outlives its play-back; null: none.)
+inline void SetResolveReadbackClaimLocked(const ReadbackClaim *claim) { g_pass_state.resolve_claim = claim; }
+}  // namespace detail
 
 // Reads render target 'source' (0-3) of the device state back for the CPU:
 // what a color resolve of its rect (0, 0, width, height) into an X8R8G8B8
@@ -439,6 +637,21 @@ void ResolveTargetsLocked(const u32 *targets, u32 flags, const ClearRect *source
 // FF RR GG BB each), row after row; the host texels a guest pixel covers at
 // the target's render scale are averaged. 'width' and 'height' come back
 // clamped to the target. Submits the open command list and waits for the GPU.
+// Port 618 (f3-nx, f3_resolve_lock_readback): a 2D 32-bit colour resolve destination's texels as the guest's pixels
+// (0xFFRRGGBB big-endian words, row after row; 'width' and 'height' clamped to it). Submits the open command list and
+// waits for the GPU. False when 'texture_va' is no such texture.
+bool ReadResolvedTextureLocked(u32 texture_va, u32 &width, u32 &height, std::vector<u32> &words);
+// Port 2023 (renut_resolve_lock_by_memory): the same for the last resolve destination whose memory begins at 'base_page': its header's
+// address and fetch constant, and the box its resolves wrote. False: none that can be read so, or ('cpu_wrote') the CPU has written its
+// memory since.
+struct ResolvedMemory {
+  bool cpu_wrote = false;
+  u32 texture_va = 0, fetch[6] = {}, width = 0, height = 0;
+  u32 x1 = 0, y1 = 0, x2 = 0, y2 = 0;
+  std::vector<u32> words;
+};
+bool ReadResolvedMemoryLocked(u32 base_page, ResolvedMemory &out);
+bool LastResolvedThereLocked(u32 texture_va);  // the last resolve into the texture's memory went through this header
 bool ReadRenderTargetLocked(const u8 *device_state, u32 source, u32 &width, u32 &height,
                             std::vector<u32> &words);
 
@@ -450,6 +663,12 @@ PresentImage FrontBufferImageLocked(u32 texture_va, const i32 scaler[4]);
 // banjo-nx (2026-10-19): the texture at that address holds what a resolve wrote (not a new, uninitialised image).
 bool FrontBufferWrittenLocked(u32 texture_va);
 
+// Port 1546 (renut_draw_into_swap_image; see draw.cpp). EarlySwapImageLocked (backend/present.cpp): the display's next image, taken now for
+// this frame's present; what is recorded from here on may draw into it. False: not now, nothing taken.
+bool EarlySwapImageLocked(uint32_t width, uint32_t height, uint32_t &index);
+bool SwapTargetPresentLocked(PresentImage *image, uint32_t index, bool taken, bool plain, bool game);
+void SwapImagesGoLocked();
+
 // A vertex declaration record at 'declaration_va' is being destroyed.
 void ForgetVertexDeclarationLocked(u32 declaration_va);
 // banjo-nx (2026-10-23, batch 6b): the 10 s report's repeat census line (banjo_renut_diag_repeat_census), or empty.
@@ -459,7 +678,7 @@ std::string RepeatCensusReport();
 // translation would find in N&B. Resources: the headers our Create hooks made (kind 1 vertex buffer, 2 index buffer,
 // 3 texture, 4 a texture header the game had D3D_SetTextureHeader write), and the Lock calls by kind. Runs: each
 // RunCommandBuffer's recordings, counted as run before (the same recording again) or not.
-bool UnleashedCensusOn();
+RENUT_SWITCH_HOT(UnleashedCensusOn, ::banjo::renut_gpu::kDsUnleashedCensusOn)  // pgr4-nx (2026-12-09, the inlining pass)
 void NoteHookResource(u32 header, u8 kind);
 void ForgetHookResource(u32 header);
 void NoteResourceLock(u32 resource, u32 bytes);
@@ -470,10 +689,14 @@ std::string FastCensusReport();  // banjo-nx (2026-10-26, banjo_renut_diag_fast_
 // kept state dropped (a shader or vertex declaration record destroyed).
 std::string FastDrawReport();
 std::string TextureAnswersReport();  // banjo-nx (2026-10-27): FillTextures' answers by kind
+std::string CheckAheadReport();  // pgr4-nx (2026-12-08, A/B 513; render/textures.cpp)
+// Port 1562, second part (2026-12-27): the static state every draw reads and writes that is too large for hot_data.txt's blocks
+// (above 256 bytes): 'add' with each piece's place and size (backend/cold_start.cpp asks for their lines after a long wait).
+void ForDrawOwnData(void (*add)(const void *, size_t));
 // banjo-nx (2026-10-27, banjo_renut_diag_draw_kinds): the replay's draws by kind (shadow: a depth target and no pixel
 // shader; other draws without one; colour draws), with the render thread's time from the op's state to the draw's end,
 // the fields that changed, and the runs of one kind. Replay times each draw op when DrawKindsCensusOn().
-bool DrawKindsCensusOn();
+RENUT_SWITCH_HOT(DrawKindsCensusOn, ::banjo::renut_gpu::kDsDrawKindsCensusOn)  // pgr4-nx (2026-12-09, the inlining pass)
 void NoteDrawKind(uint64_t ticks);
 // banjo-nx (2026-10-27): a replayed draw that changed no field and wrote no constant since the draw before, drawing the
 // indices right after its range with the same primitive and base vertex ('same_state' without the range test).
@@ -490,6 +713,8 @@ bool ShaderSortableByHash(uint64_t hash, const ShaderCacheEntry *entry, bool pix
 void CountMergedDraws(uint64_t draws, uint64_t ops);
 std::string DrawKindsReport();
 std::string DroppedDrawsReport();  // halo3-nx (2026-11-03): draws that never reached the GPU, by why
+// Port 611 (pgr4-nx, renut_acted_census): the "[census] acted since the start" line (empty with the key off).
+std::string ActedCensusReport();
 inline uint64_t RenderTicks() {
 #if defined(__aarch64__)
   uint64_t t;
@@ -499,11 +724,15 @@ inline uint64_t RenderTicks() {
   return uint64_t(__builtin_ia32_rdtsc());
 #endif
 }
-void InvalidateFastDrawLocked();
+void InvalidateFastDrawLocked(bool keep_pipelines = false);  // port 1103
+void ForgetBoundGraphicsStateLocked();  // asura-nx (textures.cpp CopyStackedResolve)
 // banjo-nx (2026-10-28, per-draw night): a shader or vertex declaration record about to go (or a vertex shader's bound
 // declaration about to be replaced): the fast path's state only when it holds that record, and the stream memo (it names
 // records). The pipeline choices (cache entries, built pipelines: KeepShader keeps a record's host shader) stay.
 void InvalidateFastDrawForRecordLocked(const void *record);
+// Port 1603: right behind a draw, before its chain hint goes: the shader records it found (null: none at that address). False: not
+// known (it was drawn by a way that keeps nothing).
+bool LastDrawShadersLocked(const ShaderRecord *&vs, const ShaderRecord *&ps);
 u32 FastTextureMaskGuess();
 void PrefetchTextureMemoLocked(u32 va, const d3d::TextureFetchConstant &fetch);
 // banjo-nx (2026-10-26, API-level stage 2): the 10 s "[renut] whole buffers" line; resets its counts.

@@ -45,6 +45,7 @@
 //               else re-run the readiness test and spin while not ready.
 //   0x8224270C  call sub_82B9BEC8(r1+80), then the epilogue at 0x82242714.
 #include "renut_pch.h"  // fable2-nx: the generated project is "renut" (the base keeps its name)
+#include "../guest_calls.h"  // sync 76053388: the game's functions are called with the context in x27
 
 #include "fable2_renut_yield.h"
 
@@ -54,11 +55,11 @@
 
 #include <rex/logging.h>
 
-extern "C" void FastHelper_821E8D20(PPCContext& ctx, uint8_t* base);
-extern "C" void GpuProgressCheck_82B9BF90(PPCContext& ctx, uint8_t* base);
-extern "C" void __restgprlr_29(PPCContext& ctx, uint8_t* base);
-extern "C" void __savegprlr_29(PPCContext& ctx, uint8_t* base);
-extern "C" void sub_82B9BEC8(PPCContext& ctx, uint8_t* base);
+REX_EXTERN(FastHelper_821E8D20);
+REX_EXTERN(GpuProgressCheck_82B9BF90);
+REX_EXTERN(__restgprlr_29);
+REX_EXTERN(__savegprlr_29);
+REX_EXTERN(sub_82B9BEC8);
 
 namespace {
 

@@ -51,9 +51,10 @@
 // generated copy performs before the lfs is kept so the guest fpscr state
 // matches.
 #include "renut_pch.h"  // fable2-nx: the generated project is "renut" (the base keeps its name)
+#include "../guest_calls.h"  // sync 76053388: the game's functions are called with the context in x27
 
-extern "C" void sub_82265F50(PPCContext& ctx, uint8_t* base);
-extern "C" void sub_82422090(PPCContext& ctx, uint8_t* base);
+REX_EXTERN(sub_82265F50);
+REX_EXTERN(sub_82422090);
 
 extern "C" void RegisterFrameCallback_821DCF10(PPCContext& __restrict ctx, uint8_t* base) {
 	REX_FUNC_PROLOGUE();

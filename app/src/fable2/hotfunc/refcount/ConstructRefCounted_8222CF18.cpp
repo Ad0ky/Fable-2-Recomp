@@ -57,9 +57,11 @@
 //   }
 
 #include "renut_pch.h"  // fable2-nx: the generated project is "renut" (the base keeps its name)
+#include "../guest_calls.h"  // sync 76053388: the game's functions are called with the context in x27
+#include "../global_lock_count.h"  // sync 76053388: ppc_global_lock_count_ (the base defines it only with REX_MSR_GLOBAL_LOCK)
 
-extern "C" void AllocateString_822079D8(PPCContext& ctx, uint8_t* base);
-extern "C" void Release_RefCounted_821C67D8(PPCContext& ctx, uint8_t* base);
+REX_EXTERN(AllocateString_822079D8);
+REX_EXTERN(Release_RefCounted_821C67D8);
 
 namespace {
 

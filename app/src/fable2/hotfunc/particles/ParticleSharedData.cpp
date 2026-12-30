@@ -22,6 +22,7 @@
 // with a holder. Only the setter left out, the empty message's other fields (copied by the handler first) drew the
 // trail as a tall bright column that 30 fps never shows.
 #include "renut_pch.h"  // fable2-nx: the generated project is "renut"
+#include "../guest_calls.h"  // sync 76053388: the game's functions are called with the context in x27
 
 #include <cstdint>
 
@@ -31,7 +32,7 @@ REXCVAR_DEFINE_BOOL(fable2_particle_keep_data, true, "Fable2",
                     "A particle system's render object keeps its data when the game's message brings none (the "
                     "brazier flames blinked below 30 fps)");
 
-extern "C" void __imp__ProcessAndProcessAndProcess714_821D8B60(PPCContext& __restrict ctx, uint8_t* base);
+REX_EXTERN(__imp__ProcessAndProcessAndProcess714_821D8B60);
 
 namespace {
 

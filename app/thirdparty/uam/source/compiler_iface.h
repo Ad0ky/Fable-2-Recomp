@@ -32,8 +32,13 @@ class DekoCompiler
 	NvShaderHeader m_nvsh;
 	DkshProgramHeader m_dkph;
 
+	unsigned m_banjoFlags;  // the flags it was made with
+	uint32_t m_clocks = 0;  // uam patch 44: nv50_ir_banjo_order_clocks of its code
+
 	void RetrieveAndPadCode();
 	void GenerateHeaders();
+	void RaiseGprs(const char* glsl);  // port 1206: "#define DK_MIN_GPRS N" in the text
+	static std::unique_ptr<DekoCompiler> ChooseBest(pipeline_stage stage, const char* glsl, int optLevel);
 	bool CompileGlslUnguarded(const char* glsl);
 	bool CompileTgsiOfUnguarded(const DekoCompiler& other);
 
@@ -59,6 +64,9 @@ public:
 	// with the register-saving passes that cost instructions; the one with the fewest register steps kept.
 	static std::unique_ptr<DekoCompiler> TryRescue(std::unique_ptr<DekoCompiler> best, pipeline_stage stage,
 		int optLevel, unsigned flags, const char* glsl);
+	// Uam patch 44 (flags2 16777216 leaves it out): a pixel shader again in orders that need fewer registers (nv50_ir_peephole_order.inl)
+	static std::unique_ptr<DekoCompiler> TryOrder(std::unique_ptr<DekoCompiler> best, pipeline_stage stage,
+		int optLevel, const char* glsl);
 
 	// banjo-nx (2026-10-18): the codegen of another compiler's TGSI (its GLSL program must outlive this one, or be
 	// handed over: TakeGlslProgram).

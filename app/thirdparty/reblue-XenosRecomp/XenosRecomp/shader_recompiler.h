@@ -42,6 +42,10 @@ struct ShaderRecompiler : StringBuffer
     // Structured if/else emission: instruction indices where a "} else {" is
     // emitted (then-branch close is part of the event, not ifEndLabels).
     std::unordered_set<uint32_t> elseLabels;
+    // ssasr-nx (2026-11-25): do-while loops closed by a backward conditional jump: the instruction indices where a
+    // "do {" opens (the jump's target) and the jumps that close one with "} while (condition);".
+    std::unordered_set<uint32_t> doLabels;
+    std::unordered_set<uint32_t> doWhileEnds;
 #endif
     uint32_t specConstantsMask = 0;
 
@@ -72,6 +76,9 @@ struct ShaderRecompiler : StringBuffer
     // from the vertex index) reads memory rather than the per-vertex input layout. Vertex fetch
     // results do not count: the fetches of a clause all index by the value they start with.
     bool vertexIndexOverwritten = false;
+    // Port 1140 (RENUT_RECOMP_DOT_ORDER=1): which lane of a vertex fetch each register lane still holds (1 to 4; 0: anything
+    // else). It only picks an order of additions, so a wrong guess behind a jump cannot change what is summed.
+    std::array<std::array<uint8_t, 4>, 128> fetchedLanes{};
     // Whether the last full vertex fetch (whose index mini fetches reuse) indexed by the vertex index.
     bool lastFullFetchByVertexIndex = true;
     // Whether the last full vertex fetch has its constant, stride and format in the microcode
@@ -87,6 +94,21 @@ struct ShaderRecompiler : StringBuffer
     // Vertex fetch constants read through vfetchMemory, bit i = fetch index 64 + i. The host
     // copies these buffers for each draw.
     uint32_t vertexFetchMemoryMask = 0;
+    // Port 1201 (fh1-nx, KazekiKitten, 2026-12-26): a mini vertex fetch goes on from the address its last full fetch
+    // latched, whatever became of the index register since. Where that register was written between the two (often by the
+    // full fetch itself: vfetch_full r0.xyz_, r0.x / vfetch_mini r1), the index is kept in renutFetchIndex by the full
+    // fetch (the text FETCH_INDEX_PLACEHOLDER keeps a place for) and the minis read it; else they read the register, as
+    // before, so the other shaders' text stays as it was.
+    bool fullIndexOverwritten = false;   // the last full fetch's index register was written since
+    bool forwardOnly = true;             // the text's order is the order of execution (no loop, no state machine)
+    uint32_t currentCf = 0;              // the control flow instruction being written out
+    uint32_t fullFetchCf = 0;            // ... of the last full fetch
+    uint32_t fullFetchCount = 0;         // the last full fetch's number, from 1
+    std::set<uint32_t> latchedFetches;   // the full fetches whose index is kept
+    uint32_t miniFetchesLatched = 0;     // the mini fetches that read the kept index (main.cpp's census line)
+    std::vector<std::string> fetchLatches;  // each full fetch's own line, put in where it is in latchedFetches
+    std::string fetchIndexText(const VertexFetchInstruction& instr);
+    void noteIndexWrites(uint32_t reg, bool relative, bool writes);
     // Texture fetch constants the shader samples, bit i = fetch constant i.
     uint32_t textureFetchMask = 0;
     // Float constant registers the shader uses as memexport stream constants, bit i = register i:
@@ -114,9 +136,13 @@ struct ShaderRecompiler : StringBuffer
     // vivapinata-nx (2026-11-03): the vertex shader fetches by r1.y or r1.z: a tessellated list's control points, which the
     // host gives it through renutControlPoints (shader_common.h).
     bool fetchesControlPoints = false;
+    // Port 916 (hardened at the merge): a setGradientsH / setGradientsV or a fetch with register gradients; only such a shader
+    // declares gradH and gradV (REG_GRADIENTS_PLACEHOLDER), so the other shaders' text stays as it was.
+    bool usesRegGradients = false;
     // vivapinata-nx (2026-11-03): a cube instruction, and a cube fetch: without a fetch the shader reads the cube's numbers itself.
     bool hasCubeOp = false;
     bool hasCubeFetch = false;
+    bool cubeWrap = false;  // port 1202: more cube ops can run than the array has places (RENUT_CUBE_WRAP; main.cpp's census)
     // vivapinata-nx (2026-11-03, census): the texture fetches that name their own filters (slot: mag, min, mip).
     std::string fetchFilterCensus;
     std::string fetchLodCensus;
@@ -125,6 +151,8 @@ struct ShaderRecompiler : StringBuffer
     // The alpha test and banjoBlendSkip are the draw's (the renderer knows them); memexport is memExportConstants.
     static constexpr uint32_t SHADER_FLAG_PIXEL_KILL = 1;
     static constexpr uint32_t SHADER_FLAG_PIXEL_DEPTH = 2;
+    // tekken6-nx (2026-11-25): bit SHADER_FLAG_CUBE_SHIFT + i: fetch constant i is sampled as a cube.
+    static constexpr uint32_t SHADER_FLAG_CUBE_SHIFT = 4;
     uint32_t shaderFlags = 0;
     // banjo-nx (banjo_gpu_output_trim, package 28): the pixel shader's PIXEL_SHADER_OUTPUT_* (its declared outputs).
     uint32_t pixelOutputs = 0;

@@ -8,6 +8,7 @@
 // 10 s, how many steps the game ran (30 a second = the game at full speed), to see whether the snow slows the game's
 // clock or something else.
 #include "renut_pch.h"  // fable2-nx: the generated project is "renut"
+#include "../guest_calls.h"  // sync 76053388: the game's functions are called with the context in x27
 
 #include <atomic>
 #include <chrono>
@@ -28,8 +29,8 @@ extern "C" int32_t fable2_tick_catchup_max() {
   return n;
 }
 
-extern "C" void __imp__ProcessAndProcessAndProcess1292_821CCB20(PPCContext& __restrict ctx, uint8_t* base);
-extern "C" void __imp__sub_82355460(PPCContext& __restrict ctx, uint8_t* base);
+REX_EXTERN(__imp__ProcessAndProcessAndProcess1292_821CCB20);
+REX_EXTERN(__imp__sub_82355460);
 extern std::atomic<uint64_t> g_banjo_game_frames;  // frames shown (D3DDevice_Swap_hook; katamari_keys.cpp)
 
 namespace {

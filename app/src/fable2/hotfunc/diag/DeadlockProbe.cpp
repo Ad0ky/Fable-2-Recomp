@@ -16,6 +16,7 @@
 // each wait, the kernel object's type and signal state. A signalled event with a thread still waiting on it is the
 // SDK's fault; an unsignalled one means the game never signalled it.
 #include "renut_pch.h"  // fable2-nx: the generated project is "renut" (the base keeps its name)
+#include "../guest_calls.h"  // sync 76053388: the game's functions are called with the context in x27
 
 #include <algorithm>
 #include <atomic>
@@ -35,12 +36,12 @@
 #include <rex/system/xobject.h>
 #include <rex/system/xthread.h>
 
-extern "C" void __imp__ProcessAndProcessAndProcess503_8222AC38(PPCContext& __restrict ctx, uint8_t* base);
-extern "C" void __imp__ProcessAndProcessAndProcess543_822943E8(PPCContext& __restrict ctx, uint8_t* base);
-extern "C" void __imp__ProcessAndWaitMapStatus_82B49B50(PPCContext& __restrict ctx, uint8_t* base);
-extern "C" void __imp__SetEvent_SdkRuntime_822C9380(PPCContext& __restrict ctx, uint8_t* base);
-extern "C" void __imp__sub_8236CBB8(PPCContext& __restrict ctx, uint8_t* base);
-extern "C" void __imp__sub_8236CB48(PPCContext& __restrict ctx, uint8_t* base);
+REX_EXTERN(__imp__ProcessAndProcessAndProcess503_8222AC38);
+REX_EXTERN(__imp__ProcessAndProcessAndProcess543_822943E8);
+REX_EXTERN(__imp__ProcessAndWaitMapStatus_82B49B50);
+REX_EXTERN(__imp__SetEvent_SdkRuntime_822C9380);
+REX_EXTERN(__imp__sub_8236CBB8);
+REX_EXTERN(__imp__sub_8236CB48);
 
 extern std::atomic<uint64_t> g_banjo_game_frames;
 extern std::atomic<uint64_t> g_fable2_play_state_updates;  // ProcessGameFrame_82276C30.cpp
@@ -521,13 +522,15 @@ void StartPeriodicReport() {
     const int32_t seconds = REXCVAR_GET(fable2_probe_report_s);
     if (seconds <= 0)
       return;
-    std::thread([seconds] {
+    // (2026-12-30, the sync's no_detach_on_switch check, port 1770: devkitA64 has no pthread_detach, detach() throws there. The
+    // thread lives as long as the process, so it is kept.)
+    new std::thread([seconds] {
       for (;;) {
         std::this_thread::sleep_for(std::chrono::seconds(seconds));
         REXLOG_WARN("[probe] periodic report (fable2_probe_report_s = {})", seconds);
         Fable2DeadlockProbeReport();
       }
-    }).detach();
+    });
   });
 }
 }  // namespace

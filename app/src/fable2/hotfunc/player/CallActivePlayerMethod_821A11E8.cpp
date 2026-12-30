@@ -32,6 +32,7 @@
 //   }
 
 #include "renut_pch.h"  // fable2-nx: the generated project is "renut" (the base keeps its name)
+#include "../guest_calls.h"  // sync 76053388: the game's functions are called with the context in x27
 
 namespace {
 

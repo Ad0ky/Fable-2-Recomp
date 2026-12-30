@@ -18,8 +18,11 @@
 #include <system_error>
 #include <vector>
 
+#include <rex/cold_sort.h>  // port 1499
 #include <rex/cvar.h>
 #include <rex/filesystem.h>
+#include <rex/filesystem/device_path_rule.h>  // port 2072
+#include <rex/filesystem/no_throw.h>  // port 2071
 #include <rex/filesystem/opus_pcm.h>  // rr6-nx (2026-11-21): a package's P.opcm is not a package
 #include <rex/runtime.h>
 #include <rex/system/kernel_state.h>
@@ -39,7 +42,15 @@ REXCVAR_DEFINE_BOOL(katamari_dlc_unlock_packs, false, "Nuts&Bolts/DLC",
     "Beautiful Katamari's DLC packs that only unlock presents and cousins (Accessory Sets A-D, Character Sets A-D, "
     "Special Accessory): false (the default) keeps them from the game, though they stay installed; true shows them "
     "too. The stage packs are shown either way.");
+// dmc_devil-nx (e3cbf45e): the packs above are Beautiful Katamari's, hidden by their display names ("Character Set A",
+// "Special Accessory", ...), which another game's DLC may share; and every other game logged the line about them.
+// renut-ultimate's form: Katamari's title ID from docs/katamari-notes.md (the port wrote 0x4E4D07DB, which is not it, and
+// would have stopped the hiding in Katamari). A title not known yet (0) keeps the rule, as before.
+REXCVAR_DEFINE_BOOL(dmc_dlc_katamari_packs_title_gate, true, "Nuts&Bolts/DLC",
+    "dmc_devil-nx: katamari_dlc_unlock_packs = false hides Beautiful Katamari's packs in Beautiful Katamari only "
+    "(title 4E4D07DC). false: in every game, as before");
 REXCVAR_DECLARE(std::string, dlc_hidden);  // sdk/src/system/xam/content_manager.cpp
+REXCVAR_DECLARE(bool, deadpool_dlc_enabled);  // sdk/src/system/xam/content_manager.cpp (deadpool-nx)
 
 namespace renut::dlc {
 
@@ -47,6 +58,8 @@ namespace {
 
 namespace fs = std::filesystem;
 
+// Beautiful Katamari's title ID (docs/katamari-notes.md): dmc_devil-nx's gate (dmc_dlc_katamari_packs_title_gate).
+constexpr uint32_t kKatamariTitleId = 0x4E4D07DCu;
 // The display names of the packs katamari_dlc_unlock_packs = false hides (their package headers' names).
 constexpr std::array<const char *, 9> kKatamariUnlockPacks = {
     "Accessory Set A", "Accessory Set B", "Accessory Set C", "Accessory Set D", "Character Set A",
@@ -137,13 +150,20 @@ std::string ListEntry(const std::string &file_name, uintmax_t size) {
 } // namespace
 
 void SetUserDataRoot(const fs::path &root) {
-    g_user_data_root = root;
+    g_user_data_root = root.empty() ? root : rex::filesystem::PathFrom({}, root);  // port 2072
 }
 
 void InstallPackages(rex::Runtime *runtime) {
     if (!runtime || !runtime->kernel_state())
         return;
-    if (!REXCVAR_GET(katamari_dlc_unlock_packs)) {
+    if (!REXCVAR_GET(deadpool_dlc_enabled))
+        return;
+    // dmc_devil-nx (dmc_dlc_katamari_packs_title_gate): Katamari's packs in Katamari (or a title not known yet) only.
+    const bool katamari_packs_apply = !REXCVAR_GET(dmc_dlc_katamari_packs_title_gate) || [runtime] {
+        const uint32_t game_title = runtime->kernel_state()->title_id();
+        return game_title == 0 || game_title == kKatamariTitleId;
+    }();
+    if (katamari_packs_apply && !REXCVAR_GET(katamari_dlc_unlock_packs)) {
         std::string &hidden = REXCVAR_GET(dlc_hidden);
         for (const char *name : kKatamariUnlockPacks) {
             if (!hidden.empty())
@@ -153,9 +173,9 @@ void InstallPackages(rex::Runtime *runtime) {
         RNUT_INFO("DLC: katamari_dlc_unlock_packs = false: the accessory, character and special accessory packs "
                   "are kept from the game");
     }
-    fs::path folder = rex::to_path(REXCVAR_GET(renut_dlc_folder));
-    if (folder.is_relative())
-        folder = rex::filesystem::GetExecutableFolder() / folder;  // banjo-nx: next to the NRO / exe
+    // banjo-nx: next to the NRO / exe; port 2072: or a whole path, "sdmc:/x" too.
+    const fs::path folder =
+        rex::filesystem::PathFrom(rex::filesystem::GetExecutableFolder(), rex::to_path(REXCVAR_GET(renut_dlc_folder)));
     std::error_code ec;
     fs::create_directories(folder, ec);
 
@@ -164,11 +184,16 @@ void InstallPackages(rex::Runtime *runtime) {
     // <file>) and the folder is pointed at where they lie, not copied. rr6-nx (2026-11-21): a package's P.opcm (its music
     // as Opus, rex/filesystem/opus_pcm.h) is not a package: the package P beside it is registered, and its reads go
     // through P.opcm (StfsContainerDevice).
-    for (const auto &entry : fs::recursive_directory_iterator(folder, fs::directory_options::skip_permission_denied, ec))
-        if (entry.is_regular_file(ec) && entry.path().filename() != kInstalledList &&
-            !rex::filesystem::HasOpusPcmSuffix(rex::path_to_utf8(entry.path().filename())))
-            files.push_back(entry.path());
-    std::sort(files.begin(), files.end());
+    // Port 2071 (tf2rotf-nx): a folder that cannot be read costs its own packages, not the game.
+    std::error_code walk_error;
+    if (const int unread = rex::filesystem::WalkTree(folder, walk_error, [&](const fs::directory_entry &entry) {
+            if (entry.is_regular_file(ec) && entry.path().filename() != kInstalledList &&
+                !rex::filesystem::HasOpusPcmSuffix(rex::path_to_utf8(entry.path().filename())))
+                files.push_back(entry.path());
+        }))
+        RNUT_WARN("DLC: {} folder(s) at {} could not be read to the end ({})", unread, rex::path_to_utf8(folder),
+                  walk_error.message());
+    rex::ColdSortWhole(files.begin(), files.end());
     if (files.empty())
         return;
 
@@ -204,10 +229,11 @@ void InstallPackages(rex::Runtime *runtime) {
         ++registered;
         if (!g_user_data_root.empty() && fs::is_directory(UnpackedFolder(title_id, file_name), ec)) {
             ++unpacked_folders;
-            for (const auto &f : fs::recursive_directory_iterator(UnpackedFolder(title_id, file_name),
-                                                                  fs::directory_options::skip_permission_denied, ec))
-                if (f.is_regular_file(ec))
-                    unpacked_bytes += f.file_size(ec);
+            rex::filesystem::WalkTree(UnpackedFolder(title_id, file_name), walk_error,
+                                      [&](const fs::directory_entry &f) {
+                                          if (f.is_regular_file(ec))
+                                              unpacked_bytes += rex::filesystem::FileSize(f.path());
+                                      });
         }
         const uintmax_t size = fs::file_size(path, ec);
         const std::string entry = ListEntry(file_name, size);

@@ -75,10 +75,10 @@ def main(path):
             vs = lambda v: f'{v >> 28}.{(v >> 24) & 15}.{(v >> 8) & 0xFFFF}.{v & 0xFF}'
             print(f'  execution: media {mid:08x} version {vs(ver)} base {vs(base_ver)} title {tid:08x} disc {dn}/{dc}')
         elif name == 'delta_patch_descriptor':
-            size_, tv, sv = struct.unpack_from('>III', body, 0)
+            tv, sv = struct.unpack_from('>II', body, 0)  # (behind the block's size, which 'body' begins after; port 2186)
             vs = lambda v: f'{v >> 28}.{(v >> 24) & 15}.{(v >> 8) & 0xFFFF}.{v & 0xFF}'
-            print(f'  delta patch: target version {vs(tv)} source version {vs(sv)} digest_source {body[12:32].hex()}')
-            print(f'    image_key_source {body[32:48].hex()} size_of_target_headers {struct.unpack_from(">I", body, 48)[0]:#x}')
+            print(f'  delta patch: target version {vs(tv)} source version {vs(sv)} digest_source {body[8:28].hex()}')
+            print(f'    image_key_source {body[28:44].hex()} size_of_target_headers {struct.unpack_from(">I", body, 44)[0]:#x}')
         elif name == 'file_format_info':
             enc, comp = struct.unpack_from('>HH', body, 0)
             print(f'  {name}: encryption {enc} compression {comp} ({len(body)} bytes)')

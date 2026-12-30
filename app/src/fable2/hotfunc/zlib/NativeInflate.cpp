@@ -37,6 +37,7 @@
 //   - Return codes follow 1.2.3's tail rule: Z_OK with no progress, or with
 //     Z_FINISH, becomes Z_BUF_ERROR.
 #include "renut_pch.h"  // fable2-nx: the generated project is "renut" (the base keeps its name)
+#include "../guest_calls.h"  // sync 76053388: the game's functions are called with the context in x27
 
 #include <cstring>
 
@@ -46,14 +47,14 @@
 
 #include <zlib-ng.h>
 
-extern "C" void __imp__ProcessAndCheckAndProcess2_82B537C0(PPCContext& ctx, uint8_t* base);
-extern "C" void __imp__ProcessAndResetState_82B53740(PPCContext& ctx, uint8_t* base);
-extern "C" void __imp__ProcessStructureValidation_82B53A40(PPCContext& ctx, uint8_t* base);
-extern "C" void __imp__ProcessAndCallMethod_82B55128(PPCContext& ctx, uint8_t* base);
-extern "C" void __imp__sub_82D38A50(PPCContext& ctx, uint8_t* base);  // 1.1.4 inflateInit2_
-extern "C" void __imp__sub_82D38950(PPCContext& ctx, uint8_t* base);  // 1.1.4 inflateReset
-extern "C" void __imp__sub_82D38BC0(PPCContext& ctx, uint8_t* base);  // 1.1.4 inflate
-extern "C" void __imp__sub_82D389C8(PPCContext& ctx, uint8_t* base);  // 1.1.4 inflateEnd
+REX_EXTERN(__imp__ProcessAndCheckAndProcess2_82B537C0);
+REX_EXTERN(__imp__ProcessAndResetState_82B53740);
+REX_EXTERN(__imp__ProcessStructureValidation_82B53A40);
+REX_EXTERN(__imp__ProcessAndCallMethod_82B55128);
+REX_EXTERN(__imp__sub_82D38A50);  // 1.1.4 inflateInit2_
+REX_EXTERN(__imp__sub_82D38950);  // 1.1.4 inflateReset
+REX_EXTERN(__imp__sub_82D38BC0);  // 1.1.4 inflate
+REX_EXTERN(__imp__sub_82D389C8);  // 1.1.4 inflateEnd
 
 namespace {
 
@@ -278,7 +279,7 @@ struct Zlib {
 void Init2(const Zlib& z, PPCContext& ctx, uint8_t* base) {
   const uint32_t strm = ctx.r3.u32;
   int32_t wb = static_cast<int32_t>(ctx.r4.u32);
-  z.init2(ctx, base);
+  rex::ppc::CallGuest(z.init2, ctx, base);
   if (static_cast<int32_t>(ctx.r3.u32) != Z_OK_) return;
   Drop(strm);  // re-init without inflateEnd
 
@@ -315,14 +316,14 @@ void Init(const Zlib& z, PPCContext& ctx, uint8_t* base) {
 
 void Reset(const Zlib& z, PPCContext& ctx, uint8_t* base) {
   const uint32_t strm = ctx.r3.u32;
-  z.reset(ctx, base);
+  rex::ppc::CallGuest(z.reset, ctx, base);
   if (static_cast<int32_t>(ctx.r3.u32) != Z_OK_) return;
   if (HostStream* s = Find(strm)) s->Reset();
 }
 
 void End(const Zlib& z, PPCContext& ctx, uint8_t* base) {
   if (ctx.r3.u32) Drop(ctx.r3.u32);
-  z.end(ctx, base);
+  rex::ppc::CallGuest(z.end, ctx, base);
 }
 
 void Inflate(const Zlib& z, PPCContext& ctx, uint8_t* base) {
@@ -330,7 +331,7 @@ void Inflate(const Zlib& z, PPCContext& ctx, uint8_t* base) {
   HostStream* s = strm ? Find(strm) : nullptr;
 
   if (!s) {
-    z.inflate(ctx, base);
+    rex::ppc::CallGuest(z.inflate, ctx, base);
     return;
   }
 
@@ -376,10 +377,10 @@ void Inflate(const Zlib& z, PPCContext& ctx, uint8_t* base) {
 }
 
 // zlib 1.2.3 (VFS, Scaleform)
-constexpr Zlib kZlib123{__imp__ProcessAndCheckAndProcess2_82B537C0, __imp__ProcessAndResetState_82B53740,
-                        __imp__ProcessStructureValidation_82B53A40, __imp__ProcessAndCallMethod_82B55128, false};
+constexpr Zlib kZlib123{&__imp__ProcessAndCheckAndProcess2_82B537C0, &__imp__ProcessAndResetState_82B53740,
+                        &__imp__ProcessStructureValidation_82B53A40, &__imp__ProcessAndCallMethod_82B55128, false};
 // zlib 1.1.4 inside libpng 1.0.5 (PNG loading)
-constexpr Zlib kZlib114{__imp__sub_82D38A50, __imp__sub_82D38950, __imp__sub_82D38BC0, __imp__sub_82D389C8, true};
+constexpr Zlib kZlib114{&__imp__sub_82D38A50, &__imp__sub_82D38950, &__imp__sub_82D38BC0, &__imp__sub_82D389C8, true};
 
 }  // namespace
 

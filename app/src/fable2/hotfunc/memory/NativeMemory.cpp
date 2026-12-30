@@ -18,16 +18,17 @@
 // rlwimi; if the caller passed garbage above the low byte that word is not
 // a byte repeat, so those calls run the original code too.
 #include "renut_pch.h"  // fable2-nx: the generated project is "renut" (the base keeps its name)
+#include "../guest_calls.h"  // sync 76053388: the game's functions are called with the context in x27
 
 #include <cstring>
 
 #include <rex/system/xmemory.h>  // fable2-nx (2026-11-14): MarkStoreCards; (2026-11-24) MarkStoreCardsAt with the guest base
 // (the generated code's base): g_store_cards is the runtime's data, which the PC app (the runtime a DLL) cannot link to.
 
-extern "C" void __imp__MemCpy_SdkRuntime_82CA2C60(PPCContext& ctx, uint8_t* base);
-extern "C" void __imp__MemCpy_Aligned_82CA30E8(PPCContext& ctx, uint8_t* base);
-extern "C" void __imp__MemMove_SdkRuntime_82CAA2E0(PPCContext& ctx, uint8_t* base);
-extern "C" void __imp__MemSet_SdkRuntime_82CA3190(PPCContext& ctx, uint8_t* base);
+REX_EXTERN(__imp__MemCpy_SdkRuntime_82CA2C60);
+REX_EXTERN(__imp__MemCpy_Aligned_82CA30E8);
+REX_EXTERN(__imp__MemMove_SdkRuntime_82CAA2E0);
+REX_EXTERN(__imp__MemSet_SdkRuntime_82CA3190);
 
 namespace {
 

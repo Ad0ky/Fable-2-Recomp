@@ -233,3 +233,9 @@ fable2_occlusion_queries = 0
 # with its bytes). It was for the corrupt mainsave.bin, which port 203's shared descriptors fixed (checked on the console:
 # a new game saved, quit and continued).
 fable2_save_journal = false
+# fable2-nx (2026-12-30, the sync to 76053388): the device chunks this game writes with no setter call. Its compiler put
+# SetVertexDeclaration (+0x2E2C) and the tile predication (+0x31A4) into the callers as plain stores, which no hook sees. With
+# renut_direct (no render thread) a draw then took the declaration of the draw before (renut_direct_verify on the PC: 23 of
+# 86,327 draws on entering the world), and the predication turned the marked compare off for the rest of the run. Listed:
+# 0 of over 10 million draws differ, no other such chunk found, and the draws' short way stays on (301 of 301 frames; was 0).
+fable2_ssasr_renut_host50_always_compare = "0x2E00,0x3180"

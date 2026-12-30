@@ -1,0 +1,5 @@
+# Port 1188 (mf2_nx, MasaGratoR): polling loops of the game that sleep on the word they read (tools/spin_waits.py): the
+# address of each loop's first instruction, one a line. Candidates: python tools/spin_waits.py --gen app/generated --census.
+# Port 2115: a loop that calls a function for ever, the word read in there: the word and the value that means nothing to do, as in
+#   823ADDCC  r31 * 4 + 82E1856C == 0      (the job function of the worker's row; r14-r31 only)
+# A code generation step: run tools/post_codegen.py after a change. Empty: no loop is changed.

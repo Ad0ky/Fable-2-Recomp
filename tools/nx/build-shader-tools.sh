@@ -35,6 +35,11 @@ fi
 mkdir -p "$out"
 
 echo "==== DXC $DXC_TAG ===="
+# fable2-nx (sync 76053388): DXC is fetched only when its tag changed or it is missing (a uam change alone, as in the
+# sync, rebuilt every tool and downloaded DXC again).
+if [ -x "$dxc_dir/bin/x64/dxc-linux" ] && grep -q "dxc=$DXC_TAG " "$stamp" 2>/dev/null; then
+    echo "DXC $DXC_TAG: kept"
+else
 tmp="$out/tmp-dxc"; rm -rf "$tmp"; mkdir -p "$tmp"
 wget -q -O "$tmp/dxc.tar.gz" "https://github.com/microsoft/DirectXShaderCompiler/releases/download/$DXC_TAG/$DXC_ASSET"
 tar -xzf "$tmp/dxc.tar.gz" -C "$tmp"
@@ -45,6 +50,7 @@ cp "$dxc_bin" "$dxc_dir/bin/x64/dxc-linux"
 find "$tmp" -name 'lib*.so*' -exec cp -P {} "$dxc_dir/lib/x64/" \;
 chmod +x "$dxc_dir/bin/x64/dxc-linux"
 rm -rf "$tmp"
+fi
 LD_LIBRARY_PATH="$dxc_dir/lib/x64" "$dxc_dir/bin/x64/dxc-linux" --version | head -n1
 
 echo "==== SPIRV-Cross $SPIRV_CROSS_TAG ===="

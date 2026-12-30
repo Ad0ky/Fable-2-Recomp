@@ -28,9 +28,10 @@
 //   }
 
 #include "renut_pch.h"  // fable2-nx: the generated project is "renut" (the base keeps its name)
+#include "../guest_calls.h"  // sync 76053388: the game's functions are called with the context in x27
 
-extern "C" void ProcessAndAllocateAndProcess2_82CA3700(PPCContext& ctx, uint8_t* base);
-extern "C" void sub_824F73A8(PPCContext& ctx, uint8_t* base);
+REX_EXTERN(ProcessAndAllocateAndProcess2_82CA3700);
+REX_EXTERN(sub_824F73A8);
 
 namespace {
 

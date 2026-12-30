@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <initializer_list>
 #include <memory>
 #include <mutex>
@@ -45,13 +46,21 @@ extern "C" char *fake_heap_end;  // libnx: the end of the malloc heap
 #include "renut_engine/gpu/backend/queued.h"
 #include "renut_engine/gpu/backend/render_thread.h"
 #include "renut_engine/gpu/banjo_renut_tuning.h"
+#include "renut_engine/gpu/banjo_renut_record.h"  // banjo-nx (2026-12-29): StageMark, StagePlayed
 #include "renut_engine/gpu/ultimate.h"
 #include "renut_engine/gpu/render/draw.h"  // banjo-nx (2026-10-20): ChainHint
+#include "renut_engine/gpu/render/stream_cache_math.h"  // port 536: AppendUnseenCapped (tested)
 #include "renut_engine/gpu/guest/resources.h"  // banjo-nx (2026-10-23): PrefetchShaderLocked
+#include "renut_engine/gpu/guest/replay_lean_rule.h"  // banjo-nx (2026-12-29): the usual op's replay (tested)
+#include "renut_engine/gpu/guest/kept_bindings_rule.h"
+#include "renut_engine/gpu/guest/record_pass_rule.h"  // banjo-nx (2026-12-29)
+#include "renut_engine/gpu/guest/repeat_ops_rule.h"  // banjo-nx (2026-12-30): banjo_renut_diag_repeat_ops
+#include "renut_engine/gpu/render/fetch_by_base.h"  // banjo-nx (2026-12-30): FetchByBaseCandidate
 #include "renut_engine/gpu/render/texture_layout.h"  // banjo-nx (2026-10-27): the slots' extents (GetTextureDataSizes)
 #include "renut_engine/gpu/render/textures.h"  // banjo-nx (2026-10-28): TextureFrameLocked (the packet census's frames)
 #include "renut_engine/gpu/render/surfaces.h"  // blur-nx (2026-11-10, port 76; its key 215): StackHeaderSet
 
+#include <rex/chrono/raw_ticks.h>  // port 1699
 #include <rex/cvar.h>
 
 // banjo-nx (2026-10-26): recording from the setters' marks (d3d_native.h).
@@ -60,6 +69,15 @@ extern "C" char *fake_heap_end;  // libnx: the end of the malloc heap
 // that changed since the device's previous op (the op's 'changed', which the replay relies on as well). Exact:
 // set_words only accumulates, and a chunk that did not change still differs from the Begin image where it did at the
 // previous op, already noted; a buffer's first op scans everything.
+// Port 557 (watchdogs-nx's renut-disrupt-renderer.patch, 2026-12-03; from Vasin228/jc2nx p032): a command buffer's first
+// op records every chunk and field whatever the compare finds (op.plain_dirty, op.fields, NoteSetWordsOf), so its compare
+// only brought the shadow up to the device: the shadow copied whole instead, with no compare and no mixed-field scan.
+// The same state recorded; the shadow is also whole after a first op whose setters marked only some chunks (before,
+// the unmarked ones could stay behind and be recorded again by a later op, the same values). Not in the census.
+REXCVAR_DEFINE_BOOL(renut_first_op_copy, true, "Banjo/Enhancements",
+                    "A command buffer's first recorded op copies the device's state chunks into its shadow whole instead "
+                    "of comparing them (that op records every chunk anyway). Exact. false: compared, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 // blur-nx (2026-11-17, the 24-hour run): the record mutex as a spin-then-yield lock (RecordMutex below).
 REXCVAR_DEFINE_BOOL(blur_renut_record_spin, true, "Banjo/Enhancements",
                     "The command buffers' record mutex (every recorded op's NewOp when its memo misses, BeginCommandBuffer, "
@@ -94,6 +112,15 @@ REXCVAR_DEFINE_BOOL(blur_renut_record_memo_local, true, "Banjo/Enhancements",
                     "recording thread through the record mutex (the job workers waited on it 7 % of their time). Off: "
                     "the global generation and pending count, as before")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// dmc_devil-nx (527367bb, its RecordDeferredDraw): see RecordDeferredDraw below.
+REXCVAR_DEFINE_BOOL(dmc_record_index_pending_count, true, "Banjo/Enhancements",
+                    "dmc_devil-nx (a fix of port 315): a BeginIndexedVertices draw recorded into a command buffer "
+                    "counts its index data as a pending entry of its own in the device's counts, as the flush and "
+                    "ReleaseCommandBuffer count each entry down. With one count for its two entries the counts wrapped "
+                    "at the flush, read 0 while the next Begin*Vertices draw's data waited (so the hooks' fast path did "
+                    "not copy it before the game wrote the draw after it there), and kept the record memo and the flush "
+                    "fast path off for the device. false: one count, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(banjo_renut_set_words_changed, true, "Banjo/Enhancements",
                     "Renut's command buffer recording: an op notes the words set since Begin (halo3-nx's inherit) from "
                     "the chunks that changed since its device's previous op only (exact). false: every op scans the "
@@ -102,6 +129,38 @@ REXCVAR_DEFINE_BOOL(banjo_renut_set_words_changed, true, "Banjo/Enhancements",
 REXCVAR_DEFINE_BOOL(banjo_renut_set_words_verify, false, "Banjo/Debug",
                     "banjo_renut_set_words_changed's check: every op also scans everything and counts the words the "
                     "changed chunks missed (logged; the full scan's result kept)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// banjo-nx (2026-12-29, the job threads at 30 fps without a render thread: NewOp 10.0 of their 41 ms a frame in Showdown Town).
+// The marked chunks' lines were gone over three times an op (the mixed chunks' words, the compare into the shadow, then the changed
+// chunks' 128-byte blocks against the Begin image: 2.5 of NewOp's 6.9 sampled ms), and a changed chunk stood for all its texture
+// slots: one SetTexture changes one of the 14 addresses in its chunk, and 14 slots' guest headers were read and compared.
+REXCVAR_DEFINE_BOOL(banjo_renut_record_one_pass, true, "Banjo/Enhancements",
+                    "A recorded op goes over the chunks the setters marked once: what changed, which fields, which words are other than "
+                    "at the buffer's Begin (guest/record_pass_rule.h; A/B 4253). Exact. false: three passes, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(banjo_renut_record_slot_words, true, "Banjo/Enhancements",
+                    "A recorded op looks up the textures and extents of the texture slots a word of which changed, not of every slot "
+                    "that shares a 64-byte chunk with a changed word (needs banjo_renut_record_one_pass; A/B 4254). Exact: the replay "
+                    "keeps the others from the op that recorded them. false: whole chunks, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// banjo-nx (2026-12-30, the replay on the main thread: 1.9 ms a frame of the town, a third of it waiting for the lines of the ops' chunks):
+// an op changes 4.3 chunks of 64 bytes and few words of each. Its record holds those words, and lies in one piece with the op's extents and
+// resources: the replay reads about four lines an op for eight, and the recording writes that much less.
+REXCVAR_DEFINE_BOOL(banjo_renut_record_words, true, "Banjo/Enhancements",
+                    "A recorded op keeps the words of the device that changed, not the 64-byte chunks they are in (guest/replay_lean_rule.h; "
+                    "needs banjo_renut_record_one_pass and banjo_renut_replay_lean; in-run A/B 5200, by the recording). The replay makes the "
+                    "same device of it: checked by banjo_renut_replay_lean_verify. false: whole chunks, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(banjo_renut_record_pass_verify, false, "Banjo/Debug",
+                    "The two keys' check: every op also takes the three passes on a copy, and looks up the slots left out; what differs "
+                    "is counted and logged")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(banjo_renut_record_kept_bindings, true, "Banjo/Enhancements",
+                    "A recorded draw takes its vertex shader's last bind from the recording device's own few answers while no bind has "
+                    "changed since, not from the renderer's table (guest/kept_bindings_rule.h; A/B 4257). The same id. false: the table")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(banjo_renut_record_kept_bindings_verify, false, "Banjo/Debug",
+                    "Its check: the table asked at every draw all the same; an answer that differs is counted and logged")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(banjo_renut_tags, true, "Banjo/Enhancements",
                     "Renut's renderer (2026-10-26): a recorded op compares only the device chunks the native D3D "
@@ -122,6 +181,37 @@ REXCVAR_DEFINE_INT32(banjo_renut_tags_check, 32, "Banjo/Enhancements",
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 // banjo-nx (2026-10-20): sa2-nx's chain reuse (render/draw.cpp, banjo_renut_chain_reuse) for the replayed draws too.
 REXCVAR_DECLARE(bool, banjo_renut_diag_fast_census);  // banjo-nx (2026-10-26): render/draw.cpp
+REXCVAR_DEFINE_BOOL(banjo_renut_shaders_in_ops, true, "Banjo/Enhancements",
+                    "Renut's renderer (banjo-nx, 2026-12-30): the recording threads write into a recorded draw which records its shaders are, and "
+                    "take them (and the vertex shader's bind) from the last recording of the same command buffer, where they stand in the "
+                    "same order; the replayed draw looks nothing up. The same draws. In-run A/B 4310. false: looked up at every change of "
+                    "shader, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(banjo_renut_shaders_in_ops_verify, false, "Banjo/Diagnostics",
+                    "banjo_renut_shaders_in_ops: every draw's records are looked up as well, and every bind; a difference is logged and "
+                    "counted, and the draw takes what was looked up")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(banjo_renut_record_bare, true, "Banjo/Enhancements",
+                    "Renut's renderer (banjo-nx, 2026-12-30): a recorded op with none of its targets on the guest's stack "
+                    "is known to have no surface header to keep by its five addresses, without a set cleared and filled by a call. The same ops. "
+                    "In-run A/B 4113. false: as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(banjo_renut_objects_in_order, true, "Banjo/Enhancements",
+                    "Renut's renderer (banjo-nx, 2026-12-30): the recording threads take a recorded op's texture, stream and index buffer "
+                    "objects from the place they had in the last recording of the same command buffer, and a texture's distance from the "
+                    "exports' memory from its object's place in the table (guest/recorded_objects_rule.h). Every key is compared as before: "
+                    "the same objects. In-run A/B 4111. false: looked up in the tables, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(banjo_renut_objects_in_order_verify, false, "Banjo/Diagnostics",
+                    "banjo_renut_objects_in_order: every object found at its place is asked for its own key, and every texture told far from "
+                    "the exports is looked at again; a difference is logged and counted")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(banjo_renut_diag_repeat_ops, false, "Banjo/Diagnostics",
+                    "Renut's renderer (banjo-nx, 2026-12-30): the 10 s report says how many replayed draws are the draw at their place one "
+                    "frame ago (the last recording of their command buffer too), what of their state differs, which of the answers they "
+                    "found are the same, and which counters stood still. Looks at 5 frames of every 32, which take some 20 ms longer; the "
+                    "picture stays the same")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 // renut-ultimate (2026-11-11, port 77; the user's rule: a key that breaks graphics in a specific game is off by
 // default): on, vivapinata-nx (which records on its real device) got a hard shadow under its title logo (2,378 dark
 // grass pixels at 21 s against 0 off and on the SDK's emulated GPU). halo3-nx, and any game that records on a device of
@@ -275,6 +365,18 @@ REXCVAR_DEFINE_BOOL(banjo_renut_replay_group_pointers_verify, false, "Banjo/Debu
                     "every read through a group pointer is compared with the image's bytes; the count of reads that "
                     "differ is in the 10 s \"recording from marks\" line")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(banjo_renut_replay_lean, true, "Banjo/Enhancements",
+                    "Renut's renderer (2026-12-29): a recorded command buffer is replayed by a loop written for the usual switches "
+                    "(the replay's diagnostics, the draw merge, the sort, inherited state and the prefetches that are off by default "
+                    "all off): what they ask is asked once a buffer instead of at every op, and an op's state goes to the device "
+                    "image and the tables in one piece. The same draws from the same state. In-run A/B target 4100. false: the "
+                    "general loop, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(banjo_renut_replay_lean_verify, false, "Banjo/Debug",
+                    "Debug (banjo_renut_replay_lean): each op is applied the general loop's way to a second device image and second "
+                    "tables too, and all of it is compared; what differs is logged and counted in the 10 s \"recording from marks\" "
+                    "line. Slow")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(banjo_renut_shadow_sort_verify, false, "Banjo/Debug",
                     "Renut's renderer (banjo_renut_shadow_sort): each sorted run's ops are also applied as recorded "
                     "and the device each sorted draw (and the run's end) is drawn from is compared whole with the one "
@@ -285,7 +387,8 @@ namespace renut::gpu {
 
 namespace {
 
-constexpr size_t kNone = SIZE_MAX;
+constexpr u32 kNoState = 0xFFFFFFFFu;  // (Op::state)
+constexpr u8 kWholeChunks = 0xFF;      // (Op::blocks)
 // RunCommandBuffer inside a recorded buffer, and so on.
 constexpr u32 kMaxRunDepth = 8;
 
@@ -330,6 +433,15 @@ static_assert(kFetchBegin % kChunkBytes == 0 && kChainFirstFetchChunk + kFetchCh
 // banjo-nx (2026-10-26): as shifts (a loop over the chunks before): the fetch constants' up by 18, the tail's from 30.
 static_assert(kFetchChunks == 12 && kChainFirstFetchChunk == 18 && kChainHeadChunks == 30 &&
               kChainHeadChunks + kPlainChunks - kFetchChunks <= 128);
+// sasrt-nx (2026-12-03): the plain chunks holding the vertex fetch constants 64-95 (render/draw.h kSasrtKickFetchFirst:
+// chunks 8-11), for NewOp's kick ranges.
+constexpr u32 kSasrtVertexFetchFirstChunk = kSasrtKickFetchFirst * 8 / kChunkBytes;
+constexpr u32 kSasrtVertexFetchLastChunk = (kSasrtKickFetchFirst + kSasrtKickFetchSlots) * 8 / kChunkBytes - 1;
+constexpr uint64_t kSasrtVertexFetchChunks =
+    ((uint64_t(1) << (kSasrtVertexFetchLastChunk + 1)) - 1) & ~((uint64_t(1) << kSasrtVertexFetchFirstChunk) - 1);
+static_assert(kSasrtVertexFetchFirstChunk == 8 && kSasrtVertexFetchLastChunk == 11 &&
+              kSasrtVertexFetchLastChunk < kFetchChunks);
+constexpr size_t kSasrtRecordingRangesMax = 16384;  // port 536: a recording's ranges at most (8 bytes each)
 void PlainToChain(uint64_t plain, uint64_t out[2]) {
   const uint64_t tail = plain >> kFetchChunks;
   out[0] = (plain & ((uint64_t(1) << kFetchChunks) - 1)) << kChainFirstFetchChunk | tail << kChainHeadChunks;
@@ -362,7 +474,7 @@ void ForEachGroupRun(uint64_t mask, F f) {
   }
 }
 
-enum class OpKind { Draw, Clear, Resolve, Run };
+enum class OpKind : u8 { Draw, Clear, Resolve, Run };
 
 // banjo-nx (2026-10-27, the replay stream, banjo_renut_replay_stream): a draw's call as its op keeps it: DrawCall's
 // values without its pointers (Draw*UP / Begin*Vertices data are arena offsets, kNoUp none) and the shaders' words as
@@ -370,33 +482,95 @@ enum class OpKind { Draw, Clear, Resolve, Run };
 // its first two lines: the first (kind .. the dirty masks) and this. (Before: the DrawCall's pointers took the second
 // line and the arena offsets were on the third; with a 288-byte op every other op started mid-line, so a draw read up
 // to four lines, each a miss: the console's b35 profile had three loads of the op's lines at 4 % of the render thread.)
+// Port 2130 (banjo-nx, 2026-12-29): an op is these two lines and no more (it was five: a clear's and a resolve's values and the sort's facts stood
+// in every draw's op, so the recording threads wrote 320 bytes a draw and the replay asked for three of its lines). Those are
+// in HostCommandBuffer's lists now; a draw's bind, tested at every replayed draw, stands here. The first 32 bytes are DrawCall's own
+// (CallOf copies them whole).
 constexpr u32 kNoUp = 0xFFFFFFFFu;
 struct OpCall {
   u32 primitive = 0;
-  bool indexed = false, tessellation = false, up_indices_32 = false;
+  bool indexed = false;
   u32 start_vertex = 0, count = 0;
   i32 base_vertex = 0;
   u32 start_index = 0;
-  u32 up_stride = 0, up_vertex_count = 0;
-  u32 up_vertices = kNoUp, up_indices = kNoUp;  // arena offsets
-  u32 vs_word = 0, ps_word = 0;                 // the device's shader words when recorded (prefetch only)
+  bool tessellation = false;
+  u32 own_declaration = 0;  // port 1183: DrawCall::own_declaration
+  u32 vs_word = 0, ps_word = 0;  // the device's shader words when recorded (prefetch only)
   u32 decl_word = 0;  // banjo-nx (2026-10-28): the device's vertex declaration word when recorded (prefetch only)
+  u32 binding = 0;  // halo3-nx (2026-11-03, banjo_renut_recorded_binds): a draw's shader's bind (LastBindingOf)
   // banjo-nx (2026-10-28, host packets, banjo_renut_host_packets): the op's packet words as a key (the device words a
   // packet's answers read: kPacketWords), 0 when not made. NewOp keeps it per device as the XOR of each chunk's mixed
   // hash, so an op hashes only the chunks it copies that hold such words (PacketChunkPart).
-  uint64_t state_key = 0;
+  // banjo-nx (2026-12-30, banjo_renut_shaders_in_ops): without host packets (the keys are read once), the numbers of a draw's shader records in its place:
+  // the pixel shader's, the vertex shader's (guest/recorded_shaders_rule.h); 0: to be looked up.
+  union {
+    uint64_t state_key = 0;
+    u32 shaders[2];
+  };
+  u32 up = kNoUp;  // Draw*UP / Begin*Vertices: its place in HostCommandBuffer::ups
+  // A clear or resolve: its place in HostCommandBuffer::others; a run: the command buffer it runs. banjo-nx (2026-12-30): a draw: what its
+  // recording thread found of the view (recorded_view_rule.h; 0: nothing).
+  u32 other = 0;
 };
-static_assert(sizeof(OpCall) <= 64);
+static_assert(sizeof(OpCall) == 64);
+constexpr size_t kCallBytes = offsetof(OpCall, vs_word);  // DrawCall's part
+static_assert(kCallBytes == 32 && offsetof(DrawCall, up_vertices) == kCallBytes &&
+              offsetof(OpCall, primitive) == offsetof(DrawCall, primitive) && offsetof(OpCall, indexed) == offsetof(DrawCall, indexed) &&
+              offsetof(OpCall, start_vertex) == offsetof(DrawCall, start_vertex) && offsetof(OpCall, count) == offsetof(DrawCall, count) &&
+              offsetof(OpCall, base_vertex) == offsetof(DrawCall, base_vertex) &&
+              offsetof(OpCall, start_index) == offsetof(DrawCall, start_index) &&
+              offsetof(OpCall, tessellation) == offsetof(DrawCall, tessellation) &&
+              offsetof(OpCall, own_declaration) == offsetof(DrawCall, own_declaration));
+// Draw*UP / Begin*Vertices data of a draw: offsets in the arena (kNoUp none) and DrawCall's values with them.
+struct OpUp {
+  u32 vertices = kNoUp, indices = kNoUp;
+  u32 stride = 0, vertex_count = 0;
+  bool indices_32 = false;
+};
+// A clear's or a resolve's values.
+struct OpOther {
+  u32 flags = 0;
+  bool has_rect = false;
+  ClearRect rect{};
+  bool has_color = false;
+  float color[4] = {};
+  float depth = 0.0f;
+  u32 stencil = 0;
+  u32 dest_texture = 0;
+  // The destination header when recorded; the game often builds it on the
+  // recording thread's stack.
+  bool has_dest_format = false;
+  d3d::TextureFetchConstant dest_format{};
+  i32 dest_x = 0, dest_y = 0;
+  u32 dest_level = 0, dest_slice = 0;
+};
+// banjo-nx (2026-10-27, banjo_renut_shadow_sort): a draw that writes depth only (SortFacts): its key (vertex shader
+// << 32 | pixel shader, then the declaration) and its run's signature (the targets and the depth test's family);
+// sort_sig 0: not sortable, sort_why the first reason (the census).
+struct OpSort {
+  uint64_t sort_key = 0;
+  u32 sort_decl = 0, sort_sig = 0;
+  u32 sort_vs = 0, sort_ps = 0;  // the shaders' guest addresses (the key holds their contents' digests)
+  u32 sort_rs = 0;  // banjo-nx (2026-10-27): a digest of the render state the pipeline is made from (the second level)
+  u32 sort_tex = 0;  // and of the first texture slots' addresses (the third: alpha-tested casters share shaders, not textures)
+  u8 sort_why = 0;
+};
 
 struct alignas(64) Op {
   OpKind kind = OpKind::Draw;
-  // banjo-nx (2026-10-27, Phase A): the arena offset of the op's resource record (RecordResources), or 0xFFFFFFFF.
+  u8 state_lines = 0;  // banjo-nx (2026-12-29): the lines of 'state' Replay's stream asks for (replay_lean::StateLines)
+  u8 plain_lines = 0;  // those of its chunks alone: the constant groups are the command stage's to read (banjo_constants_where_recorded)
+  // banjo-nx (2026-12-30, banjo_renut_record_words): 'state' is so many blocks of changed words (replay_lean::ApplyBlocks), and 'plain_lines'
+  // are theirs with the extents and the resources behind them; or kWholeChunks.
+  u8 blocks = kWholeChunks;
+  // banjo-nx (2026-10-27, Phase A): the arena offset of the op's resource record (FinishResources), or 0xFFFFFFFF.
   // In the padding after 'kind'.
   u32 resources = 0xFFFFFFFFu;
   // The device in the arena (CopyState): the chunks in plain_dirty, then the
   // float constant groups in vs_dirty and ps_dirty. Replay rebuilds the whole
   // snapshot from the previous op's (ApplyState).
-  size_t state = kNone;
+  u32 state = kNoState;
+  u32 groups = 0;  // banjo-nx (2026-12-30): where its constant groups are: behind the chunks, or before the blocks
   // Chunks that differ from the device's previous op; all for a buffer's first.
   uint64_t plain_dirty = kAllChunks;
   // banjo-nx (2026-10-26, Unleashed-style step 1): the device fields (draw.h DrawField) that differ from the device's
@@ -415,73 +589,14 @@ struct alignas(64) Op {
   // clear them, so the others hold what the previous op of the buffer had.
   uint64_t vs_dirty = ~uint64_t(0), ps_dirty = ~uint64_t(0);
 
-  // Draw (the op's second line)
-  OpCall call;
-
-  // Clear / Resolve
-  u32 flags = 0;
-  bool has_rect = false;
-  ClearRect rect{};
-  bool has_color = false;
-  float color[4] = {};
-  float depth = 0.0f;
-  u32 stencil = 0;
-  u32 dest_texture = 0;
-  // The destination header when recorded; the game often builds it on the
-  // recording thread's stack.
-  bool has_dest_format = false;
-  d3d::TextureFetchConstant dest_format{};
-  i32 dest_x = 0, dest_y = 0;
-  u32 dest_level = 0, dest_slice = 0;
-
-  // Run
-  u32 command_buffer = 0;
-
-  u32 binding = 0;  // halo3-nx (2026-11-03, banjo_renut_recorded_binds): a draw's shader's bind (LastBindingOf)
-
-  // banjo-nx (2026-10-27, banjo_renut_shadow_sort): a draw that writes depth only (SortFacts): its key (vertex shader
-  // << 32 | pixel shader, then the declaration) and its run's signature (the targets and the depth test's family);
-  // sort_sig 0: not sortable, sort_why the first reason (the census).
-  uint64_t sort_key = 0;
-  u32 sort_decl = 0, sort_sig = 0;
-  u32 sort_vs = 0, sort_ps = 0;  // the shaders' guest addresses (the key holds their contents' digests)
-  u32 sort_rs = 0;  // banjo-nx (2026-10-27): a digest of the render state the pipeline is made from (the second level)
-  u32 sort_tex = 0;  // and of the first texture slots' addresses (the third: alpha-tested casters share shaders, not textures)
-  u8 sort_why = 0;
+  OpCall call;  // the op's second line
 };
-static_assert(offsetof(Op, call) == 64 && alignof(Op) == 64, "a draw's op is its first two lines");
+static_assert(offsetof(Op, call) == 64 && sizeof(Op) == 128 && alignof(Op) == 64, "an op is two lines");
 constexpr u32 kNoExtents = 0xFFFFFFFFu;
 
-// The DrawCall a recorded draw replays (its UP data in the buffer's arena).
-inline DrawCall CallOf(const OpCall &c, const u8 *arena) {
-  DrawCall d;
-  d.primitive = c.primitive;
-  d.indexed = c.indexed;
-  d.start_vertex = c.start_vertex;
-  d.count = c.count;
-  d.base_vertex = c.base_vertex;
-  d.start_index = c.start_index;
-  d.tessellation = c.tessellation;
-  d.up_vertices = c.up_vertices != kNoUp ? arena + c.up_vertices : nullptr;
-  d.up_stride = c.up_stride;
-  d.up_vertex_count = c.up_vertex_count;
-  d.up_indices = c.up_indices != kNoUp ? arena + c.up_indices : nullptr;
-  d.up_indices_32 = c.up_indices_32;
-  return d;
-}
-// A draw call into its op (the UP data's offsets set by the caller).
+// A draw call into its op (its UP data apart: SetOpUp).
 inline void SetOpCall(OpCall &o, const DrawCall &c, const u8 *device) {
-  o.primitive = c.primitive;
-  o.indexed = c.indexed;
-  o.start_vertex = c.start_vertex;
-  o.count = c.count;
-  o.base_vertex = c.base_vertex;
-  o.start_index = c.start_index;
-  o.tessellation = c.tessellation;
-  o.up_stride = c.up_stride;
-  o.up_vertex_count = c.up_vertex_count;
-  o.up_indices_32 = c.up_indices_32;
-  o.up_vertices = o.up_indices = kNoUp;
+  std::memcpy(static_cast<void *>(&o), &c, kCallBytes);
   if (device) {
     u32 v;
     std::memcpy(&v, device + d3d::kDeviceOffsetVertexShader, 4);
@@ -562,7 +677,14 @@ uint64_t g_sort_verified = 0, g_sort_verify_differ = 0;  // banjo_renut_shadow_s
 struct HostCommandBuffer {
   std::vector<Op> ops;
   std::vector<u8, DefaultInitAllocator<u8>> arena;
+  // banjo-nx (2026-12-29): what few ops have, out of the ops' two lines (OpCall::up and ::other name the places).
+  std::vector<OpUp> ups;
+  std::vector<OpOther> others;  // the clears and resolves, in order
+  std::vector<u32> runs;        // the command buffers its ops run, in order (CaptureBuffers)
   uint64_t id = 0;  // banjo-nx (2026-10-26): a number per recording (the objects are pooled), for the census
+  // banjo-nx (2026-12-30, banjo_renut_exports_told): the number of the exports' memory that its slots were compared with (RecordExtents); 0:
+  // none, or it changed while the buffer was recorded.
+  u32 export_zone = 0;
   // halo3-nx (2026-11-03, banjo_renut_replay_inherits): the device words this recording set, a bit a word, against the
   // device at its Begin; the ranges it did not set, which a replay takes from the running device (BuildInheritRuns).
   // renut-ultimate (port 67, 2026-11-10, blur-nx): rounded up. NoteSetWords and BuildInheritRuns index it with at / 128
@@ -583,6 +705,7 @@ struct HostCommandBuffer {
   std::vector<u8> inherit_recorded;
   // banjo-nx (2026-10-27, banjo_renut_shadow_sort): the sorted runs (PlanSortedRuns, by the thread that queues the
   // buffer's run: 0 none yet, 1 being made, 2 made; the render thread reads them only at 2).
+  std::vector<OpSort> sort_facts;  // by op, as far as draws were looked at (RecordDraw, the sort on)
   std::vector<SortRun> sort_runs;
   std::vector<SortEntry> sort_entries;
   std::vector<SortPair> sort_pairs;
@@ -597,9 +720,50 @@ struct HostCommandBuffer {
     sort_pairs.clear();
     sort_state.store(0, std::memory_order_relaxed);
     stack_headers.clear();
+    sasrt_kick_ranges.clear();
+    sort_facts.clear();
+    ups.clear();
+    others.clear();
+    runs.clear();
+    export_zone = 0;
   }
+  // sasrt-nx (2026-12-03, render/draw.h SasrtKickFetchRanges): the recorded draws' vertex fetch ranges, noted for the
+  // kick's copies at each run of this recording (written by the recording thread, read at runs after its End).
+  std::vector<std::pair<u32, u32>> sasrt_kick_ranges;
+  // banjo-nx (2026-12-30, banjo_renut_shaders_in_ops): the recording's changes of shaders and what they stand for, beside the last recording's of
+  // the same command buffer (the recording thread's; its replay reads now_records).
+  recorded_shaders::List shaders;
+  recorded_objects::List objects;  // banjo-nx (2026-12-30, banjo_renut_objects_in_order): the objects its ops brought, likewise
 };
 std::atomic<uint64_t> g_recording_ids{0};
+
+// The values of a draw's UP data into its call.
+inline void SetCallUp(DrawCall &d, const HostCommandBuffer &buffer, u32 up) {
+  const OpUp &u = buffer.ups[up];
+  const u8 *const arena = buffer.arena.data();
+  d.up_vertices = u.vertices != kNoUp ? arena + u.vertices : nullptr;
+  d.up_stride = u.stride;
+  d.up_vertex_count = u.vertex_count;
+  d.up_indices = u.indices != kNoUp ? arena + u.indices : nullptr;
+  d.up_indices_32 = u.indices_32;
+}
+// The DrawCall a recorded draw replays (its UP data in the buffer's arena).
+inline DrawCall CallOf(const OpCall &c, const HostCommandBuffer &buffer) {
+  DrawCall d;
+  std::memcpy(static_cast<void *>(&d), &c, kCallBytes);
+  if (c.up != kNoUp) [[unlikely]]
+    SetCallUp(d, buffer, c.up);
+  return d;
+}
+// The op's place for its UP data.
+inline OpUp &SetOpUp(HostCommandBuffer &buffer, OpCall &o, const DrawCall &c) {
+  o.up = u32(buffer.ups.size());
+  OpUp &u = buffer.ups.emplace_back();
+  u.stride = c.up_stride;
+  u.vertex_count = c.up_vertex_count;
+  u.indices_32 = c.up_indices_32;
+  return u;
+}
 
 // Vertex data of a recorded Begin*Vertices draw, still being written.
 struct PendingVertices {
@@ -620,7 +784,17 @@ struct TagCounts {
   // banjo-nx (2026-10-26, setter rewrite): the marks by source (the setters' touches, the tags' chunks no touch marked)
   // and the op counts they are over.
   uint64_t touch_marks = 0, tag_only_marks = 0, census_ops = 0;
+  // banjo-nx (2026-12-29): ops by the one pass; of each 16th op the texture slots of its changed chunks, and those it looked up.
+  uint64_t pass_ops = 0, chunk_slots = 0, word_slots = 0;
+  uint64_t kept_binds = 0, bind_looks = 0;  // (draws by the kept binds, and how many of those asked the table)
+  uint64_t shader_changes = 0, shader_looks = 0;  // banjo-nx (2026-12-30): changes of shaders by the list, those looked up
+  // banjo-nx (2026-12-30, banjo_renut_objects_in_order): objects put in place and right, ops that brought others than last time, textures' extents.
+  uint64_t objects_right = 0, objects_other = 0, extents_known = 0, headers_asked = 0;
 };
+std::atomic<uint64_t> g_pass_ops{0}, g_pass_chunk_slots{0}, g_pass_word_slots{0};
+std::atomic<uint64_t> g_kept_binds{0}, g_bind_looks{0}, g_binds_verified{0}, g_binds_differ{0};
+std::atomic<uint64_t> g_shader_changes{0}, g_shader_looks{0};  // banjo-nx (2026-12-30)
+std::atomic<uint64_t> g_objects_right{0}, g_objects_other{0}, g_extents_known{0}, g_headers_asked{0}, g_objects_verified{0}, g_objects_differ{0};
 std::atomic<uint64_t> g_census_setter_changed{0}, g_census_inline_changed{0};
 std::atomic<uint64_t> g_census_touch_marks{0}, g_census_tag_only_marks{0}, g_census_ops{0};
 std::atomic<uint64_t> g_census_setter_fields[18], g_census_inline_fields[18];
@@ -645,6 +819,12 @@ struct DeviceRecording {
   // of the device's last op). Zero together at the start (the XOR of zeros); a buffer's first op copies every chunk.
   uint64_t chunk_key[64] = {};
   uint64_t state_key = 0;
+  kept_bindings::Kept binds;  // banjo-nx (2026-12-29, banjo_renut_record_kept_bindings)
+  // banjo-nx (2026-12-30, banjo_renut_shaders_in_ops): the shaders of its last draw and what they stand for, and the generations then.
+  recorded_shaders::Change shaders;
+  u32 shader_records = 0, shader_binds = 0;
+  recorded_view::Device views;  // banjo-nx (2026-12-30, banjo_renut_view_cull_recorded)
+  recorded_objects::Tables tables;  // banjo-nx (2026-12-30, banjo_renut_objects_in_order)
 };
 
 // A RunCommandBuffer's buffer and every buffer it runs in turn, as they were
@@ -734,6 +914,17 @@ std::unordered_map<u32, std::shared_ptr<HostCommandBuffer>> g_buffers;
 constexpr size_t kMaxFreeBuffers = 256;
 // banjo-nx (2026-10-28, the d4 console crash): 32 MB (was 64): the heap was all but full (see GrowArena).
 constexpr size_t kMaxFreeBytes = 32u << 20;
+// Port 2104 (sasrt-nx 8ef9f0f1): 128 MB while the heap has room. Sonic & All-Stars Racing Transformed's race has 74 MB of recordings alive; with 32 MB of finished ones kept the rest
+// were deleted and the next recordings grew new ones, a doubling at a time: 473 MB of holes in the heap in one race (render/export_buffers.h has the whole story). While memory is low: 32 MB,
+// as before, and ReleaseSpareBuffers gives them all back when an arena cannot grow.
+REXCVAR_DEFINE_INT32(renut_spare_recordings_mb, 128, "Renut",
+                     "Finished command buffers kept for the next recordings (MB), so the heap is not cut into pieces by making them anew; 32 while memory is low. 32: always so, as before")
+    .range(0, 512)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+size_t MaxFreeBytes() {
+  static const size_t most = size_t(REXCVAR_GET(renut_spare_recordings_mb)) << 20;
+  return banjo::renut_gpu::MemoryLow() ? std::min(most, kMaxFreeBytes) : most;
+}
 constexpr size_t kMaxKeptArena = 8u << 20;
 std::mutex g_free_mutex;
 std::vector<std::unique_ptr<HostCommandBuffer>> g_free_buffers;
@@ -741,7 +932,8 @@ size_t g_free_bytes = 0;  // arena and op capacity of g_free_buffers
 std::atomic<size_t> g_live_buffers{0};
 
 size_t CapacityBytes(const HostCommandBuffer &buffer) {
-  return buffer.arena.capacity() + buffer.ops.capacity() * sizeof(buffer.ops[0]);
+  const auto bytes = [](const auto &list) { return list.capacity() * sizeof(list[0]); };
+  return buffer.arena.capacity() + bytes(buffer.ops) + bytes(buffer.ups) + bytes(buffer.others) + bytes(buffer.runs) + bytes(buffer.sort_facts);  // (port 2130)
 }
 
 // banjo-nx (2026-10-28, the d4 console crash: std::bad_alloc in CopyState's arena growth on a recording thread, the heap
@@ -819,6 +1011,8 @@ std::shared_ptr<HostCommandBuffer> NewBuffer() {
     ResetForRecording(buffer->ops, kMaxKeptArena / 2);  // banjo-nx (2026-10-28)
     ResetForRecording(buffer->arena, kMaxKeptArena);
     buffer->ClearSortPlan();  // banjo-nx (2026-10-27)
+    buffer->shaders.Follow(buffer->shaders);  // banjo-nx (2026-12-30): (nothing written yet)
+    buffer->objects.Forget();
   } else {
     buffer = std::make_unique<HostCommandBuffer>();
   }
@@ -829,7 +1023,7 @@ std::shared_ptr<HostCommandBuffer> NewBuffer() {
     {
       std::lock_guard lock(g_free_mutex);
       if (g_free_buffers.size() < kMaxFreeBuffers && retired->arena.capacity() <= kMaxKeptArena &&
-          g_free_bytes + bytes <= kMaxFreeBytes) {
+          g_free_bytes + bytes <= MaxFreeBytes()) {
         g_free_buffers.emplace_back(retired);
         g_free_bytes += bytes;
         return;
@@ -858,8 +1052,7 @@ inline std::atomic<u32> &CbGeneration(u32 command_buffer) {
 }
 // blur-nx (2026-11-17, blur_renut_flush_fast_local): g_pending_vertices' entries per device, hashed (a collision only
 // costs a lock), changed with the list under g_record_mutex; FlushRecordedVertices reads its own device's without it.
-std::atomic<u32> g_pending_by_device[64];
-inline std::atomic<u32> &PendingOf(u32 device_va) { return g_pending_by_device[(device_va * 2654435761u) >> 26]; }
+inline std::atomic<u32> &PendingOf(u32 device_va) { return g_vertices_waiting[VerticesWaitingSlot(device_va)].recorded; }
 inline void BumpRecordGeneration(u32 command_buffer) {
   g_record_generation.fetch_add(1, std::memory_order_acq_rel);
   CbGeneration(command_buffer).fetch_add(1, std::memory_order_acq_rel);
@@ -893,6 +1086,8 @@ void SyncPendingCount() {
 }
 
 u32 RecordingBuffer(u32 device_va) {
+  if constexpr (d3d::kDeviceOffsetCommandBuffer == 0)  // port 761: a D3D that records no command buffers
+    return 0;
   const auto *word = GuestPtr<const be_u32>(device_va + d3d::kDeviceOffsetCommandBuffer);
   return word ? u32(*word) : 0u;
 }
@@ -1034,7 +1229,10 @@ uint64_t ChangedChunks(const u8 *device, u8 *shadow) {
 // renut-ultimate (2026-11-20, port 196): TFU-nx (2026-11-11): XDK 2.0.6534's is 12,712 bytes (0x31A8, as N&B's base):
 // 40 bytes. S4ep1-nx (2026-11-14): XDK 2.0.11626's is 12,888 bytes (0x3258): 24 bytes, one vector and one word.
 // TakeLastChunk takes any of the three (a port at another XDK changes d3d.h's snapshot size, not this).
-static_assert(kLastChunkBytes == 24 || kLastChunkBytes == 32 || kLastChunkBytes == 40, "TakeLastChunk's loads");
+// Port 748 (blacklight_reswitch, 2026-11-27): XDK 2.0.7978's is 12,720 bytes (0x31B0), as N&B's title update 3: 48 bytes,
+// three vectors.
+static_assert(kLastChunkBytes == 24 || kLastChunkBytes == 32 || kLastChunkBytes == 40 || kLastChunkBytes == 48,
+              "TakeLastChunk's loads");
 inline uint64_t TakeChunk(const u8 *device, u8 *shadow) {
 #if defined(__aarch64__)
   const uint8x16_t a0 = vld1q_u8(device), a1 = vld1q_u8(device + 16);
@@ -1076,6 +1274,12 @@ inline uint64_t TakeLastChunk(const u8 *device, u8 *shadow) {
       std::memcpy(&y, shadow + 32, 8);
       std::memcpy(shadow + 32, &x, 8);
       return uint64_t((vmaxvq_u8(vorrq_u8(d0, d1)) != 0) | (x != y));
+    }
+    if constexpr (kLastChunkBytes == 48) {  // port 748
+      const uint8x16_t a2 = vld1q_u8(device + 32);
+      const uint8x16_t d2 = veorq_u8(a2, vld1q_u8(shadow + 32));
+      vst1q_u8(shadow + 32, a2);
+      return vmaxvq_u8(vorrq_u8(vorrq_u8(d0, d1), d2)) != 0;
     }
     return vmaxvq_u8(vorrq_u8(d0, d1)) != 0;
   }
@@ -1201,6 +1405,17 @@ void FlushTagCounts(TagCounts &t) {
   g_census_touch_marks.fetch_add(t.touch_marks, std::memory_order_relaxed);
   g_census_tag_only_marks.fetch_add(t.tag_only_marks, std::memory_order_relaxed);
   g_census_ops.fetch_add(t.census_ops, std::memory_order_relaxed);
+  g_pass_ops.fetch_add(t.pass_ops, std::memory_order_relaxed);
+  g_pass_chunk_slots.fetch_add(t.chunk_slots, std::memory_order_relaxed);
+  g_pass_word_slots.fetch_add(t.word_slots, std::memory_order_relaxed);
+  g_shader_changes.fetch_add(t.shader_changes, std::memory_order_relaxed);
+  g_shader_looks.fetch_add(t.shader_looks, std::memory_order_relaxed);
+  g_objects_right.fetch_add(t.objects_right, std::memory_order_relaxed);
+  g_objects_other.fetch_add(t.objects_other, std::memory_order_relaxed);
+  g_extents_known.fetch_add(t.extents_known, std::memory_order_relaxed);
+  g_headers_asked.fetch_add(t.headers_asked, std::memory_order_relaxed);
+  g_kept_binds.fetch_add(t.kept_binds, std::memory_order_relaxed);
+  g_bind_looks.fetch_add(t.bind_looks, std::memory_order_relaxed);
   for (u32 b = 0; b < 18; ++b) {
     if (t.setter_fields[b])
       g_census_setter_fields[b].fetch_add(t.setter_fields[b], std::memory_order_relaxed);
@@ -1235,8 +1450,14 @@ void NoteUnmarked(const u8 *device, const u8 *shadow, uint64_t chunks, OpKind ki
   }
   // banjo-nx (2026-10-26, setter rewrite): with the setters' tags kept apart, a write they covered by a tag alone
   // could be the one missed: their tags go back into the devices first, and only a miss after that stops the marks.
+  if (native::g_tags_narrow) {  // ssasr-nx (941eac99, N18; port 388): a change the tags missed: every state tag all 17
+    native::g_tags_narrow = false;
+    RGPU_ERROR("Recording from marks: a device chunk changed without a mark; ssasr_tags_narrow off from now on (every "
+               "state tag stands for all 17 render-state chunks again)");
+  }
   if (!verify && native::g_tags_apart) {
     native::g_tags_apart = false;
+    native::SyncSetterHot();  // pgr4-nx (2026-12-11, A/B 610)
     RGPU_ERROR("Recording from marks: a device chunk changed without a mark; the setters' tags go into the devices again "
                "from now on (banjo_renut_tags_apart)");
     return;
@@ -1276,6 +1497,23 @@ bool ChangedChunksSelfTest() {
   return ok;
 }
 
+// An op's constant groups from the device, one after another. Returns the end.
+inline u8 *CopyGroups(u8 *to, const u8 *device, uint64_t vs_dirty, uint64_t ps_dirty) {
+  for (const auto [dirty, base] : {std::pair{vs_dirty, kVertexShaderF}, std::pair{ps_dirty, kPixelShaderF}}) {
+    ForEachGroupRun(dirty, [&](u32 first, u32 count) {
+      const u8 *from = device + base + first * kConstantGroupBytes;
+      for (u32 k = 0; k < count; ++k)
+        std::memcpy(to + k * kConstantGroupBytes, from + k * kConstantGroupBytes, kConstantGroupBytes);
+      to += count * kConstantGroupBytes;
+    });
+  }
+  return to;
+}
+// The bytes of whole chunks.
+inline u32 ChunkBytesOf(uint64_t chunks) {
+  return u32(std::popcount(chunks)) * kChunkBytes - ((chunks >> (kPlainChunks - 1)) & 1 ? kChunkBytes - kLastChunkBytes : 0);
+}
+
 // An op's state (Op::state) from the device.
 size_t CopyState(HostCommandBuffer &buffer, const u8 *device, uint64_t plain_dirty,
                  uint64_t vs_dirty, uint64_t ps_dirty) {
@@ -1300,15 +1538,25 @@ size_t CopyState(HostCommandBuffer &buffer, const u8 *device, uint64_t plain_dir
       std::memcpy(to, from, kLastChunkBytes);  // banjo-nx (2026-10-23, batch 6): the only other size
     to += size;
   }
-  for (const auto [dirty, base] : {std::pair{vs_dirty, kVertexShaderF}, std::pair{ps_dirty, kPixelShaderF}}) {
-    ForEachGroupRun(dirty, [&](u32 first, u32 count) {
-      const u8 *from = device + base + first * kConstantGroupBytes;
-      for (u32 k = 0; k < count; ++k)
-        std::memcpy(to + k * kConstantGroupBytes, from + k * kConstantGroupBytes, kConstantGroupBytes);
-      to += count * kConstantGroupBytes;
-    });
-  }
+  CopyGroups(to, device, vs_dirty, ps_dirty);
   return offset;
+}
+
+// banjo-nx (2026-12-30, banjo_renut_record_words): an op's state as its constant groups, then the blocks of its changed words (Op::blocks).
+// 'chunks': whole before both, for banjo_renut_replay_lean_verify (else none).
+void CopyStateWords(HostCommandBuffer &buffer, Op &op, const u8 *device, const record_pass::WordPlaces &places, uint64_t chunks) {
+  auto &arena = buffer.arena;
+  if (chunks)
+    CopyState(buffer, device, chunks, 0, 0);
+  const size_t offset = (arena.size() + 15) & ~size_t(15);
+  const u32 blocks = replay_lean::BlocksOf(places.count);
+  const size_t group_bytes = size_t(std::popcount(op.vs_dirty) + std::popcount(op.ps_dirty)) * kConstantGroupBytes;
+  GrowArena(arena, offset + group_bytes + blocks * replay_lean::kBlockBytes);
+  u8 *const to = CopyGroups(arena.data() + offset, device, op.vs_dirty, op.ps_dirty);
+  replay_lean::WriteBlocks(to, device, places.at, places.count);
+  op.groups = u32(offset);
+  op.state = u32(offset + group_bytes);
+  op.blocks = u8(blocks);
 }
 
 // Brings 'state', the previous op's device (or anything, before a buffer's
@@ -1665,6 +1913,15 @@ void ApplyState(u8 *state, const u8 *from, uint64_t plain_dirty, uint64_t vs_dir
     });
   }
 }
+// banjo-nx (2026-12-30): an op's state, recorded as chunks or as changed words (Op::blocks).
+void ApplyOpState(u8 *state, const u8 *arena, const Op &op, const u8 **groups) {
+  if (op.blocks == kWholeChunks) {
+    ApplyState(state, arena + op.state, op.plain_dirty, op.vs_dirty, op.ps_dirty, groups);
+    return;
+  }
+  replay_lean::ApplyBlocks(state, arena + op.state, op.blocks);
+  ApplyState(state, arena + op.groups, 0, op.vs_dirty, op.ps_dirty, groups);
+}
 // banjo-nx (2026-10-28, banjo_renut_replay_group_pointers): the replay's set groups written into its image (before a
 // nested run, which reads the image as its running device).
 void MaterializeGroups(u8 *state, const u8 *const *groups, uint64_t vs_set, uint64_t ps_set) {
@@ -1711,7 +1968,7 @@ inline bool GroupPointersOn() {
 bool SortedRunShadersOk(const HostCommandBuffer &b, const SortRun &run) {
   uint64_t last = 0;
   for (u32 k = 0; k + 1 < run.entry_count; ++k) {  // (the last entry draws nothing)
-    const Op &o = b.ops[b.sort_entries[run.first_entry + k].op];
+    const OpSort &o = b.sort_facts[b.sort_entries[run.first_entry + k].op];
     if (o.sort_key == last)
       continue;  // the same shaders' contents as the draw before (the record-time table answered for each object)
     last = o.sort_key;
@@ -1722,6 +1979,31 @@ bool SortedRunShadersOk(const HostCommandBuffer &b, const SortRun &run) {
 }
 
 void FlushDevicePending(u32 device_va);
+
+// banjo-nx (2026-10-28, banjo_renut_record_lookups): each recording device's last objects (its thread's alone, as the
+// extent memos): a texture slot's by its address and header words, a stream's by its key, the index buffer's by its
+// header words. Objects are never freed, so a remembered one stays good.
+struct ResourceMemo {
+  struct Tex {
+    u32 va = 0;
+    u32 words[kTextureNameWords] = {};  // (its header's and its slot's fetch constant: render/draw.h FindTextureObject)
+    u32 at = 0;                         // banjo-nx (2026-12-30): its place in the table (recorded_objects::LowOf)
+    TextureObject *obj = nullptr;
+  };
+  struct Geo {
+    u32 key[6] = {};
+    GeometryObject *obj = nullptr;
+  };
+  Tex tex[d3d::kTextureFetchSlots];
+  Geo stream[16];
+  u32 ib[3] = {};
+  GeometryObject *ib_obj = nullptr;
+  // banjo-nx (2026-10-28, ARM audit): the 10 s line's counts, the device's thread's alone (a load and a store; shared
+  // counters took an exclusive-access loop and moved their line between the two recording threads' cores at every op).
+  std::atomic<uint64_t> hits{0}, tables{0};
+  std::atomic<uint64_t> empties[3] = {};  // banjo_renut_empty_slots_named: by what the slot's fetch constant names: nothing, a texture, an address alone
+};
+ResourceMemo g_resource_memos[native::kTouchSlots];
 
 // banjo-nx (2026-10-27, the user's "export checks first": record-time translation, banjo_renut_record_extents). The
 // guest extent of every texture slot whose fetch words the op's chunks hold (TextureGuestExtent's values: the base
@@ -1811,19 +2093,70 @@ inline u32 SlotsOfFetchChunks(uint64_t chunks) {
 }
 static_assert(sizeof(d3d::TextureFetchConstant) == 24 && d3d::kTextureFetchSlots * 24 <= kFetchBytes);
 
-// The op's extents record in the arena: the slots its chunks changed, those of them that hold a texture's words, then
-// each of those slots' SlotExtent, in slot order.
-u32 RecordExtents(HostCommandBuffer &buffer, const u8 *device, uint64_t plain_dirty, u32 touch_slot) {
-  const u32 changed = SlotsOfFetchChunks(plain_dirty & ((uint64_t(1) << kFetchChunks) - 1));
-  if (!changed)
+// The op's extents record in the arena: the slots its chunks changed, those of them that hold a texture's words, those of a
+// texture far from every export, then the SlotExtent of each of the second ones, in slot order.
+// banjo-nx (2026-12-30, banjo_renut_exports_told): the extents are there for one question alone, whether a pending export writes into the
+// texture. For nearly every slot the answer is no and can be given here (export_zone_rule.h): such a slot's extent is not recorded.
+// banjo-nx (2026-12-29, banjo_renut_record_slot_words): 'word_slots', the slots with a changed word, narrows them. An op that changed
+// fetch chunks but no slot's words leaves an empty record: without one the replay forgets the chunks' slots.
+// banjo-nx (2026-12-30, banjo_renut_objects_in_order): 'places', behind the op's look-ups: a texture's object says by its place in the table
+// for which number its fetch words were found far from the exports. Null: every slot by its words, as before.
+// Its verify: 'words' may not lie near the exports while the number stands.
+[[gnu::cold, gnu::noinline]] void VerifyFar(const d3d::TextureFetchConstant &words, u32 told) {
+  SlotExtent e;
+  const bool texture = SlotExtentOf(words, nullptr, 0, e);
+  const bool beside = !texture || (e.pages[0] && export_zone::Near(g_export_zone, e.pages[0] << 12, e.sizes[0])) ||
+                    (e.pages[1] && export_zone::Near(g_export_zone, e.pages[1] << 12, e.sizes[1]));
+  if (export_zone::Told(g_export_zone) != told)
+    return;  // (the set moved meanwhile: nothing to compare)
+  g_objects_verified.fetch_add(1, std::memory_order_relaxed);
+  if (beside && g_objects_differ.fetch_add(1, std::memory_order_relaxed) < 16)
+    RGPU_ERROR("banjo_renut_objects_in_order_verify: a texture told far from the exports (number {}) is near them", told);
+}
+u32 RecordExtents(HostCommandBuffer &buffer, const u8 *device, uint64_t plain_dirty, u32 word_slots, u32 touch_slot,
+                  const recorded_objects::TextureSlot *places = nullptr, uint64_t *known = nullptr) {
+  if (!(plain_dirty & ((uint64_t(1) << kFetchChunks) - 1)))
     return kNoExtents;
+  const u32 changed = SlotsOfFetchChunks(plain_dirty) & word_slots;
   ExtentMemo *memo = touch_slot - 1 < native::kTouchSlots - 1 ? &g_extent_memos[touch_slot] : nullptr;
   const auto &fetch = reinterpret_cast<const d3d::Device *>(device)->m_Constants.TextureFetch;
+  const u32 told = export_zone::Told(g_export_zone);
+  if (buffer.ops.size() == 1)
+    buffer.export_zone = told;
+  else if (buffer.export_zone != told)
+    buffer.export_zone = 0;  // (what the ops before said is of another set)
+  const bool look = buffer.export_zone != 0;
   SlotExtent found[d3d::kTextureFetchSlots];
-  u32 slots = 0, count = 0;
+  u32 slots = 0, clear = 0, count = 0;
   for (u32 bits = changed; bits; bits &= bits - 1) {
     const u32 r = u32(std::countr_zero(bits));
-    if (SlotExtentOf(fetch[r], memo, r, found[count])) {
+    std::atomic<u32> *away = nullptr;  // where this texture's number is kept
+    if (places && look) {
+      const ResourceMemo::Tex &named = g_resource_memos[touch_slot].tex[r];
+      u32 words[6];
+      std::memcpy(words, &fetch[r], sizeof(words));
+      if (named.obj && SameWords<6>(named.words + 6, words)) {
+        away = &recorded_objects::PlaceAt(places, named.at)->away;
+        if (away->load(std::memory_order_relaxed) == told) [[likely]] {
+          clear |= 1u << r;
+          ++*known;
+          static const bool verify = REXCVAR_GET(banjo_renut_objects_in_order_verify);
+          if (verify) [[unlikely]]
+            VerifyFar(fetch[r], told);
+          continue;
+        }
+      }
+    }
+    SlotExtent &e = found[count];
+    if (!SlotExtentOf(fetch[r], memo, r, e))
+      continue;
+    // (a level without pages or bytes is none: FastExportReads' rule)
+    if (look && !(e.pages[0] && export_zone::Near(g_export_zone, e.pages[0] << 12, e.sizes[0])) &&
+        !(e.pages[1] && export_zone::Near(g_export_zone, e.pages[1] << 12, e.sizes[1]))) {
+      clear |= 1u << r;
+      if (away)
+        away->store(told, std::memory_order_relaxed);
+    } else {
       slots |= 1u << r;
       ++count;
     }
@@ -1831,12 +2164,13 @@ u32 RecordExtents(HostCommandBuffer &buffer, const u8 *device, uint64_t plain_di
   // The record says which slots it changed (all of 'changed': those it leaves out are unknown from here on).
   auto &arena = buffer.arena;
   const size_t offset = (arena.size() + 3) & ~size_t(3);
-  GrowArena(arena, offset + 8 + size_t(count) * sizeof(SlotExtent));
+  GrowArena(arena, offset + 12 + size_t(count) * sizeof(SlotExtent));
   u8 *to = arena.data() + offset;
   std::memcpy(to, &changed, 4);
   std::memcpy(to + 4, &slots, 4);
+  std::memcpy(to + 8, &clear, 4);
   if (count)
-    std::memcpy(to + 8, found, size_t(count) * sizeof(SlotExtent));
+    std::memcpy(to + 12, found, size_t(count) * sizeof(SlotExtent));
   return u32(offset);
 }
 
@@ -1891,39 +2225,18 @@ inline u32 SetWordsOf16(const u8 *p) {
 #endif
 }
 
-// banjo-nx (2026-10-28, banjo_renut_record_lookups): each recording device's last objects (its thread's alone, as the
-// extent memos): a texture slot's by its address and header words, a stream's by its key, the index buffer's by its
-// header words. Objects are never freed, so a remembered one stays good.
-struct ResourceMemo {
-  struct Tex {
-    u32 va = 0;
-    u32 header[6] = {};
-    TextureObject *obj = nullptr;
-  };
-  struct Geo {
-    u32 key[6] = {};
-    GeometryObject *obj = nullptr;
-  };
-  Tex tex[d3d::kTextureFetchSlots];
-  Geo stream[16];
-  u32 ib[3] = {};
-  GeometryObject *ib_obj = nullptr;
-  // banjo-nx (2026-10-28, ARM audit): the 10 s line's counts, the device's thread's alone (a load and a store; shared
-  // counters took an exclusive-access loop and moved their line between the two recording threads' cores at every op).
-  std::atomic<uint64_t> hits{0}, tables{0};
-};
-ResourceMemo g_resource_memos[native::kTouchSlots];
 inline void BumpOwn(std::atomic<uint64_t> &c, uint64_t n) {
   c.store(c.load(std::memory_order_relaxed) + n, std::memory_order_relaxed);
 }
 
-// banjo-nx (2026-10-28, per-draw night): RecordResources in two calls around the op's state copy (NewOp): the plan
+// banjo-nx (2026-10-28, per-draw night): the op's resources in two calls around the op's state copy (NewOp): the plan
 // (the guest headers' lines, then the keys, the memo's objects and the tables' lines asked for) before CopyState and
 // RecordExtents, the table lookups and the record after them, so that the table lines' misses overlap the copy (the
 // lookups followed the prefetches at once: the d4 console profile still had them at 1.4 % of the recording threads).
 struct ResourcePlan {
   ResourceHead head;
   u32 slots = 0;
+  u32 chunk_slots = 0;  // banjo-nx (2026-12-29): every slot of the changed chunks ('slots' are those looked up)
   ResourceMemo *memo = nullptr;
   u32 object_mask = 0, stream_lookups = 0, tex_lookups = 0;
   GeometryObject *index_object = nullptr;
@@ -1936,10 +2249,19 @@ struct ResourcePlan {
   u32 stream_keys[16][6];
   uint64_t stream_hash[16];
   TextureObject *tex_objects[d3d::kTextureFetchSlots];
-  u32 tex_words[d3d::kTextureFetchSlots][6];
+  u32 tex_words[d3d::kTextureFetchSlots][kTextureNameWords];
   uint64_t tex_hash[d3d::kTextureFetchSlots];
+  // banjo-nx (2026-12-30, banjo_renut_objects_in_order): what the tables gave (recorded_objects::kStream0, kIndex), and from which places.
+  uint64_t taken = 0;
+  const void *taken_at[recorded_objects::kWheres];
 };
-void PlanResources(ResourcePlan &p, const u8 *device, uint64_t plain_dirty, OpKind kind, u32 touch_slot) {
+inline u32 TextureSlotsOfChunks(uint64_t chunks) {
+  u32 slots = 0;
+  for (uint64_t bits = chunks & kAllChunks; bits; bits &= bits - 1)
+    slots |= kTextureSlotsOfChunk[std::countr_zero(bits)];
+  return slots;
+}
+void PlanResources(ResourcePlan &p, const u8 *device, u32 chunk_slots, u32 word_slots, OpKind kind, u32 touch_slot) {
   u32 &slots = p.slots;
   ResourceHead &head = p.head;
   u32 (&tex_va)[d3d::kTextureFetchSlots] = p.tex_va;
@@ -1954,11 +2276,11 @@ void PlanResources(ResourcePlan &p, const u8 *device, uint64_t plain_dirty, OpKi
   bool &index_lookup = p.index_lookup;
   uint64_t &memo_hits = p.memo_hits;
   TextureObject *(&tex_objects)[d3d::kTextureFetchSlots] = p.tex_objects;
-  u32 (&tex_words)[d3d::kTextureFetchSlots][6] = p.tex_words;
+  u32 (&tex_words)[d3d::kTextureFetchSlots][kTextureNameWords] = p.tex_words;
   uint64_t (&tex_hash)[d3d::kTextureFetchSlots] = p.tex_hash;
   u32 &tex_lookups = p.tex_lookups;
-  for (uint64_t bits = plain_dirty & kAllChunks; bits; bits &= bits - 1)
-    slots |= kTextureSlotsOfChunk[std::countr_zero(bits)];
+  p.chunk_slots = chunk_slots;
+  slots = chunk_slots & word_slots;
   head.slots = slots;
   const bool draw = kind == OpKind::Draw;
   // banjo-nx (2026-10-28, banjo_renut_record_lookups / A/B 50): the lookups in three steps, each step's misses together
@@ -2058,13 +2380,30 @@ void PlanResources(ResourcePlan &p, const u8 *device, uint64_t plain_dirty, OpKi
       }
     }
   }
+  const bool by_fetch = NameTexturesOn();  // banjo-nx (2026-12-30, renut_named_textures)
   for (u32 bits = slots; bits; bits &= bits - 1) {
     const u32 r = u32(std::countr_zero(bits));
     tex_objects[r] = nullptr;
-    if (!tex_header[r])
-      continue;
-    std::memcpy(tex_words[r], &tex_header[r]->Format, sizeof(tex_words[r]));
-    if (memo && memo->tex[r].obj && memo->tex[r].va == tex_va[r] && SameWords<6>(memo->tex[r].header, tex_words[r])) {
+    if (tex_header[r]) [[likely]] {
+      std::memcpy(tex_words[r], &tex_header[r]->Format, 24);
+    } else {
+      // banjo-nx (2026-12-30, banjo_renut_empty_slots_named): a slot left empty, by its fetch constant alone (render/draw.cpp SlotHeader's zeros for
+      // the header). Not where the constant is no texture's and has an address all the same: renut_fetch_by_base looks its texture up at the draw.
+      if (tex_va[r] || !by_fetch || !NameEmptySlotsOn())
+        continue;
+      const u32 at = kFetchBegin + r * 24, type = word(at) & 3u;
+      const bool address = FetchByBaseCandidate(0, type, word(at + 4));
+      if (memo)
+        BumpOwn(memo->empties[type == 2 ? 1 : address ? 2 : 0], 1);
+      if (address)
+        continue;
+      std::memset(tex_words[r], 0, 24);
+    }
+    if (by_fetch) [[likely]]
+      std::memcpy(tex_words[r] + 6, device + kFetchBegin + r * 24, 24);
+    else
+      std::memset(tex_words[r] + 6, 0, 24);
+    if (memo && memo->tex[r].obj && memo->tex[r].va == tex_va[r] && SameWords<kTextureNameWords>(memo->tex[r].words, tex_words[r])) {
       tex_objects[r] = memo->tex[r].obj;
       ++memo_hits;
     } else if (batch) {
@@ -2086,9 +2425,12 @@ u32 FinishResources(HostCommandBuffer &buffer, ResourcePlan &p) {
   // Step 3: the tables (their lines asked for in step 2); the memo takes what they gave.
   for (u32 bits = stream_lookups; bits; bits &= bits - 1) {
     const u32 s = u32(std::countr_zero(bits));
-    if (GeometryObject *o = FindStreamObjectAt(p.stream_hash[s], p.stream_keys[s])) {
+    const recorded_objects::GeometrySlot<6> *at;
+    if (GeometryObject *o = FindStreamObjectAt(p.stream_hash[s], p.stream_keys[s], &at)) {
       p.stream_objects[s] = o;
       object_mask |= 1u << s;
+      p.taken |= uint64_t(1) << (recorded_objects::kStream0 + s);
+      p.taken_at[recorded_objects::kStream0 + s] = at;
       if (memo) {
         std::memcpy(memo->stream[s].key, p.stream_keys[s], 24);
         memo->stream[s].obj = o;
@@ -2096,7 +2438,12 @@ u32 FinishResources(HostCommandBuffer &buffer, ResourcePlan &p) {
     }
   }
   if (index_lookup) {
-    index_object = FindIndexObjectAt(p.index_hash, head.ib);
+    const recorded_objects::GeometrySlot<3> *at;
+    index_object = FindIndexObjectAt(p.index_hash, head.ib, &at);
+    if (index_object) {
+      p.taken |= uint64_t(1) << recorded_objects::kIndex;
+      p.taken_at[recorded_objects::kIndex] = at;
+    }
     if (memo && index_object) {
       std::memcpy(memo->ib, head.ib, 12);
       memo->ib_obj = index_object;
@@ -2104,10 +2451,16 @@ u32 FinishResources(HostCommandBuffer &buffer, ResourcePlan &p) {
   }
   for (u32 bits = tex_lookups; bits; bits &= bits - 1) {
     const u32 r = u32(std::countr_zero(bits));
-    p.tex_objects[r] = FindTextureObjectAt(p.tex_hash[r], p.tex_va[r], p.tex_words[r]);
+    const recorded_objects::TextureSlot *at;
+    p.tex_objects[r] = FindTextureObjectAt(p.tex_hash[r], p.tex_va[r], p.tex_words[r], &at);
+    if (p.tex_objects[r]) {
+      p.taken |= uint64_t(1) << r;
+      p.taken_at[r] = at;
+    }
     if (memo && p.tex_objects[r]) {
+      memo->tex[r].at = recorded_objects::LowOf(at);
       memo->tex[r].va = p.tex_va[r];
-      std::memcpy(memo->tex[r].header, p.tex_words[r], sizeof(p.tex_words[r]));
+      std::memcpy(memo->tex[r].words, p.tex_words[r], sizeof(p.tex_words[r]));
       memo->tex[r].obj = p.tex_objects[r];
     }
   }
@@ -2121,7 +2474,7 @@ u32 FinishResources(HostCommandBuffer &buffer, ResourcePlan &p) {
     head.flags |= 2;
   if (index_object)
     head.flags |= 4;
-  if (!slots && !head.flags && !head.vb_mask)
+  if (!p.chunk_slots && !head.flags && !head.vb_mask)  // (without a record the replay forgets the changed chunks' slots)
     return kNoResources;
   auto &arena = buffer.arena;
   const size_t offset = (arena.size() + 7) & ~size_t(7);
@@ -2153,10 +2506,39 @@ u32 FinishResources(HostCommandBuffer &buffer, ResourcePlan &p) {
     std::memcpy(to, &index_object, sizeof(index_object));
   return u32(offset);
 }
-u32 RecordResources(HostCommandBuffer &buffer, const u8 *device, uint64_t plain_dirty, OpKind kind, u32 touch_slot) {
-  ResourcePlan p;
-  PlanResources(p, device, plain_dirty, kind, touch_slot);
-  return FinishResources(buffer, p);
+// banjo-nx (2026-12-30, banjo_renut_objects_in_order): in front of PlanResources and behind FinishResources (guest/recorded_objects_rule.h).
+[[gnu::always_inline]] inline uint64_t GiveObjects(DeviceRecording &set, recorded_objects::List &list, ResourceMemo &memo) {
+  if (!set.tables.made) [[unlikely]] {
+    set.tables = ObjectTablesMade();
+    if (!set.tables.made) {
+      list.end = list.place;
+      return 0;
+    }
+  }
+  return recorded_objects::Give<kTextureObjectBytes, kGeometryObjectBytes>(list, memo, set.tables);
+}
+[[gnu::cold, gnu::noinline]] void VerifyObjectsInOrder(const ResourcePlan &p, uint64_t used) {
+  for (; used; used &= used - 1) {
+    const u32 where = u32(std::countr_zero(used));
+    const bool is = where == recorded_objects::kIndex ? GeometryObjectIs(p.index_object, p.head.ib, 3)
+                    : where >= recorded_objects::kStream0
+                        ? GeometryObjectIs(p.stream_objects[where - recorded_objects::kStream0], p.stream_keys[where - recorded_objects::kStream0], 6)
+                        : TextureObjectIs(p.tex_objects[where], p.tex_va[where], p.tex_words[where]);
+    g_objects_verified.fetch_add(1, std::memory_order_relaxed);
+    if (!is && g_objects_differ.fetch_add(1, std::memory_order_relaxed) < 16)
+      RGPU_ERROR("banjo_renut_objects_in_order_verify: the object at its place ({}) is another's", where);
+  }
+}
+[[gnu::always_inline]] inline void TookObjects(recorded_objects::List &list, const ResourcePlan &p, uint64_t given, TagCounts &counts, bool verify) {
+  uint64_t used = uint64_t(p.object_mask & ~p.stream_lookups) << recorded_objects::kStream0 |
+                  uint64_t(p.index_object && !p.index_lookup) << recorded_objects::kIndex;
+  for (u32 bits = u32(given) & p.slots & ~p.tex_lookups; bits; bits &= bits - 1)
+    used |= uint64_t(p.tex_objects[std::countr_zero(bits)] != nullptr) << std::countr_zero(bits);
+  used &= given;
+  if (verify) [[unlikely]]
+    VerifyObjectsInOrder(p, used);
+  counts.objects_right += u32(std::popcount(used));
+  counts.objects_other += !list.Took(given, used, p.taken, p.taken_at);
 }
 // banjo-nx (2026-10-28, ARM audit): Replay's stream, for the next op: its objects' lines (its record came an op before).
 // Trimmed after the d4 console profile (the helper 1.2 ms a frame, many prefetches an op): an object the replay holds
@@ -2236,6 +2618,7 @@ inline void ApplyResources(DrawResources &table, const u8 *record, bool draw, bo
     table.slot[r] = obj;
     table.mask = obj ? table.mask | (1u << r) : table.mask & ~(1u << r);
   }
+  table.stood &= ~head.slots;
   // A draw's own index buffer and vertex buffer words (a draw without them has none: never an earlier draw's).
   if (draw) {
     table.ib_valid = (head.flags & 1) != 0;
@@ -2280,15 +2663,23 @@ DrawResources g_replay_resources[kMaxRunDepth];
 
 // Replay's side: the record into the depth's table.
 inline void ApplyExtents(DrawSlotExtents &table, const u8 *record) {
-  u32 changed, slots;
+  u32 changed, slots, clear;
   std::memcpy(&changed, record, 4);
   std::memcpy(&slots, record + 4, 4);
-  const u8 *from = record + 8;
+  std::memcpy(&clear, record + 8, 4);
+  const u8 *from = record + 12;
   for (u32 bits = slots; bits; bits &= bits - 1) {
     std::memcpy(&table.slot[std::countr_zero(bits)], from, sizeof(SlotExtent));
     from += sizeof(SlotExtent);
   }
   table.mask = (table.mask & ~changed) | slots;
+  table.clear = (table.clear & ~changed) | clear;
+}
+// An op that changed fetch chunks and has no such record (recorded with the key off): its slots are not known.
+inline void ForgetExtents(DrawSlotExtents &table, uint64_t plain_dirty) {
+  const u32 slots = SlotsOfFetchChunks(plain_dirty);
+  table.mask &= ~slots;
+  table.clear &= ~slots;
 }
 DrawSlotExtents g_replay_extents[kMaxRunDepth];
 
@@ -2358,7 +2749,7 @@ inline uint64_t PacketChunkPart(const u8 *bytes, u32 i) {
 // The key a draw's packet is found by: the op's state key with what of the call the derived state reads (the
 // primitive, indexed or not, tessellation). Never 0 (0: no key).
 inline uint64_t PacketKeyOf(const OpCall &c) {
-  if (!c.state_key)
+  if (!c.state_key || !HostPacketKeysOn())  // (banjo-nx 2026-12-30: else its place holds the shaders' numbers)
     return 0;
   const uint64_t k = c.state_key ^ ((uint64_t(c.primitive) | uint64_t(c.indexed) << 8 | uint64_t(c.tessellation) << 9) *
                                     0xD6E8FEB86659FD93ull);
@@ -2376,7 +2767,208 @@ const StackHeaderSet *StackHeadersOf(const HostCommandBuffer &buffer, size_t op_
   return it != list.end() && it->first == op_index ? &it->second : nullptr;
 }
 
-Op *NewOp(u32 device_va, OpKind kind, HostCommandBuffer **out_buffer) {
+// banjo-nx (2026-12-29, banjo_renut_record_one_pass): guest/record_pass_rule.h with this game's places.
+using RecordPlaces = replay_lean::Places<kFetchChunks, kFetchBegin, kTailBegin, kPlainChunks, kLastChunkBytes>;
+static_assert([] {
+  for (u32 i = 0; i < kPlainChunks; ++i)
+    if (RecordPlaces::At(i) != ChunkOffset(i))
+      return false;
+  for (u32 r = 0; r < d3d::kTextureFetchSlots; ++r) {  // the slots by words are the slots by chunks
+    const u32 va = d3d::kDeviceOffsetTextures + r * 4 - kTailBegin;
+    for (u32 w = 0; w < 6; ++w)
+      if (!(record_pass::SlotsOfFetchWords((r * 6 + w) / 16, 1u << (r * 6 + w) % 16) & kSlotsOfChunk[(r * 6 + w) / 16] & (1u << r)))
+        return false;
+    if (record_pass::SlotsOfAddressWords(va / 64, 1u << va / 4 % 16, (d3d::kDeviceOffsetTextures - kTailBegin) / 4) != 1u << r)
+      return false;
+  }
+  return true;
+}(), "a changed word is its texture slot's");
+[[gnu::always_inline]] inline record_pass::Pass RecordPassTake(const u8 *device, u8 *shadow, u32 *set_words, uint64_t marked,
+                                                              record_pass::WordPlaces &places) {
+  return record_pass::TakeMarked<RecordPlaces, (d3d::kDeviceOffsetTextures - kTailBegin) / 4, d3d::kTextureFetchSlots>(
+      device, shadow, set_words, marked, kPlainFields.mixed, kPlainFields.word, places);
+}
+std::atomic<uint64_t> g_pass_verified{0}, g_pass_differ{0};
+// banjo_renut_record_kept_bindings_verify (a bind another thread made meanwhile raised the generation: no answer to compare).
+[[gnu::cold, gnu::noinline]] void VerifyKeptBinding(u32 vs, u32 kept, u32 generation) {
+  const u32 now = LastBindingOf(vs);
+  std::atomic_thread_fence(std::memory_order_acquire);
+  if (g_last_binding_gen.load(std::memory_order_relaxed) != generation)
+    return;
+  g_binds_verified.fetch_add(1, std::memory_order_relaxed);
+  if (now != kept && g_binds_differ.fetch_add(1, std::memory_order_relaxed) < 16)
+    RGPU_ERROR("banjo_renut_record_kept_bindings_verify: vertex shader {:08X}: bind {} kept, {} in the table", vs, kept, now);
+}
+
+// banjo-nx (2026-12-30, banjo_renut_shaders_in_ops): a recorded draw's shader records and bind (guest/recorded_shaders_rule.h).
+static_assert(d3d::kDeviceOffsetVertexShader == d3d::kDeviceOffsetPixelShader + 4);
+[[gnu::noinline]] void RecordShadersChanged(DeviceRecording &set, HostCommandBuffer &buffer, uint64_t words, u32 records, u32 binds) {
+  recorded_shaders::List &list = buffer.shaders;
+  if (!list.now_records)
+    list.Start(records, binds);
+  ++set.counts.shader_changes;
+  set.shaders = list.Next(words, records, binds, set.counts.shader_looks, [](uint64_t w) {
+    std::atomic_thread_fence(std::memory_order_acquire);  // (the looks see what the generations stand for)
+    const u32 ps = __builtin_bswap32(u32(w)), vs = __builtin_bswap32(u32(w >> 32));
+    recorded_shaders::Change c;
+    c.words = w;
+    c.number[0] = g_recorded_shaders.Look(ps, true);
+    c.number[1] = g_recorded_shaders.Look(vs, false);
+    c.bind = LastBindingOfProbes(vs, true, BindingSwitchesNow(), true);
+    return c;
+  });
+  set.shader_records = records;
+  set.shader_binds = binds;
+}
+[[gnu::always_inline]] inline void RecordShaders(DeviceRecording &set, HostCommandBuffer &buffer, const u8 *device, OpCall &call) {
+  uint64_t words;
+  std::memcpy(&words, device + d3d::kDeviceOffsetPixelShader, 8);
+  const u32 records = g_recorded_shaders.Now(), binds = g_last_binding_gen.load(std::memory_order_relaxed);
+  if (words != set.shaders.words || records != set.shader_records || binds != set.shader_binds || !buffer.shaders.now_records)
+    RecordShadersChanged(set, buffer, words, records, binds);
+  call.binding = set.shaders.bind;
+  std::memcpy(call.shaders, set.shaders.number, sizeof(call.shaders));
+}
+
+// The three passes on a copy of what the one pass found, compared with what it left (banjo_renut_record_pass_verify, the self test).
+// 'was': the shadow before; 'set_was': the buffer's set_words before.
+[[gnu::cold, gnu::noinline]] bool RecordPassAsBefore(HostCommandBuffer &buffer, const DeviceRecording &set, const u8 *device, u8 *was,
+                                                     const u32 *set_was, uint64_t marked, const record_pass::Pass &pass) {
+  constexpr size_t kSetBytes = sizeof(buffer.set_words);
+  const u32 fields = MixedChunkFields(device, was, marked);
+  const uint64_t changed = ChangedChunksMarked(device, was, marked);
+  std::vector<u32> mine(std::begin(buffer.set_words), std::end(buffer.set_words));
+  std::memcpy(buffer.set_words, set_was, kSetBytes);
+  NoteSetWordsOf(buffer, set, device, changed);
+  const bool words = std::memcmp(mine.data(), buffer.set_words, kSetBytes) == 0;  // (the buffer keeps the three passes' words)
+  const bool shadow = std::memcmp(was + kFetchBegin, set.shadow + kFetchBegin, kFetchBytes) == 0 &&
+                      std::memcmp(was + kTailBegin, set.shadow + kTailBegin, kTailBytes) == 0;
+  return words && shadow && fields == pass.fields && changed == pass.changed && !(pass.slots & ~TextureSlotsOfChunks(changed));
+}
+[[gnu::cold, gnu::noinline]] record_pass::Pass RecordPassVerified(HostCommandBuffer &buffer, DeviceRecording &set, const u8 *device,
+                                                                  uint64_t marked, record_pass::WordPlaces &places) {
+  std::vector<u8> was(set.shadow, set.shadow + d3d::kDeviceSnapshotSize);
+  const std::vector<u32> set_was(std::begin(buffer.set_words), std::end(buffer.set_words));
+  const record_pass::Pass pass = RecordPassTake(device, set.shadow, buffer.set_words, marked, places);
+  g_pass_verified.fetch_add(1, std::memory_order_relaxed);
+  if (!RecordPassAsBefore(buffer, set, device, was.data(), set_was.data(), marked, pass) &&
+      g_pass_differ.fetch_add(1, std::memory_order_relaxed) < 16)
+    RGPU_ERROR("banjo_renut_record_pass_verify: an op's one pass differs from the three: chunks {:016X}, fields {:X}, marked {:016X}",
+               pass.changed, pass.fields, marked);
+  return pass;
+}
+// Once, at the first op, on made-up devices (the NEON forms, which no PC test runs as the console does): the one pass against the
+// three. A difference is logged, and every op takes the three.
+bool RecordPassSelfTest() {
+  const auto buffer = std::make_unique<HostCommandBuffer>();
+  const auto set = std::make_unique<DeviceRecording>();
+  std::vector<u8> device(d3d::kDeviceSnapshotSize);
+  uint32_t seed = 0x6C8E9CF5u;
+  const auto next = [&seed] { return (seed = seed * 1664525u + 1013904223u) >> 8; };
+  for (u8 &x : device)
+    x = u8(next());
+  std::memcpy(set->shadow, device.data(), device.size());
+  std::memcpy(set->begin_image, device.data(), device.size());
+  bool ok = true;
+  for (u32 round = 0; round < 256 && ok; ++round) {
+    uint64_t marked = (uint64_t(next()) << 32 | next()) & (uint64_t(next()) << 40 | uint64_t(next()) << 16 | next()) & kAllChunks;
+    for (u32 n = round % 9; n; --n) {
+      const u32 c = round < 2 * kPlainChunks ? round / 2 : next() % kPlainChunks, at = ChunkOffset(c) + next() % (ChunkSize(c) / 4) * 4;
+      if (next() % 3)
+        device[at + next() % 4] ^= u8(1 + next() % 255);
+      else
+        std::memcpy(&device[at], set->begin_image + at, 4);
+      marked |= uint64_t(1) << c;
+    }
+    std::vector<u8> was(set->shadow, set->shadow + d3d::kDeviceSnapshotSize);
+    const std::vector<u32> set_was(std::begin(buffer->set_words), std::end(buffer->set_words));
+    record_pass::WordPlaces places;
+    const record_pass::Pass pass = RecordPassTake(device.data(), set->shadow, buffer->set_words, marked, places);
+    // banjo-nx (2026-12-30): the words of banjo_renut_record_words, on the device of the op before, make this one's.
+    std::vector<u8> image = was, blocks(replay_lean::BlocksOf(places.count) * replay_lean::kBlockBytes + 1);
+    if (places.all()) {
+      replay_lean::WriteBlocks(blocks.data(), device.data(), places.at, places.count);
+      replay_lean::ApplyBlocks(image.data(), blocks.data(), replay_lean::BlocksOf(places.count));
+      ok = std::memcmp(image.data() + kFetchBegin, set->shadow + kFetchBegin, kFetchBytes) == 0 &&
+           std::memcmp(image.data() + kTailBegin, set->shadow + kTailBegin, kTailBytes) == 0;
+    }
+    ok = RecordPassAsBefore(*buffer, *set, device.data(), was.data(), set_was.data(), marked, pass) && ok;
+  }
+  if (!ok)
+    RGPU_ERROR("An op's one pass differs from the three it replaces: every op takes the three (banjo_renut_record_one_pass, self test)");
+  return ok;
+}
+
+// banjo_renut_record_pass_verify: the texture slots an op left out (banjo_renut_record_slot_words) looked up all the same: each has the
+// extent and the object it had when it was last recorded.
+struct SlotTwin {
+  u32 texture = 0;  // the slots whose fetch words are a texture's
+  SlotExtent extent[d3d::kTextureFetchSlots];
+  TextureObject *object[d3d::kTextureFetchSlots] = {};
+};
+std::atomic<uint64_t> g_slots_verified{0}, g_slots_differ{0};
+[[gnu::cold, gnu::noinline]] void VerifySlotsLeftOut(const u8 *device, u32 chunk_slots, u32 word_slots, u32 touch_slot, bool first) {
+  static SlotTwin *twins[native::kTouchSlots] = {};
+  if (touch_slot - 1 >= native::kTouchSlots - 1)
+    return;
+  SlotTwin *&held = twins[touch_slot];  // (the device's thread's alone)
+  if (!held && !first)
+    return;
+  if (!held)
+    held = new SlotTwin;
+  const auto &fetch = reinterpret_cast<const d3d::Device *>(device)->m_Constants.TextureFetch;
+  for (u32 bits = chunk_slots; bits; bits &= bits - 1) {
+    const u32 r = u32(std::countr_zero(bits));
+    SlotExtent extent{};
+    const bool texture = SlotExtentOf(fetch[r], nullptr, r, extent);
+    u32 va, words[kTextureNameWords] = {};
+    std::memcpy(&va, device + d3d::kDeviceOffsetTextures + r * 4, 4);
+    va = __builtin_bswap32(va);
+    TextureObject *object = nullptr;
+    if (const auto *header = va ? GuestPtr<const d3d::BaseTexture>(va) : nullptr) {
+      std::memcpy(words, &header->Format, 24);
+      if (NameTexturesOn())
+        std::memcpy(words + 6, device + kFetchBegin + r * 24, 24);
+      object = FindTextureObject(va, words);
+    }
+    if (!((word_slots >> r) & 1)) {
+      g_slots_verified.fetch_add(1, std::memory_order_relaxed);
+      const bool same_extent = texture == (((held->texture >> r) & 1) != 0) &&
+                               (!texture || std::memcmp(&extent, &held->extent[r], sizeof(extent)) == 0);
+      if ((!same_extent || object != held->object[r]) && g_slots_differ.fetch_add(1, std::memory_order_relaxed) < 16)
+        RGPU_WARN("banjo_renut_record_pass_verify: texture slot {} left out of an op (none of its words changed) has another {} now (texture "
+                  "0x{:08X})", r, same_extent ? "object: its guest header was rewritten" : "extent", va);
+    }
+    held->texture = (held->texture & ~(1u << r)) | u32(texture) << r;
+    held->extent[r] = extent;
+    held->object[r] = object;
+  }
+}
+
+// The three passes (and every op whose device was not compared from the marks). Out of NewOp's way.
+[[gnu::noinline]] uint64_t RecordChunksOneByOne(const u8 *bytes, DeviceRecording &set, uint64_t marked, bool from_marks, bool fast_chunks,
+                                                u32 &fields) {
+  // banjo-nx (2026-10-28, per-draw night): the marked chunks' shadow lines asked for together (the device's lines the
+  // game has just written; the shadow's were the compare's misses, 1.6 % of the recording threads in the d4 profile).
+  if (from_marks) {
+    for (uint64_t bits = marked & kAllChunks; bits; bits &= bits - 1)
+      __builtin_prefetch(set.shadow + ChunkOffset(u32(std::countr_zero(bits))));
+  }
+  // banjo-nx (2026-10-26, Unleashed-style step 1): the mixed chunks' changed words, before the shadow takes them.
+  fields = MixedChunkFields(bytes, set.shadow, from_marks ? marked & kAllChunks : kAllChunks);
+  if (from_marks)
+    return ChangedChunksMarked(bytes, set.shadow, marked & kAllChunks);
+  return fast_chunks ? ChangedChunks(bytes, set.shadow) : (ChangedChunksReference(bytes, set.shadow), kAllChunks);
+}
+
+// banjo_renut_record_words: off where something else than ApplyOpState and the lean loop reads the ops' chunks.
+bool LeanReplayKeys();
+bool RecordWordsKeys() {
+  return REXCVAR_GET(banjo_renut_record_words) && LeanReplayKeys() && !ShadowSortOn() && !REXCVAR_GET(banjo_renut_replay_inherits) &&
+         !REXCVAR_GET(banjo_renut_diag_fast_census);
+}
+
+Op *NewOp(u32 device_va, OpKind kind, HostCommandBuffer **out_buffer, DeviceRecording **out_set = nullptr) {
   ::renut::gpu::census::Scope census_scope(::renut::gpu::census::kNewOp);  // blur-nx (2026-11-17)
   const u32 command_buffer = RecordingBuffer(device_va);
   auto *device = GuestPtr<d3d::Device>(device_va);
@@ -2423,8 +3015,8 @@ Op *NewOp(u32 device_va, OpKind kind, HostCommandBuffer **out_buffer) {
   }
   HostCommandBuffer &buffer = *found;
   DeviceRecording &set = *found_set;
-  const uint64_t vs_dirty = u64(device->m_Pending[0]);
-  const uint64_t ps_dirty = u64(device->m_Pending[1]);
+  const uint64_t vs_dirty = d3d::PendingVertexGroups(device);
+  const uint64_t ps_dirty = d3d::PendingPixelGroups(device);
   // banjo-nx (2026-10-26, banjo_renut_tags): the other tags as chunks, before they are cleared (native::TagChunks).
   const uint64_t tags[3] = {u64(device->m_Pending[2]), u64(device->m_Pending[3]), u64(device->m_Pending[4])};
   const uint64_t tag_chunks = native::TagChunks(tags[0], tags[1], tags[2]);
@@ -2450,27 +3042,41 @@ Op *NewOp(u32 device_va, OpKind kind, HostCommandBuffer **out_buffer) {
   const bool first = buffer.ops.size() == 1;
   const auto *bytes = reinterpret_cast<const u8 *>(device);
   // halo3-nx (2026-11-03): NoteSetWords. blur-nx (2026-11-13): after 'changed' below (NoteSetWordsOf).
-  {
+  static const bool bare = REXCVAR_GET(banjo_renut_record_bare);
+  if (!(bare && NoTargetHeaders(bytes) && banjo::renut_gpu::g_ab_off.load(std::memory_order_relaxed) != 4113)) [[unlikely]] {
     StackHeaderSet headers;  // blur-nx (2026-11-10, port 76; its key 215: blur_renut_stack_surface_headers)
     CaptureStackHeaders(bytes, headers);
+    ++set.counts.headers_asked;
     if (headers.count) {
       buffer.stack_headers.emplace_back(u32(buffer.ops.size() - 1), headers);
       if (hb_census)  // blur-nx (2026-11-18, the census's #21)
         ::renut::gpu::host_batch::Add(::renut::gpu::host_batch::kOpsStackHeaders);
     }
   }
-  if (kind == OpKind::Draw) {
-    u32 vs_word;
-    std::memcpy(&vs_word, bytes + d3d::kDeviceOffsetVertexShader, 4);
-    op.binding = LastBindingOf(__builtin_bswap32(vs_word));
-  }
   // banjo-nx (2026-10-23, batch 6b): fast_chunks. banjo-nx (2026-10-26): one static (one guard test an op, not three).
   struct ChunkConfig {
     bool fast_chunks, tags;
     u32 check_period;
+    bool one_pass, slot_words, verify;  // banjo-nx (2026-12-29)
+    bool words, words_checked;          // banjo-nx (2026-12-30, banjo_renut_record_words)
+    bool kept_binds, verify_binds;      // banjo-nx (2026-12-29)
+    bool shaders, verify_shaders;       // banjo-nx (2026-12-30, banjo_renut_shaders_in_ops)
+    bool objects, verify_objects;       // banjo-nx (2026-12-30, banjo_renut_objects_in_order)
   };
-  static const ChunkConfig config{ChangedChunksSelfTest(), REXCVAR_GET(banjo_renut_tags),
-                                  u32(std::max(0, int(REXCVAR_GET(banjo_renut_tags_check))))};
+  static const ChunkConfig config{ChangedChunksSelfTest(),
+                                  REXCVAR_GET(banjo_renut_tags),
+                                  u32(std::max(0, int(REXCVAR_GET(banjo_renut_tags_check)))),
+                                  REXCVAR_GET(banjo_renut_record_one_pass) && REXCVAR_GET(banjo_renut_set_words_changed) &&
+                                      !REXCVAR_GET(banjo_renut_set_words_verify) && RecordPassSelfTest(),
+                                  REXCVAR_GET(banjo_renut_record_slot_words),
+                                  REXCVAR_GET(banjo_renut_record_pass_verify),
+                                  RecordWordsKeys(), REXCVAR_GET(banjo_renut_replay_lean_verify),
+                                  REXCVAR_GET(banjo_renut_record_kept_bindings),
+                                  REXCVAR_GET(banjo_renut_record_kept_bindings_verify),
+                                  REXCVAR_GET(banjo_renut_shaders_in_ops) && !HostPacketKeysOn(),
+                                  REXCVAR_GET(banjo_renut_shaders_in_ops_verify),
+                                  REXCVAR_GET(banjo_renut_objects_in_order) && LookupTablesOn() && GeometryObjectsRecorded(),
+                                  REXCVAR_GET(banjo_renut_objects_in_order_verify)};
   const bool fast_chunks = config.fast_chunks;
   const u32 check_period = config.check_period;
   // banjo-nx (2026-10-26, banjo_renut_tags): the chunks the setters marked since the device's previous op (taken every
@@ -2479,37 +3085,77 @@ Op *NewOp(u32 device_va, OpKind kind, HostCommandBuffer **out_buffer) {
   const bool tracked = config.tags && native::TakeTouches(device_va, &marked);
   const uint64_t setter_marked = marked;  // banjo-nx (2026-10-26): before the inline writes' tags (the census)
   marked |= tag_chunks;
-  const bool from_marks = tracked && set.primed && fast_chunks && !g_tags_failed.load(std::memory_order_relaxed) &&
-                          banjo::renut_gpu::g_ab_off.load(std::memory_order_relaxed) != 21;
+  const int ab_off = banjo::renut_gpu::g_ab_off.load(std::memory_order_relaxed);
+  if (kind == OpKind::Draw) {
+    u32 vs_word;
+    std::memcpy(&vs_word, bytes + d3d::kDeviceOffsetVertexShader, 4);
+    const u32 vs = __builtin_bswap32(vs_word);
+    if (config.shaders && ab_off != 4310) [[likely]] {
+      RecordShaders(set, buffer, bytes, op.call);
+      if (config.verify_shaders) [[unlikely]]
+        VerifyKeptBinding(vs, op.call.binding, set.shader_binds);
+    } else if (config.kept_binds && ab_off != 4257) {
+      ++set.counts.kept_binds;
+      op.call.binding = kept_bindings::Id(set.binds, vs, g_last_binding_gen, set.counts.bind_looks, [](u32 shader) {
+        return LastBindingOfProbes(shader, true, BindingSwitchesNow(), true);
+      });
+      if (config.verify_binds) [[unlikely]]
+        VerifyKeptBinding(vs, op.call.binding, set.binds.generation);
+    } else {
+      op.call.binding = LastBindingOf(vs);
+    }
+  }
+  const bool from_marks = tracked && set.primed && fast_chunks && !g_tags_failed.load(std::memory_order_relaxed) && ab_off != 21;
   set.primed = tracked;
   uint64_t changed;
-  // banjo-nx (2026-10-28, per-draw night): the marked chunks' shadow lines asked for together (the device's lines the
-  // game has just written; the shadow's were the compare's misses, 1.6 % of the recording threads in the d4 profile).
-  if (from_marks) {
-    for (uint64_t bits = marked & kAllChunks; bits; bits &= bits - 1)
-      __builtin_prefetch(set.shadow + ChunkOffset(u32(std::countr_zero(bits))));
-  }
-  // banjo-nx (2026-10-26, Unleashed-style step 1): the mixed chunks' changed words, before the shadow takes them.
-  u32 fields = MixedChunkFields(bytes, set.shadow, from_marks ? marked & kAllChunks : kAllChunks);
-  if (from_marks) {
-    changed = ChangedChunksMarked(bytes, set.shadow, marked & kAllChunks);
-    if (check_period && ++set.unchecked >= check_period) {
+  u32 fields;
+  u32 word_slots = ~0u;  // banjo-nx (2026-12-29): the texture slots with a changed word (every one: not known)
+  const bool one_pass = from_marks && !first && config.one_pass && ab_off != 4253;
+  // Port 557 (renut_first_op_copy): a buffer's first op records everything (below): the shadow copied whole.
+  static const bool first_op_copy = REXCVAR_GET(renut_first_op_copy);
+  const bool first_copied = first && first_op_copy;
+  uint64_t unnoted;  // the changed chunks whose words set since Begin are still to be noted
+  record_pass::WordPlaces places;  // banjo-nx (2026-12-30): the changed words, as long as 'as_words'
+  bool as_words = one_pass && config.words && ab_off != 5200;
+  if (first_copied) {
+    CopyChunks(bytes, set.shadow, kAllChunks);
+    unnoted = changed = kAllChunks;
+    fields = kFieldsAll;
+  } else {
+    if (one_pass) [[likely]] {
+      for (uint64_t bits = marked & kAllChunks; bits; bits &= bits - 1)  // (as RecordChunksOneByOne)
+        __builtin_prefetch(set.shadow + ChunkOffset(u32(std::countr_zero(bits))));
+      const record_pass::Pass pass =
+          config.verify ? RecordPassVerified(buffer, set, bytes, marked & kAllChunks, places)
+                        : RecordPassTake(bytes, set.shadow, buffer.set_words, marked & kAllChunks, places);
+      changed = pass.changed;
+      fields = pass.fields;
+      word_slots = pass.slots;
+      unnoted = 0;
+    } else {
+      unnoted = changed = RecordChunksOneByOne(bytes, set, marked, from_marks, fast_chunks, fields);
+    }
+    if (from_marks && check_period && ++set.unchecked >= check_period) {
       set.unchecked = 0;
       ++set.counts.checks;
       if (const uint64_t unmarked = DifferingChunks(bytes, set.shadow)) {
         NoteUnmarked(bytes, set.shadow, unmarked, kind, check_period == 1, tags);
         CopyChunks(bytes, set.shadow, unmarked);
         changed |= unmarked;
+        unnoted |= unmarked;
         fields |= WholeChunkFields(unmarked);  // banjo-nx (2026-10-26): as a whole (its words are gone)
+        word_slots |= TextureSlotsOfChunks(unmarked);
+        as_words = false;
       }
     }
-  } else {
-    changed = fast_chunks ? ChangedChunks(bytes, set.shadow) : (ChangedChunksReference(bytes, set.shadow), kAllChunks);
   }
-  NoteSetWordsOf(buffer, set, bytes, first ? kAllChunks : changed);  // blur-nx (2026-11-13): the changed chunks' blocks
+  if (first)
+    unnoted = kAllChunks;
+  if (unnoted)
+    NoteSetWordsOf(buffer, set, bytes, unnoted);  // blur-nx (2026-11-13): the changed chunks' blocks
   TagCounts &counts = set.counts;
   static const bool census = REXCVAR_GET(banjo_renut_diag_fast_census);
-  if (census && from_marks) {
+  if (census && from_marks && !first_copied) {  // port 557: a copied first op is not a compare
     const uint64_t inline_only = changed & ~setter_marked;
     const uint64_t by_setter = changed & setter_marked;
     counts.inline_changed += uint64_t(std::popcount(inline_only));
@@ -2527,6 +3173,7 @@ Op *NewOp(u32 device_va, OpKind kind, HostCommandBuffer **out_buffer) {
     }
   }
   ++counts.ops;
+  counts.pass_ops += one_pass;
   counts.marked_ops += from_marks;
   counts.marked += from_marks ? uint64_t(std::popcount(marked & kAllChunks)) : 0;
   counts.changed += uint64_t(std::popcount(changed));
@@ -2563,17 +3210,70 @@ Op *NewOp(u32 device_va, OpKind kind, HostCommandBuffer **out_buffer) {
   const bool skip_unused = replays_inherit && ::renut::gpu::host_batch::On(::renut::gpu::host_batch::kSkipUnused);
   static const bool resource_objects_key = ResourceObjectsOn();
   const bool resource_objects = resource_objects_key && !skip_unused;
+  // banjo-nx (2026-12-29, banjo_renut_record_slot_words / A/B 4254): the texture slots looked up below.
+  const u32 chunk_slots = TextureSlotsOfChunks(op.plain_dirty);
+  if (first || !config.slot_words || ab_off == 4254)
+    word_slots = ~0u;
+  if ((counts.ops & 15) == 0) {
+    counts.chunk_slots += uint64_t(std::popcount(chunk_slots));
+    counts.word_slots += uint64_t(std::popcount(chunk_slots & word_slots));
+  }
+  if (config.verify) [[unlikely]]
+    VerifySlotsLeftOut(bytes, chunk_slots, word_slots, touch_slot, first);
   ResourcePlan plan;
+  // banjo-nx (2026-12-30, banjo_renut_objects_in_order / A/B 4111; 50's off half has no memo to put them into)
+  const bool in_order = resource_objects && config.objects && ab_off != 4111 && ab_off != 50 && touch_slot - 1 < native::kTouchSlots - 1;
+  uint64_t given = 0;
+  if (in_order)
+    given = GiveObjects(set, buffer.objects, g_resource_memos[touch_slot]);
   if (resource_objects)
-    PlanResources(plan, bytes, op.plain_dirty, kind, touch_slot);
-  op.state = CopyState(buffer, bytes, op.plain_dirty, op.vs_dirty, op.ps_dirty);
+    PlanResources(plan, bytes, chunk_slots, word_slots, kind, touch_slot);
+  as_words = as_words && places.all();
+  if (as_words) [[likely]] {
+    CopyStateWords(buffer, op, bytes, places, config.words_checked ? op.plain_dirty : 0);
+  } else {
+    op.state = u32(CopyState(buffer, bytes, op.plain_dirty, op.vs_dirty, op.ps_dirty));
+    op.groups = op.state + ChunkBytesOf(op.plain_dirty);
+    op.state_lines = replay_lean::StateLines(op.plain_dirty, op.vs_dirty, op.ps_dirty, kStreamStateBytes / 64);
+    op.plain_lines = replay_lean::StateLines(op.plain_dirty, 0, 0, kStreamStateBytes / 64);
+  }
+  // sasrt-nx (2026-12-03, the vertex explosions at frames ahead 1, part 2): the draw's vertex fetch ranges into the
+  // recording, for the kick's copies at each of its runs (QueueRunCommandBuffer). Only when the op changed a chunk of the
+  // vertex fetch constants (or is the recording's first): otherwise the ranges are the previous draw's, already in. Each
+  // new range is checked against the last 32 of the recording (the take merges what repeats beyond them).
+  // Port 536 (hardened): its own key (sasrt_renut_kick_recording_notes), and stream_cache_math.h's AppendUnseenCapped
+  // (tested): at most kSasrtRecordingRangesMax a recording (128 KB; past it a recording's later draws read guest memory
+  // at the kick, as before, logged once).
+  if (kind == OpKind::Draw && (first || (op.plain_dirty & kSasrtVertexFetchChunks)) && SasrtKickRecordingNotesOn()) {
+    std::pair<u32, u32> found[kSasrtKickFetchSlots];
+    const u32 n = SasrtKickFetchRanges(bytes, found);
+    if (n && !AppendUnseenCapped(buffer.sasrt_kick_ranges, found, n, 32, kSasrtRecordingRangesMax)) [[unlikely]] {
+      static std::atomic<bool> warned{false};
+      if (!warned.exchange(true, std::memory_order_relaxed))
+        RGPU_WARN("[sasrt] a recording has {} vertex fetch ranges for the kick copies: its later draws are not noted "
+                  "(sasrt_renut_kick_recording_notes)", kSasrtRecordingRangesMax);
+    }
+  }
   // banjo-nx (2026-10-27): the changed texture slots' extents (banjo_renut_record_extents).
-  if (RecordExtentsOn() && !skip_unused)
-    op.extents = RecordExtents(buffer, bytes, op.plain_dirty, touch_slot);
+  // banjo-nx (2026-12-30): behind the look-ups where the objects are kept in order: they know the textures far from the exports.
+  const bool extents = RecordExtentsOn() && !skip_unused;
+  if (extents && !in_order)
+    op.extents = RecordExtents(buffer, bytes, op.plain_dirty, word_slots, touch_slot);
   // banjo-nx (2026-10-27, Phase A): the op's resources (banjo_renut_resource_objects).
   if (resource_objects)
     op.resources = FinishResources(buffer, plan);
+  if (in_order) {
+    TookObjects(buffer.objects, plan, given, counts, config.verify_objects);
+    if (extents)
+      op.extents = RecordExtents(buffer, bytes, op.plain_dirty, word_slots, touch_slot, set.tables.textures, &counts.extents_known);
+  }
+  if (as_words) {  // banjo-nx (2026-12-30): all of the op's record that the replay reads, in one piece
+    op.plain_lines = replay_lean::RecordLines(op.state, buffer.arena.size(), kStreamStateBytes / 64);
+    op.state_lines = replay_lean::RecordLines(op.groups, buffer.arena.size(), kStreamStateBytes / 64);
+  }
   *out_buffer = &buffer;
+  if (out_set)
+    *out_set = &set;
   return &op;
 }
 
@@ -2816,9 +3516,9 @@ void CensusRecording(const HostCommandBuffer &buffer, u32 command_buffer_va) {
       mix(ho, uint64_t(c.start_index) | uint64_t(c.start_vertex) << 32);
       mix(ho, c.count);
     } else if (op.kind == OpKind::Run) {
-      mix(ho, op.command_buffer);
+      mix(ho, op.call.other);
     }
-    if (op.state != kNone) {
+    if (op.state != kNoState) {
       const u8 *at = buffer.arena.data() + op.state;
       for (uint64_t chunks = op.plain_dirty; chunks; chunks &= chunks - 1) {
         const u32 i = u32(std::countr_zero(chunks));
@@ -2858,11 +3558,12 @@ void CensusRecording(const HostCommandBuffer &buffer, u32 command_buffer_va) {
       mix(hs, uint64_t(c.start_index) | uint64_t(c.start_vertex) << 32);
       mix(hs, c.count);
     } else if (op.kind == OpKind::Run) {
-      mix(hs, op.command_buffer);
+      mix(hs, op.call.other);
     } else {
-      mix(hs, uint64_t(op.flags) | uint64_t(op.dest_texture) << 32);
+      const OpOther &o = buffer.others[op.call.other];
+      mix(hs, uint64_t(o.flags) | uint64_t(o.dest_texture) << 32);
     }
-    if (op.state == kNone)
+    if (op.state == kNoState)
       continue;
     size_t plain = 0;
     for (uint64_t chunks = op.plain_dirty; chunks; chunks &= chunks - 1)
@@ -2891,6 +3592,146 @@ void CensusRecording(const HostCommandBuffer &buffer, u32 command_buffer_va) {
   }
   l.structure = hs;
   l.constants = hc;
+}
+
+// banjo-nx (2026-12-30, banjo_renut_diag_repeat_ops): the lean replay's draws against the same draws one frame ago (guest/repeat_ops_rule.h).
+// Unlike banjo_renut_diag_fast_census it leaves the recording as it is (that one puts banjo_renut_record_words out), finds a draw again when
+// others came or went before it, looks at the slots and floats the draw's shaders read, and at what the draw found.
+struct RepeatOps {
+  static constexpr uint64_t kEvery = 32, kFrames = 5;  // the frames looked at, one after another
+  struct Recording {
+    std::vector<repeat_ops::Draw> last, now;
+    uint64_t last_frame = 0, now_frame = 0;
+  };
+  struct Replay {  // one being replayed (they nest)
+    Recording *recording = nullptr;
+    repeat_ops::Place place;
+  };
+  repeat_ops::Image<kFetchBegin, kFetchBegin + kFetchBytes, kTailBegin, d3d::kDeviceSnapshotSize, &FieldOfOffset> image;
+  std::vector<repeat_ops::Draw> last, now;
+  repeat_ops::Place place;
+  uint64_t frame = 0, window = 0;
+  bool last_whole = false;  // 'last' is the frame before this one
+  std::unordered_map<u32, Recording> recordings;
+  Replay replays[kMaxRunDepth];
+  repeat_ops::Counts by_frame, by_recording;
+  uint64_t frames = 0, moved[repeat_ops::kCounters] = {}, moved_of = 0, ages = 0, aged = 0;
+  uint64_t before[repeat_ops::kCounters] = {};
+};
+RepeatOps *g_repeat_ops = nullptr;  // null: the key is off, or a frame that is not looked at
+RepeatOps *g_repeat_ops_all = nullptr;
+
+// Before a replay. Null: not looked at.
+[[gnu::cold, gnu::noinline]] RepeatOps *RepeatOpsStart(u32 command_buffer_va, u32 depth) {
+  if (!g_repeat_ops_all)
+    g_repeat_ops_all = new RepeatOps;
+  RepeatOps &r = *g_repeat_ops_all;
+  const uint64_t frame = TextureFrameLocked();
+  if (frame % RepeatOps::kEvery >= RepeatOps::kFrames) {
+    if (!r.now.empty()) {
+      r.by_frame.EndRun();
+      r.now.clear();
+      r.last.clear();
+      r.recordings.clear();
+      r.last_whole = false;
+    }
+    return nullptr;
+  }
+  if (frame != r.frame) {
+    r.by_frame.EndRun();
+    r.last_whole = !r.now.empty() && r.frame + 1 == frame && frame % RepeatOps::kEvery != 0;
+    r.last.swap(r.now);
+    r.now.clear();
+    r.place.Start(r.last.size());
+    r.frame = frame;
+    r.frames += r.last_whole;
+  }
+  r.by_recording.EndRun();
+  RepeatOps::Replay &replay = r.replays[depth];
+  RepeatOps::Recording &recording = r.recordings[command_buffer_va];
+  replay.recording = &recording;
+  recording.last.swap(recording.now);
+  recording.last_frame = recording.now_frame;
+  recording.now.clear();
+  recording.now_frame = frame;
+  replay.place.Start(recording.last.size());
+  if (!recording.last.empty()) {
+    r.ages += frame - recording.last_frame;
+    ++r.aged;
+  }
+  return &r;
+}
+
+// Behind a draw.
+[[gnu::cold, gnu::noinline]] void RepeatOpsDraw(RepeatOps &r, const Op &op, const u8 *state, const u8 *running, const u8 *const *groups,
+                                                const DrawResources &resources, u32 depth) {
+  using namespace repeat_ops;
+  Draw d;
+  uint32_t slots = 0;
+  uint64_t vs_read = 0, ps_read = 0;
+  d.answered = RepeatOpsAnswersLocked(d, slots, vs_read, ps_read);
+  r.image.Take(state);
+  for (u32 f = 0; f < kFields; ++f)
+    d.part[f] = Short(r.image.field[f]);
+  uint64_t h = Mix(op.call.primitive, uint64_t(op.call.indexed) | uint64_t(op.call.tessellation) << 1 | uint64_t(op.call.own_declaration) << 32);
+  h = Mix(h, uint64_t(op.call.start_vertex) << 32 | op.call.count);
+  h = Mix(h, uint64_t(u32(op.call.base_vertex)) << 32 | op.call.start_index);
+  d.part[kPartCall] = Short(h);
+  // (The slots' objects only where the shaders sample them; every one the recording gave when they are not known.)
+  h = 0;
+  for (u32 bits = resources.mask & (d.answered ? slots : ~0u); bits; bits &= bits - 1)
+    h = Mix(h + u32(std::countr_zero(bits)), reinterpret_cast<uintptr_t>(resources.slot[std::countr_zero(bits)]));
+  d.part[kPartTextures] = Short(h);
+  h = resources.vb_mask | uint64_t(resources.obj_mask) << 32;
+  for (u32 bits = resources.obj_mask; bits; bits &= bits - 1)
+    h = Mix(h, reinterpret_cast<uintptr_t>(resources.streams[std::countr_zero(bits)]));
+  for (u32 bits = resources.vb_mask; bits; bits &= bits - 1)
+    h = Mix(h, uint64_t(resources.vb[std::countr_zero(bits)][0]) << 32 | resources.vb[std::countr_zero(bits)][1]);
+  if (op.call.indexed)
+    h = Mix(Mix(Mix(h, reinterpret_cast<uintptr_t>(resources.index_obj)), uint64_t(resources.ib[0]) << 32 | resources.ib[1]), resources.ib[2]);
+  d.part[kPartMesh] = Short(h);
+  h = 0;
+  for (u32 bits = slots & ((1u << d3d::kTextureFetchSlots) - 1); bits; bits &= bits - 1) {
+    const u32 s = u32(std::countr_zero(bits));
+    uint32_t words[7];
+    std::memcpy(words, state + kFetchBegin + 24 * s, 24);
+    std::memcpy(words + 6, state + d3d::kDeviceOffsetTextures + 4 * s, 4);
+    for (const uint32_t w : words)
+      h = Mix(h + s, w);
+  }
+  d.part[kPartSlots] = Short(h);
+  // (As the draw takes them: a group the recording set is where its pointer says, any other the running device's.)
+  h = 0;
+  for (u32 stage = 0; stage < 2; ++stage) {
+    const uint64_t set = stage ? op.ps_set : op.vs_set;
+    for (uint64_t bits = stage ? ps_read : vs_read; bits;) {
+      const u32 g = u32(std::countl_zero(bits));
+      const uint64_t bit = (uint64_t(1) << 63) >> g;
+      bits &= ~bit;
+      const u8 *const from = set & bit ? groups[g + 64 * stage] : running + (stage ? kPixelShaderF : kVertexShaderF) + g * kConstantGroupBytes;
+      h = Mix(h + g + 64 * stage, from ? banjo::renut_gpu::ContentHash64(from, kConstantGroupBytes) : 0);
+    }
+  }
+  d.part[kPartFloats] = Short(h);
+  d.name = Mix(Mix(Mix(d.part[kPartCall], uint64_t(op.call.vs_word) << 32 | op.call.ps_word), op.call.indexed ? resources.ib[1] : 0),
+               op.call.decl_word);
+  for (u32 c = 0; c < kCounters; ++c) {
+    r.moved[c] += r.before[c] != d.counter[c];
+    r.before[c] = d.counter[c];
+  }
+  ++r.moved_of;
+  bool in_place = false;
+  if (r.last_whole) {
+    const u32 at = r.place.Find(r.last, d.name, in_place);
+    r.by_frame.Take(d, at != kNone ? &r.last[at] : nullptr, in_place);
+  }
+  RepeatOps::Replay &replay = r.replays[depth];
+  if (!replay.recording->last.empty()) {
+    const u32 at = replay.place.Find(replay.recording->last, d.name, in_place);
+    r.by_recording.Take(d, at != kNone ? &replay.recording->last[at] : nullptr, in_place);
+  }
+  r.now.push_back(d);
+  replay.recording->now.push_back(d);
 }
 
 // banjo-nx (2026-10-28, the host packets census, banjo_renut_diag_packet_census): how many replayed draws a cache of
@@ -3083,12 +3924,13 @@ void WarmOp(const Target &t, size_t j) {
   __builtin_prefetch(line + 64);
   const u8 *arena = t.arena;
   const size_t size = t.arena_size;
-  if (op.state != kNone && op.state < size) {
-    const u32 bytes = std::min<u32>(u32(std::popcount(op.plain_dirty)) * kChunkBytes +
+  if (op.state != kNoState && op.state < size) {
+    const u32 bytes = std::min<u32>((op.blocks == kWholeChunks ? ChunkBytesOf(op.plain_dirty) : op.blocks * replay_lean::kBlockBytes) +
                                         u32(std::popcount(op.vs_dirty) + std::popcount(op.ps_dirty)) * kConstantGroupBytes,
                                     4096u);
-    for (u32 at = 0; at < bytes && op.state + at < size; at += 64)
-      __builtin_prefetch(arena + op.state + at);
+    const size_t from = std::min(op.state, op.groups);
+    for (u32 at = 0; at < bytes && from + at < size; at += 64)
+      __builtin_prefetch(arena + from + at);
   }
   if (op.extents != kNoExtents && op.extents < size)
     __builtin_prefetch(arena + op.extents);
@@ -3210,6 +4052,322 @@ struct Scope {
 };
 }  // namespace warm
 
+void Replay(const u8 *running, const BufferSet &buffers, u32 command_buffer_va, u32 depth, u32 predication);
+
+// An op that is no draw, on the device image its state was applied to.
+[[gnu::noinline]] void ReplayOtherOp(const HostCommandBuffer &buffer, const Op &op, size_t op_index, u8 *state, const u8 *running,
+                                     const BufferSet &buffers, const u8 **groups, u32 depth, u32 predication) {
+  switch (op.kind) {
+  case OpKind::Draw:
+    break;  // (the loops' own)
+  case OpKind::Clear: {
+    const OpOther &o = buffer.others[op.call.other];
+    SetReplayStackHeaders(StackHeadersOf(buffer, op_index));  // blur-nx (2026-11-10, port 76; its key 215)
+    ClearStateLocked(state, o.flags, o.has_rect ? &o.rect : nullptr, o.color, o.depth, o.stencil);
+    SetReplayStackHeaders(nullptr);
+    break;
+  }
+  case OpKind::Resolve: {
+    const OpOther &o = buffer.others[op.call.other];
+    SetReplayStackHeaders(StackHeadersOf(buffer, op_index));  // blur-nx (2026-11-10, port 76; its key 215)
+    ResolveStateLocked(state, o.flags, o.has_rect ? &o.rect : nullptr, o.dest_texture,
+                       o.has_dest_format ? &o.dest_format : nullptr, o.dest_x, o.dest_y,
+                       o.dest_level, o.dest_slice, o.has_color ? o.color : nullptr,
+                       o.depth, o.stencil);
+    SetReplayStackHeaders(nullptr);
+    break;
+  }
+  case OpKind::Run:
+    // The nested buffer runs on this op's state: complete its constants.
+    // Idempotent: the inherited groups are rewritten on every run.
+    if (groups)  // banjo-nx (2026-10-28): the image holds this replay's set groups for the nested one
+      MaterializeGroups(state, groups, op.vs_set, op.ps_set);
+    MergeInherited(state, running, op.vs_set, kVertexShaderF);
+    MergeInherited(state, running, op.ps_set, kPixelShaderF);
+    Replay(state, buffers, op.call.other, depth + 1, predication & Predication(state));
+    break;
+  }
+}
+
+// What an op without a record of resources leaves of the table: a draw has no index words of its own; slots it changed (the key off when it
+// was recorded) are not known.
+[[gnu::noinline]] void ForgetResources(DrawResources &resources, const Op &op) {
+  if (op.kind == OpKind::Draw) {
+    resources.ib_valid = false;
+    resources.vb_mask = 0;
+    resources.obj_mask = 0;
+    resources.index_obj = nullptr;
+  }
+  for (uint64_t bits = op.plain_dirty & kAllChunks; bits; bits &= bits - 1)
+    resources.mask &= ~kTextureSlotsOfChunk[std::countr_zero(bits)];
+  resources.stood = 0;
+}
+
+// Port 2130 (banjo-nx, 2026-12-29, banjo_renut_replay_lean / A/B 4100): the replay with the usual switches. Without a render thread it runs on the
+// game's main thread (Showdown Town: 97 % of the draws are recorded ones, the general loop 4.2 ms and ApplyState 1.1 ms of a frame's 64),
+// and its samples lay all over the tests of things that are off: some twenty an op, most of them words the draw before had pushed out
+// of the registers and the L1.
+uint64_t g_lean_replays = 0, g_lean_ops = 0, g_general_replays = 0;  // the 10 s line's
+uint64_t g_lean_verified = 0, g_lean_differ = 0;                     // banjo_renut_replay_lean_verify's
+uint64_t g_lean_words = 0;                                           // ... those of them recorded as changed words
+using LeanPlaces = replay_lean::Places<kFetchChunks, kFetchBegin, kTailBegin, kPlainChunks, kLastChunkBytes>;
+static_assert([] {
+  for (u32 i = 0; i < kPlainChunks; ++i)
+    if (LeanPlaces::At(i) != ChunkOffset(i) || ChunkSize(i) != (i + 1 < kPlainChunks ? kChunkBytes : kLastChunkBytes))
+      return false;
+  return true;
+}());
+static_assert(replay_lean::kGroup == kConstantGroupBytes && replay_lean::kChunk == kChunkBytes);
+
+// The fetch chunks that hold a word of any texture slot (the others hold vertex fetch constants alone, which most draws change).
+constexpr uint64_t kSlotChunks = [] {
+  uint64_t m = 0;
+  for (u32 c = 0; c < kFetchChunks; ++c)
+    m |= uint64_t(kSlotsOfChunk[c] != 0) << c;
+  return m;
+}();
+
+// The keys the lean loop has no part for, all as they are by default.
+bool LeanReplayKeys() {
+  static const bool on = REXCVAR_GET(banjo_renut_replay_lean) && REXCVAR_GET(banjo_renut_chain_reuse_replays) &&
+                         !REXCVAR_GET(banjo_renut_replay_lookahead) && !REXCVAR_GET(banjo_renut_replay_record_prefetch) &&
+                         !REXCVAR_GET(banjo_renut_replay_object_prefetch) && !REXCVAR_GET(banjo_renut_replay_card_prefetch) &&
+                         !REXCVAR_GET(banjo_renut_replay_shader_behind) && !REXCVAR_GET(banjo_renut_replay_copy_prefetch) &&
+                         !REXCVAR_GET(banjo_renut_replay_group_pointers_verify) && !REXCVAR_GET(banjo_renut_diag_packet_census) &&
+                         !REXCVAR_GET(banjo_renut_diag_replay_state) && !MergeDrawsOn() && !HostPacketKeysOn() &&
+                         !ShadowCullIndices();
+  return on;
+}
+
+// banjo_renut_replay_lean_verify: an op the general loop's way on a second image and second tables, and all of it compared.
+struct LeanTwin {
+  alignas(64) u8 state[d3d::kDeviceSnapshotSize];
+  const u8 *groups[128];
+  DrawSlotExtents extents;
+  DrawResources resources;
+  void Take(const u8 *s, const u8 *const *g, const DrawSlotExtents &e, const DrawResources &r) {
+    std::memcpy(state, s, sizeof(state));
+    std::memcpy(groups, g, sizeof(groups));
+    std::memcpy(static_cast<void *>(&extents), &e, sizeof(e));
+    std::memcpy(static_cast<void *>(&resources), &r, sizeof(r));
+  }
+};
+[[gnu::cold, gnu::noinline]] void LeanVerifyOp(LeanTwin &twin, const HostCommandBuffer &buffer, const Op &op, const u8 *s,
+                                               const u8 *const *g, const DrawSlotExtents &e, const DrawResources &r) {
+  const u8 *const arena = buffer.arena.data();
+  // (An op of changed words has its whole chunks before its constant groups when this key is on: CopyStateWords.)
+  const u32 chunk_bytes = ChunkBytesOf(op.plain_dirty);
+  const bool words = op.blocks != kWholeChunks;
+  ApplyState(twin.state, arena + (words ? op.groups - chunk_bytes : op.state), op.plain_dirty, 0, 0, twin.groups);
+  ApplyState(twin.state, arena + op.groups, 0, op.vs_dirty, op.ps_dirty, twin.groups);
+  if (op.extents != kNoExtents)
+    ApplyExtents(twin.extents, arena + op.extents);
+  else if (op.plain_dirty & ((uint64_t(1) << kFetchChunks) - 1))
+    ForgetExtents(twin.extents, op.plain_dirty);
+  twin.resources.stood = r.stood;  // (the draws' fills set it in the replay's table alone: renut_object_fill_short_verify looks at it)
+  if (op.resources != kNoResources)
+    ApplyResources(twin.resources, arena + op.resources, op.kind == OpKind::Draw, false);
+  else
+    ForgetResources(twin.resources, op);
+  g_lean_words += words;
+  const bool lines = words || op.state_lines == std::min(u32(std::popcount(op.plain_dirty) + std::popcount(op.vs_dirty) + std::popcount(op.ps_dirty)),
+                                                kStreamStateBytes / 64);
+  const bool image = std::memcmp(twin.state, s, sizeof(twin.state)) == 0, pointers = std::memcmp(twin.groups, g, sizeof(twin.groups)) == 0,
+             extents = std::memcmp(&twin.extents, &e, sizeof(e)) == 0, objects = std::memcmp(&twin.resources, &r, sizeof(r)) == 0;
+  ++g_lean_verified;
+  if (image && pointers && extents && objects && lines)
+    return;
+  static uint32_t logged = 0;
+  ++g_lean_differ;
+  if (logged++ < 16)
+    RGPU_WARN("banjo_renut_replay_lean_verify: op {} (kind {}) differs: device image {}, group pointers {}, extents {}, resources {}, "
+              "state lines {}", &op - buffer.ops.data(), u32(op.kind), image ? "same" : "OTHER", pointers ? "same" : "OTHER",
+              extents ? "same" : "OTHER", objects ? "same" : "OTHER", lines ? "same" : "OTHER");
+  twin.Take(s, g, e, r);
+}
+
+// What a replay has at its depth. (Handed over, not named by the depth: the loop then keeps four addresses, and does not work them out
+// from the depth at each use.)
+struct LeanPlace {
+  u8 *state;
+  const u8 **groups;
+  DrawSlotExtents *extents;
+  DrawResources *resources;
+  u32 depth;
+};
+// Returns the draws.
+[[gnu::noipa]] uint64_t ReplayLean(const HostCommandBuffer &buffer, const u8 *running, const BufferSet &buffers, const LeanPlace &place,
+                                   u32 predication, uint64_t replay, bool warm_on, int prefetch_ab, u8 groups_stay) {
+  u8 *const state = place.state;
+  const u8 **const groups = place.groups;
+  DrawSlotExtents &extents = *place.extents;
+  DrawResources &resources = *place.resources;
+  const u8 *const arena = buffer.arena.data();
+  const Op *const ops = buffer.ops.data(), *const end = ops + buffer.ops.size();
+  const bool ask_state = prefetch_ab != 55, ask_shaders = prefetch_ab != 176;
+  const bool headers = !buffer.stack_headers.empty();
+  RepeatOps *const repeat_ops = g_repeat_ops;  // banjo-nx (2026-12-30): nearly always null
+  // banjo-nx (2026-12-30, banjo_renut_shaders_in_ops / A/B 4310): the draws' shader records stand in the ops.
+  static const bool shaders_key = [] {
+    g_recorded_shaders_verify = REXCVAR_GET(banjo_renut_shaders_in_ops_verify);
+    return bool(REXCVAR_GET(banjo_renut_shaders_in_ops));
+  }();
+  if (g_recorded_shaders.Wanted()) [[unlikely]]
+    MakeRecordedShaderPlaces();
+  const u32 shader_generation = shaders_key && banjo::renut_gpu::g_ab_off_plain != 4310 ? buffer.shaders.now_records : 0;
+  const bool shaders_named = shader_generation && shader_generation == g_recorded_shaders.Now();
+  static const bool verify = REXCVAR_GET(banjo_renut_replay_lean_verify);
+  std::unique_ptr<LeanTwin> twin;
+  if (verify) [[unlikely]] {
+    twin = std::make_unique<LeanTwin>();
+    twin->Take(state, groups, extents, resources);
+  }
+  uint64_t vs_dirty = ~uint64_t(0), ps_dirty = ~uint64_t(0), draws = 0;
+  uint64_t hint_last = 0, hint_plain = 0;
+  u32 hint_fields = 0;
+  // The draw's arguments, filled in anew for each; what no op changes stays.
+  ReplayConstants constants{running, 0, 0, &vs_dirty, &ps_dirty, replay, groups, groups_stay, shader_generation};
+  DrawCall call;
+  const ReplayWay way = ReplayWayLocked();  // (banjo_renut_replay_direct)
+  g_chain_hint.packet_key = 0;  // (no host packets)
+  for (const Op *op = ops; op != end; ++op) {
+    if (warm_on)
+      warm::g_index.store(size_t(op - ops), std::memory_order_relaxed);
+    // What the next ops read, asked for ahead as in the general loop: the op three ahead, the resources two ahead, the next one's shaders,
+    // state and extents. (Shaders: not one this op names too: its own draw reads that record.)
+    if (const size_t left = size_t(end - op); left > 1) [[likely]] {
+      const Op &next = op[1];
+      if (left > 2) {
+        if (left > 3) {
+          __builtin_prefetch(op + 3);
+          __builtin_prefetch(reinterpret_cast<const char *>(op + 3) + 64);
+        }
+        if (op[2].blocks == kWholeChunks && op[2].resources != kNoResources) {  // (else with its state, below)
+          __builtin_prefetch(arena + op[2].resources);
+          __builtin_prefetch(arena + op[2].resources + 64);
+        }
+      }
+      if (!(next.fields & kFieldShaders) || next.kind != OpKind::Draw || !ask_shaders) {
+      } else if (shaders_named) [[likely]] {
+        for (u32 i = 0; i < 2; ++i)
+          if (const u32 number = next.call.shaders[i]; number != op->call.shaders[i] && number > recorded_shaders::kNoShader)
+            AskShaderLines(g_recorded_shaders.RecordOf<ShaderRecord>(number));
+      } else {
+        if (next.call.vs_word != op->call.vs_word)
+          PrefetchShaderLocked(next.call.vs_word, RecordKind::VertexShader);
+        if (next.call.ps_word != op->call.ps_word)
+          PrefetchShaderLocked(next.call.ps_word, RecordKind::PixelShader);
+      }
+      if (ask_state) {
+        const u8 *s = arena + (groups_stay ? next.state : std::min(next.state, next.groups));
+        for (u32 lines = groups_stay ? next.plain_lines : next.state_lines; lines; --lines, s += 64)
+          __builtin_prefetch(s);
+      }
+      if (next.blocks == kWholeChunks && next.extents != kNoExtents)
+        __builtin_prefetch(arena + next.extents);
+    }
+    // The op's state.
+    const uint64_t plain = op->plain_dirty, vs = op->vs_dirty, ps = op->ps_dirty;
+    if (op->blocks != kWholeChunks) [[likely]]  // banjo-nx (2026-12-30, banjo_renut_record_words)
+      replay_lean::ApplyBlocks(state, arena + op->state, op->blocks);
+    else
+      replay_lean::ApplyChunks<LeanPlaces>(state, arena + op->state, plain);
+    const u8 *const from = replay_lean::PointGroups(groups, arena + op->groups, vs);
+    replay_lean::PointGroups(groups + 64, from, ps);
+    if (op->extents != kNoExtents)
+      replay_lean::ApplyExtents(extents, arena + op->extents);
+    else if (plain & kSlotChunks)
+      ForgetExtents(extents, plain);
+    hint_plain |= plain;
+    hint_fields |= op->fields;
+    vs_dirty |= vs;
+    ps_dirty |= ps;
+    if (op->kind != OpKind::Draw) [[unlikely]] {
+      if (op->resources != kNoResources)
+        ApplyResources(resources, arena + op->resources, false, false);
+      else
+        ForgetResources(resources, *op);
+      resources.stood = 0;  // (a run's draws are of another image)
+      if (twin)
+        LeanVerifyOp(*twin, buffer, *op, state, groups, extents, resources);
+      // (as the general loop leaves them behind each draw)
+      g_draw_slot_extents = nullptr;
+      g_draw_resources = nullptr;
+      g_chain_hint = {};
+      ReplayOtherOp(buffer, *op, size_t(op - ops), state, running, buffers, groups, place.depth, predication);
+      if (twin)
+        twin->Take(state, groups, extents, resources);  // (a run completes the image)
+      continue;
+    }
+    if (op->resources != kNoResources) [[likely]] {
+      replay_lean::ApplyDrawResources<ResourceHead>(resources, arena + op->resources, [](const GeometryObject *o, bool index) {
+        __builtin_prefetch(reinterpret_cast<const char *>(o) + 64);  // its answers, read once the draw reaches geometry
+        if (!index)
+          __builtin_prefetch(reinterpret_cast<const char *>(o) + 128);
+      });
+    } else {
+      ForgetResources(resources, *op);
+    }
+    if (twin) [[unlikely]]
+      LeanVerifyOp(*twin, buffer, *op, state, groups, extents, resources);
+    std::memcpy(static_cast<void *>(&call), &op->call, kCallBytes);
+    const bool up = op->call.up != kNoUp;
+    if (up) [[unlikely]]
+      SetCallUp(call, buffer, op->call.up);
+    constants.vs_set = op->vs_set;  // The draw reads its inherited constants from the running device.
+    constants.ps_set = op->ps_set;
+    constants.shaders = op->call.shaders;
+    ++draws;
+    // banjo-nx (2026-12-30, banjo_renut_view_cull_recorded / A/B 4110): outside the view for its recording. Left out, what its op changed stays
+    // gathered here (the hint's fields and chunks, the groups to be uploaded) for the draw behind it, as if one op had brought both.
+    constants.view = way.views ? op->call.other : recorded_view::kAsk;
+    if (constants.view > recorded_view::kDrawn) [[unlikely]] {
+      g_draw_resources = &resources;
+      if (op->call.binding)
+        ApplyBindingLocked(op->call.binding);
+      if (LeftOutAsRecordedLocked(call, constants, hint_last != g_draw_side.seq_last || (hint_fields & kFieldTargets), way))
+        continue;
+    }
+    // The whole hint once a draw (it was written, and emptied behind the draw).
+    ChainHint &hint = g_chain_hint;
+    const uint64_t seq = NextChainSeq();
+    hint.seq = seq;
+    if (seq == hint_last + 1 && hint_last) [[likely]] {
+      PlainToChain(hint_plain, hint.changed);
+      hint.fields = hint_fields;
+    } else {
+      hint.changed[0] = hint.changed[1] = ~uint64_t(0);
+      hint.fields = kFieldsAll;
+    }
+    hint.census_material_changed = hint.census_material_met = false;
+    hint_last = seq;
+    hint_plain = 0;
+    hint_fields = 0;
+    g_draw_slot_extents = (extents.mask | extents.clear) ? &extents : nullptr;
+    g_draw_resources = &resources;
+    if (op->call.binding)
+      ApplyBindingLocked(op->call.binding);  // halo3-nx (2026-11-03)
+    if (headers) [[unlikely]]
+      SetReplayStackHeaders(StackHeadersOf(buffer, size_t(op - ops)));  // blur-nx (2026-11-10, port 76; its key 215)
+    if (way.direct) [[likely]]
+      DrawReplayedLocked(state, call, constants, way);
+    else
+      DrawStateLocked(state, call, &constants);
+    if (headers) [[unlikely]]
+      SetReplayStackHeaders(nullptr);
+    if (repeat_ops) [[unlikely]]
+      RepeatOpsDraw(*repeat_ops, *op, state, running, groups, resources, place.depth);
+    if (up) [[unlikely]]
+      call = {};
+  }
+  g_draw_slot_extents = nullptr;
+  g_draw_resources = nullptr;
+  g_chain_hint = {};
+  ++g_lean_replays;
+  g_lean_ops += buffer.ops.size();
+  return draws;
+}
+
 [[gnu::noclone]] void Replay(const u8 *running, const BufferSet &buffers, u32 command_buffer_va, u32 depth,
             u32 predication) {
   if (depth >= kMaxRunDepth)
@@ -3262,10 +4420,13 @@ struct Scope {
   // first op of a buffer gives all).
   DrawSlotExtents &extents = g_replay_extents[depth];
   extents.mask = 0;
+  extents.clear = 0;
+  extents.zone = buffer.export_zone;  // banjo-nx (2026-12-30, banjo_renut_exports_told)
   // banjo-nx (2026-10-27, Phase A): the depth's resources, unknown until the ops give them (the first gives all), and
   // not while A/B 45 has them off.
   DrawResources &resources = g_replay_resources[depth];
   resources.mask = 0;
+  resources.stood = 0;
   resources.ib_valid = false;
   resources.vb_mask = 0;
   resources.obj_mask = 0;  // (geometry objects)
@@ -3279,6 +4440,9 @@ struct Scope {
   const u8 **groups = GroupPointersOn() ? g_replay_groups[depth] : nullptr;
   static const bool group_verify = REXCVAR_GET(banjo_renut_replay_group_pointers_verify);
   g_group_pointers_verify = groups && group_verify;
+  // banjo-nx (2026-12-29, banjo_constants_where_recorded): the stage reads the groups in this recording (KeepForStage); not behind a sorted run,
+  // whose groups point into the image.
+  u8 groups_stay = groups && !g_group_pointers_verify ? RecordedConstantsStay() : 0;
   const bool stream_shaders = stream && ReplayStreamShadersOn();
   // banjo-nx (2026-10-28, per-draw night): the A/B half once a replay (targets 55-57: one look-ahead stage off each).
   const int prefetch_ab = banjo::renut_gpu::g_ab_off.load(std::memory_order_relaxed);
@@ -3293,7 +4457,18 @@ struct Scope {
                          !buffer.sort_runs.empty() &&
                          banjo::renut_gpu::g_ab_off.load(std::memory_order_relaxed) != 40;
   size_t sort_cursor = 0;
-  for (size_t op_index = 0; op_index < op_count; ++op_index) {
+  // banjo-nx (2026-12-29, banjo_renut_replay_lean / A/B 4100): nothing of what the loop below asks an op about is on.
+  const bool lean = stream && groups && use_resources && !stream_shaders && !sort_runs && !kinds && !group_verify && hints &&
+                    LeanReplayKeys() && banjo::renut_gpu::g_ab_off_plain != 4100;
+  static const bool repeat_ops = REXCVAR_GET(banjo_renut_diag_repeat_ops);
+  if (repeat_ops) [[unlikely]]
+    g_repeat_ops = lean ? RepeatOpsStart(command_buffer_va, depth) : nullptr;
+  if (lean) [[likely]]
+    replayed_draws = ReplayLean(buffer, running, buffers, {state, groups, &extents, &resources, depth}, predication, replay,
+                                warm_scope.active, prefetch_ab, groups_stay);
+  else
+    ++g_general_replays;
+  for (size_t op_index = lean ? op_count : 0; op_index < op_count; ++op_index) {
     if (warm_scope.active)
       warm::g_index.store(op_index, std::memory_order_relaxed);  // banjo-nx (2026-11-21): the helper's pace
     if (sort_runs && sort_cursor < buffer.sort_runs.size()) {
@@ -3302,6 +4477,7 @@ struct Scope {
       if (sort_cursor < buffer.sort_runs.size() && buffer.sort_runs[sort_cursor].begin == op_index) {
         const SortRun &run = buffer.sort_runs[sort_cursor++];
         if (SortedRunShadersOk(buffer, run)) {
+          groups_stay = 0;
           const u8 *arena = buffer.arena.data();
           const SortEntry *entries = buffer.sort_entries.data() + run.first_entry;
           // banjo_renut_shadow_sort_verify: each op's device as recorded (the run applied in order from this one).
@@ -3351,14 +4527,14 @@ struct Scope {
             // (the replay's look-ahead, A/B 29).
             if (k + 2 < run.entry_count && ReplayLookAheadOn()) {
               const SortEntry &ne = entries[k + 1];
-              const Op &nop = ops[ne.op];
-              if (nop.sort_vs != sop.sort_vs)
+              const OpSort &sort = buffer.sort_facts[e.op], &nop = buffer.sort_facts[ne.op];
+              if (nop.sort_vs != sort.sort_vs)
                 PrefetchShaderLocked(nop.sort_vs, RecordKind::VertexShader);
-              if (nop.sort_ps != sop.sort_ps)
+              if (nop.sort_ps != sort.sort_ps)
                 PrefetchShaderLocked(nop.sort_ps, RecordKind::PixelShader);
               PrefetchSortedHeaders(arena, buffer.sort_pairs.data() + ne.first_pair, ne.pair_count);
             }
-            const ReplayConstants constants{running, sop.vs_set, sop.ps_set, &vs_dirty, &ps_dirty, replay, groups};
+            const ReplayConstants constants{running, sop.vs_set, sop.ps_set, &vs_dirty, &ps_dirty, replay, groups, groups_stay};
             ++replayed_draws;
             if (hints) {
               const uint64_t seq = NextChainSeq();
@@ -3375,7 +4551,7 @@ struct Scope {
               hint_fields = 0;
             }
             SetReplayStackHeaders(StackHeadersOf(buffer, e.op));  // blur-nx (2026-11-10, port 76; its key 215)
-            DrawStateLocked(state, CallOf(sop.call, arena), &constants);
+            DrawStateLocked(state, CallOf(sop.call, buffer), &constants);
             SetReplayStackHeaders(nullptr);
             g_chain_hint = {};
             if (kinds)
@@ -3383,7 +4559,7 @@ struct Scope {
           }
           ++g_sort_replayed_runs;
           g_sort_replayed_draws += run.entry_count - 1;
-          extents.mask = 0;  // banjo-nx (2026-10-27): the sorted run's chunks came without their ops' extents
+          extents.mask = extents.clear = 0;  // banjo-nx (2026-10-27): the sorted run's chunks came without their ops' extents
           resources.mask = 0;  // (and their resources)
           resources.ib_valid = false;
           resources.vb_mask = 0;
@@ -3411,12 +4587,7 @@ struct Scope {
         const char *three_ahead = reinterpret_cast<const char *>(&ops[op_index + 3]);
         __builtin_prefetch(three_ahead);
         __builtin_prefetch(three_ahead + 64);
-        // sasrt-nx (2026-11-12, batch C/D, item C7; port 93): the op's other line its replay reads: 'binding'
-        // (halo3-nx's recorded binds, tested at every replayed draw). sasrt-nx's other lines (+384 .. +640: its recorded
-        // surfaces and index buffer) are not in the base's op. Prefetches only.
-        static_assert(offsetof(Op, binding) >= 192 && offsetof(Op, binding) + sizeof(u32) <= 256,
-                      "C7 prefetches the line of 'binding'");
-        __builtin_prefetch(three_ahead + 192);
+        // (sasrt-nx's item C7, port 93, asked for the line of 'binding' too: it is in the second one since 2026-12-29.)
       }
       // (Without the shader stages, A/B 49: the next op's sets, as c2 did.)
       const size_t sets_at = stream_shaders && op_index + 2 < op_count ? op_index + 2 : op_index + 1;
@@ -3437,12 +4608,11 @@ struct Scope {
       if (op_index + 1 < op_count) {
         const Op &next = ops[op_index + 1];
         const u8 *arena = buffer.arena.data();
-        if (next.state != kNone && prefetch_ab != 55) {
-          const u32 bytes = u32(std::popcount(next.plain_dirty)) * kChunkBytes +
-                            u32(std::popcount(next.vs_dirty) + std::popcount(next.ps_dirty)) * kConstantGroupBytes;
-          const u8 *s = arena + next.state;
-          for (u32 at = 0; at < std::min(bytes, kStreamStateBytes); at += 64)
-            __builtin_prefetch(s + at);
+        if (next.state != kNoState && prefetch_ab != 55) {
+          // (banjo-nx, 2026-12-29: not the constant groups behind the chunks when this thread does not read them.)
+          const u8 *s = arena + (groups_stay ? next.state : std::min(next.state, next.groups));
+          for (u32 left = groups_stay ? next.plain_lines : next.state_lines; left; --left, s += 64)
+            __builtin_prefetch(s);
         }
         static const bool object_prefetch = REXCVAR_GET(banjo_renut_replay_object_prefetch);  // (2026-11-21: off)
         if (object_prefetch && next.resources != kNoResources && prefetch_ab != 56)
@@ -3463,7 +4633,7 @@ struct Scope {
           PrefetchShaderRecordAt(next.call.decl_word);  // (the same three lines from a record's address)
         if (next.extents != kNoExtents)
           __builtin_prefetch(arena + next.extents);
-        if (next.kind == OpKind::Draw && next.call.state_key)
+        if (next.kind == OpKind::Draw && next.call.state_key && HostPacketKeysOn())
           PrefetchHostPacket(PacketKeyOf(next.call));  // banjo-nx (2026-10-28, host packets)
         if (stream_shaders && next.kind == OpKind::Draw && (next.fields & kFieldShaders)) {
           PrefetchShaderRecordLocked(next.call.vs_word, RecordKind::VertexShader);
@@ -3490,7 +4660,7 @@ struct Scope {
       behind_ps = op.call.ps_word;
     }
     const uint64_t op_start = kinds ? RenderTicks() : 0;
-    ApplyState(state, buffer.arena.data() + op.state, op.plain_dirty, op.vs_dirty, op.ps_dirty, groups);
+    ApplyOpState(state, buffer.arena.data(), op, groups);
     if (inherits && op.plain_dirty) {
       // blur-nx (2026-11-18, #3): ApplyState wrote the op's chunks alone, so the inherited words outside them still hold
       // the running device's values from the restore after an earlier op (the buffer's first op applies every chunk, and
@@ -3532,23 +4702,17 @@ struct Scope {
     if (op.extents != kNoExtents)
       ApplyExtents(extents, buffer.arena.data() + op.extents);
     else if (op.plain_dirty & ((uint64_t(1) << kFetchChunks) - 1))
-      extents.mask &= ~SlotsOfFetchChunks(op.plain_dirty);  // (recorded with the key off: not known)
+      ForgetExtents(extents, op.plain_dirty);
     if (op.resources != kNoResources) {
       // banjo-nx (2026-11-21, A/B 175's off half: the answers' lines, not the copies' and cards; prefetches only).
       // Off by default (banjo_renut_replay_copy_prefetch: console c36, +0.47 % a draw with it).
       static const bool copy_prefetch = REXCVAR_GET(banjo_renut_replay_copy_prefetch);
       ApplyResources(resources, buffer.arena.data() + op.resources, op.kind == OpKind::Draw,
                      copy_prefetch && stream && op_index > 0 && banjo::renut_gpu::g_ab_off_plain != 175);
-    } else {  // nothing recorded: a draw has no index words of its own; slots it changed (key off) are not known
-      if (op.kind == OpKind::Draw) {
-        resources.ib_valid = false;
-        resources.vb_mask = 0;
-        resources.obj_mask = 0;
-        resources.index_obj = nullptr;
-      }
-      for (uint64_t bits = op.plain_dirty & kAllChunks; bits; bits &= bits - 1)
-        resources.mask &= ~kTextureSlotsOfChunk[std::countr_zero(bits)];
+    } else {
+      ForgetResources(resources, op);
     }
+    resources.stood = 0;  // (this loop has inherited words, sorted runs and merged draws: every slot is looked at)
     hint_plain |= op.plain_dirty;
     hint_fields |= op.fields;
     vs_dirty |= op.vs_dirty;
@@ -3557,8 +4721,8 @@ struct Scope {
     case OpKind::Draw: {
       // banjo-nx (2026-10-23, batch 5): the op's own call unless it has Begin/Draw*UP data to point at (most draws).
       // banjo-nx (2026-10-27, the replay stream): the op keeps the call without pointers (OpCall).
-      const DrawCall op_call = CallOf(op.call, buffer.arena.data());
-      const bool has_up = op.call.up_vertices != kNoUp || op.call.up_indices != kNoUp;
+      const DrawCall op_call = CallOf(op.call, buffer);
+      const bool has_up = op.call.up != kNoUp;
       const DrawCall *call_ptr = &op_call;
       // banjo-nx (2026-10-27, render thread night, banjo_renut_merge_draws / A/B 33): the draws right after this one that
       // change no state and write no constant (their ApplyState does nothing) and draw the next indices of the same list
@@ -3575,8 +4739,7 @@ struct Scope {
         size_t j = op_index + 1;
         for (; j < op_count; ++j) {
           const Op &n = ops[j];
-          if (n.kind != OpKind::Draw || n.plain_dirty || n.vs_dirty || n.ps_dirty || n.call.up_vertices != kNoUp ||
-              n.call.up_indices != kNoUp)
+          if (n.kind != OpKind::Draw || n.plain_dirty || n.vs_dirty || n.ps_dirty || n.call.up != kNoUp)
             break;
           const OpCall &c = n.call;
           if (c.primitive != c0.primitive || c.indexed != c0.indexed || c.tessellation || !c.count ||
@@ -3616,8 +4779,8 @@ struct Scope {
         merge_prev = &op;
       }
       // The draw reads its inherited constants from the running device.
-      const ReplayConstants constants{running, op.vs_set, op.ps_set, &vs_dirty, &ps_dirty, replay, groups};
-      ++replayed_draws;  // banjo-nx (2026-10-23): counted once for the buffer (CountDrawSource), not at every draw
+      const ReplayConstants constants{running, op.vs_set, op.ps_set, &vs_dirty, &ps_dirty, replay, groups, groups_stay};
+      ++replayed_draws;  // banjo-nx (2026-10-23): counted once for the buffer (CountReplayedDraws), not at every draw
       if (hints) {
         const uint64_t seq = NextChainSeq();
         g_chain_hint.seq = seq;
@@ -3641,7 +4804,7 @@ struct Scope {
       const size_t next_index = op_index + 1 + merged;
       // (2026-11-21: the key first, so that with it off the next op's line is not read here.)
       if (ReplayLookAheadOn() && next_index < op_count && ops[next_index].kind == OpKind::Draw &&
-          ops[next_index].state != kNone) {
+          ops[next_index].state != kNoState) {
         const Op &next = ops[next_index];
         const u8 *next_state = buffer.arena.data() + next.state;
         __builtin_prefetch(next_state);
@@ -3658,7 +4821,7 @@ struct Scope {
         if (next.fields & (kFieldFetch | kFieldTexWords))  // banjo-nx (2026-10-26, round 3)
           PrefetchNextTextures(state, next_state, next.plain_dirty);
       }
-      g_draw_slot_extents = extents.mask && !inherits ? &extents : nullptr;  // banjo-nx (2026-10-27); halo3-nx: see use_resources
+      g_draw_slot_extents = (extents.mask | extents.clear) && !inherits ? &extents : nullptr;  // banjo-nx (2026-10-27); halo3-nx: see use_resources
       g_draw_resources = use_resources ? &resources : nullptr;  // (Phase A)
       {
         static const bool packet_census = REXCVAR_GET(banjo_renut_diag_packet_census);  // banjo-nx (2026-10-28)
@@ -3686,8 +4849,8 @@ struct Scope {
                     command_buffer_va, op_index, differing, words);
         }
       }
-      if (op.binding)
-        ApplyBindingLocked(op.binding);  // halo3-nx (2026-11-03)
+      if (op.call.binding)
+        ApplyBindingLocked(op.call.binding);  // halo3-nx (2026-11-03)
       SetReplayStackHeaders(StackHeadersOf(buffer, op_index));  // blur-nx (2026-11-10, port 76; its key 215)
       DrawStateLocked(state, call, &constants);
       SetReplayStackHeaders(nullptr);
@@ -3700,36 +4863,16 @@ struct Scope {
       break;
     }
     case OpKind::Clear:
-      merge_prev = nullptr;
-      SetReplayStackHeaders(StackHeadersOf(buffer, op_index));  // blur-nx (2026-11-10, port 76; its key 215)
-      ClearStateLocked(state, op.flags, op.has_rect ? &op.rect : nullptr, op.color, op.depth,
-                       op.stencil);
-      SetReplayStackHeaders(nullptr);
-      break;
     case OpKind::Resolve:
-      merge_prev = nullptr;
-      SetReplayStackHeaders(StackHeadersOf(buffer, op_index));  // blur-nx (2026-11-10, port 76; its key 215)
-      ResolveStateLocked(state, op.flags, op.has_rect ? &op.rect : nullptr, op.dest_texture,
-                         op.has_dest_format ? &op.dest_format : nullptr, op.dest_x, op.dest_y,
-                         op.dest_level, op.dest_slice, op.has_color ? op.color : nullptr,
-                         op.depth, op.stencil);
-      SetReplayStackHeaders(nullptr);
-      break;
     case OpKind::Run:
-      // The nested buffer runs on this op's state: complete its constants.
-      // Idempotent: the inherited groups are rewritten on every run.
       merge_prev = nullptr;
-      if (groups)  // banjo-nx (2026-10-28): the image holds this replay's set groups for the nested one
-        MaterializeGroups(state, groups, op.vs_set, op.ps_set);
-      MergeInherited(state, running, op.vs_set, kVertexShaderF);
-      MergeInherited(state, running, op.ps_set, kPixelShaderF);
-      Replay(state, buffers, op.command_buffer, depth + 1, predication & Predication(state));
+      ReplayOtherOp(buffer, op, op_index, state, running, buffers, groups, depth, predication);
       break;
     }
   }
   SetReplayPredicationLocked(previous_predication);
   if (replayed_draws)
-    banjo::renut_gpu::CountDrawSource(1, replayed_draws);
+    banjo::renut_gpu::CountReplayedDraws(replayed_draws);
 }
 
 // The buffer and those it runs, nested up to kMaxRunDepth, with their pending
@@ -3744,16 +4887,30 @@ void CaptureBuffers(u32 command_buffer_va, u32 depth, BufferSet &buffers) {
   if (it == g_buffers.end() || !it->second)
     return;
   buffers.emplace(command_buffer_va, it->second);
-  for (const Op &op : it->second->ops) {
-    if (op.kind == OpKind::Run)
-      CaptureBuffers(op.command_buffer, depth + 1, buffers);
-  }
+  // banjo-nx (2026-12-29): the buffers it runs from their list (every op was looked at: a line of each, 5,000 a frame).
+  for (const u32 nested : it->second->runs)
+    CaptureBuffers(nested, depth + 1, buffers);
+}
+
+// sasrt-nx (2026-12-03, the vertex explosions at frames ahead 1, part 2; game thread, at a run): the run's recordings'
+// vertex fetch ranges (NewOp collected them), and the running device's own, which a replay inherits for the words a
+// recording did not set.
+void SasrtNoteRunKickRanges(const BufferSet &buffers, const u8 *running) {
+  if (!SasrtKickRecordingNotesOn())  // port 536: its own key
+    return;
+  for (const auto &[va, recording] : buffers)
+    if (recording && !recording->sasrt_kick_ranges.empty())
+      SasrtNoteKickRanges(recording->sasrt_kick_ranges.data(), recording->sasrt_kick_ranges.size());
+  if (running)
+    SasrtNoteKickStreams(running);
 }
 
 } // namespace
 
-bool IsRecordingCommandBuffer(u32 device_va) {
-  return RecordingBuffer(device_va) != 0;
+// (IsRecordingCommandBuffer: inline in command_buffers.h since 2026-12-10, pgr4-nx.)
+
+namespace {
+void DropPlayedRuns();  // banjo-nx (2026-12-29): beside QueueReplay
 }
 
 void BeginRecording(u32 device_va, u32 command_buffer_va) {
@@ -3764,9 +4921,17 @@ void BeginRecording(u32 device_va, u32 command_buffer_va) {
   // A queued run may still hold the old recording.
   auto &slot = g_buffers[command_buffer_va];
   BumpRecordGeneration(command_buffer_va);  // banjo-nx: NewOp's per-thread lookups (blur-nx: and its buffer's own)
+  if (slot && slot.use_count() > 1)
+    DropPlayedRuns();  // banjo-nx (2026-12-29): held only until the command stage had played it
   if (!slot || slot.use_count() > 1) {
-    slot = NewBuffer();
+    const std::shared_ptr<HostCommandBuffer> before = std::exchange(slot, NewBuffer());
+    if (before) {
+      slot->shaders.Follow(before->shaders);  // banjo-nx (2026-12-30): (its replay reads the number beside the lists alone)
+      slot->objects.Follow(before->objects);
+    }
   } else {
+    slot->shaders.Follow(slot->shaders);  // banjo-nx (2026-12-30)
+    slot->objects.Follow(slot->objects);
     ResetForRecording(slot->ops, kMaxKeptArena / 2);  // banjo-nx (2026-10-28)
     ResetForRecording(slot->arena, kMaxKeptArena);
     slot->ClearSortPlan();  // banjo-nx (2026-10-27)
@@ -3782,8 +4947,8 @@ void BeginRecording(u32 device_va, u32 command_buffer_va) {
   slot->inherit_built = false;
   slot->inherit_chunk_ready = false;  // blur-nx (2026-11-18, #3)
   if (const auto *device = GuestPtr<const d3d::Device>(device_va)) {
-    set.vs = u64(device->m_Pending[0]);
-    set.ps = u64(device->m_Pending[1]);
+    set.vs = d3d::PendingVertexGroups(device);
+    set.ps = d3d::PendingPixelGroups(device);
     std::memcpy(set.begin_image, device, sizeof(set.begin_image));
   }
 }
@@ -3805,26 +4970,26 @@ void ReleaseSpareBuffersNow() {
 }
 
 // banjo-nx (2026-10-28, the heap): see command_buffers.h.
-void ReleaseSpareBuffersWhenHeapShort() {
+uint64_t ReleaseSpareBuffersWhenHeapShort(uint64_t now_ticks) {
 #if defined(__SWITCH__)
-  static int64_t next_ms = 0;
-  const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
-                          std::chrono::steady_clock::now().time_since_epoch())
-                          .count();
-  if (now < next_ms)
-    return;
-  next_ms = now + 5000;
+  static constinit uint64_t due = 0;
+  if (now_ticks < due)
+    return due;
+  due = now_ticks + rex::chrono::RawTicksOfMs(5000);
   const char *top = static_cast<const char *>(sbrk(0));
   const uint64_t room = (top && fake_heap_end > top) ? uint64_t(fake_heap_end - top) : 0;
   if (room >= (uint64_t(256) << 20))
-    return;
+    return due;
   std::vector<std::unique_ptr<HostCommandBuffer>> spare;
   {
     std::lock_guard lock(g_free_mutex);
     spare.swap(g_free_buffers);
     g_free_bytes = 0;
   }
-  // (freed here, outside the lock)
+  return due;  // (freed here, outside the lock)
+#else
+  (void)now_ticks;
+  return UINT64_MAX;
 #endif
 }
 
@@ -3873,7 +5038,7 @@ void NoteShaderSortKey(u32 va, uint64_t hash, bool sortable) {
 namespace {
 enum SortWhy : u8 { kSortOk, kSortOff, kSortCall, kSortNoDepth, kSortStencil, kSortColor, kSortDepthFunc, kSortShader,
                     kSortWhyCount };
-u8 SortFacts(const u8 *bytes, const DrawCall &call, Op &op) {
+u8 SortFacts(const u8 *bytes, const DrawCall &call, OpSort &op) {
   if (!ShadowSortOn())
     return kSortOff;
   if (call.up_vertices || call.up_indices || call.tessellation || call.primitive == 1 || !call.count)
@@ -3946,43 +5111,74 @@ u8 SortFacts(const u8 *bytes, const DrawCall &call, Op &op) {
 
 void RecordDraw(u32 device_va, const DrawCall &call, u32 up_vertex_bytes, u32 up_index_bytes) {
   HostCommandBuffer *buffer = nullptr;
-  Op *op = NewOp(device_va, OpKind::Draw, &buffer);
+  DeviceRecording *set = nullptr;
+  Op *op = NewOp(device_va, OpKind::Draw, &buffer, &set);
   if (!op)
     return;
   // banjo-nx (2026-10-27, banjo_renut_shadow_sort): only with the sort on (PlanSortedRuns is its only reader; about
   // thirty device words and three hashes a recorded draw on the draw threads for nothing since the sort went off).
   if (ShadowSortOn()) {
-    if (const auto *bytes = GuestPtr<const u8>(device_va))
-      op->sort_why = SortFacts(bytes, call, *op);
+    if (const auto *bytes = GuestPtr<const u8>(device_va)) {
+      buffer->sort_facts.resize(buffer->ops.size());
+      OpSort &sort = buffer->sort_facts.back();
+      sort.sort_why = SortFacts(bytes, call, sort);
+    }
   }
   SetOpCall(op->call, call, GuestPtr<const u8>(device_va));
-  if (call.up_vertices)
-    op->call.up_vertices = u32(CopyIn(*buffer, call.up_vertices, up_vertex_bytes));
-  if (call.up_indices)
-    op->call.up_indices = u32(CopyIn(*buffer, call.up_indices, up_index_bytes));
+  if (call.up_vertices || call.up_indices || call.up_stride || call.up_vertex_count || call.up_indices_32) [[unlikely]] {
+    OpUp &up = SetOpUp(*buffer, op->call, call);
+    if (call.up_vertices)
+      up.vertices = u32(CopyIn(*buffer, call.up_vertices, up_vertex_bytes));
+    if (call.up_indices)
+      up.indices = u32(CopyIn(*buffer, call.up_indices, up_index_bytes));
+    return;
+  }
+  // banjo-nx (2026-12-30, banjo_renut_view_cull_recorded / A/B 4110): whether the view sees it, by the words the replay will put together (the
+  // shadow) and the constants set in this recording.
+  op->call.other = RecordedViewOf(set->views, set->shadow, GuestPtr<const u8>(device_va), call, op->vs_set, op->call.shaders[1],
+                                  buffer->shaders.now_records);
 }
 
-void RecordDeferredDraw(u32 device_va, const DrawCall &call, const u8 *scratch, u32 bytes) {
+void RecordDeferredDraw(u32 device_va, const DrawCall &call, const u8 *scratch, u32 bytes,
+                        const u8 *index_scratch, u32 index_bytes) {
+  static const bool count_each = REXCVAR_GET(dmc_record_index_pending_count);
   HostCommandBuffer *buffer = nullptr;
   Op *op = NewOp(device_va, OpKind::Draw, &buffer);
   if (!op)
     return;
   SetOpCall(op->call, call, GuestPtr<const u8>(device_va));
-  op->call.up_vertices = u32(Reserve(*buffer, bytes));  // (Begin*Vertices draws have no indices)
+  OpUp &up = SetOpUp(*buffer, op->call, call);
+  up.vertices = u32(Reserve(*buffer, bytes));  // (BeginVertices draws have no indices)
+  // deadpool-nx: BeginIndexedVertices' indices, copied with the vertices (none from BeginVertices: as before).
+  if (index_scratch && index_bytes)
+    up.indices = u32(Reserve(*buffer, index_bytes));
   std::lock_guard lock(g_record_mutex);
   g_pending_vertices.push_back(
-      {device_va, RecordingBuffer(device_va), op->call.up_vertices, scratch, bytes});
+      {device_va, RecordingBuffer(device_va), up.vertices, scratch, bytes});
+  if (index_scratch && index_bytes)
+    g_pending_vertices.push_back(
+        {device_va, RecordingBuffer(device_va), up.indices, index_scratch, index_bytes});
   g_recording_devices[device_va].pending.fetch_add(1, std::memory_order_acq_rel);  // blur-nx (2026-11-17)
   PendingOf(device_va).fetch_add(1, std::memory_order_acq_rel);
+  // dmc_devil-nx (527367bb; dmc_record_index_pending_count): the index entry pushed above is counted too. FlushPending
+  // and ReleaseCommandBuffer take one count off per entry; one count for two entries left the device's counts at ~0
+  // after the flush, then 0 with the next draw's entry still in g_pending_vertices (FlushRecordedVertices' fast path
+  // and NewOp's memo then skipped its copy until the game had written the next draw's data over the scratch).
+  if (count_each && index_scratch && index_bytes) {
+    g_recording_devices[device_va].pending.fetch_add(1, std::memory_order_acq_rel);
+    PendingOf(device_va).fetch_add(1, std::memory_order_acq_rel);
+  }
   SyncPendingCount();
 }
 
 void RecordClear(u32 device_va, u32 flags, const ClearRect *rect, const float color[4],
                  float depth, u32 stencil) {
   HostCommandBuffer *buffer = nullptr;
-  Op *op = NewOp(device_va, OpKind::Clear, &buffer);
-  if (!op)
+  Op *const made = NewOp(device_va, OpKind::Clear, &buffer);
+  if (!made)
     return;
+  made->call.other = u32(buffer->others.size());
+  OpOther *const op = &buffer->others.emplace_back();
   op->flags = flags;
   op->has_rect = rect != nullptr;
   if (rect)
@@ -3996,9 +5192,11 @@ void RecordResolve(u32 device_va, u32 flags, const ClearRect *source_rect, u32 d
                    i32 dest_x, i32 dest_y, u32 dest_level, u32 dest_slice,
                    const float clear_color[4], float clear_depth, u32 clear_stencil) {
   HostCommandBuffer *buffer = nullptr;
-  Op *op = NewOp(device_va, OpKind::Resolve, &buffer);
-  if (!op)
+  Op *const made = NewOp(device_va, OpKind::Resolve, &buffer);
+  if (!made)
     return;
+  made->call.other = u32(buffer->others.size());
+  OpOther *const op = &buffer->others.emplace_back();
   op->flags = flags;
   op->has_rect = source_rect != nullptr;
   if (source_rect)
@@ -4048,6 +5246,47 @@ std::string PacketCensusReport() {
          fields;
 }
 
+// banjo-nx (2026-12-30, banjo_renut_diag_repeat_ops): empty with the key off.
+std::string RepeatOpsReport() {
+  using namespace repeat_ops;
+  if (!g_repeat_ops_all || !g_repeat_ops_all->moved_of)
+    return {};
+  RepeatOps &r = *g_repeat_ops_all;
+  const auto pct = [](uint64_t a, uint64_t b) { return b ? 100.0 * double(a) / double(b) : 0.0; };
+  const auto counts = [&pct](Counts &c) {
+    c.EndRun();
+    const uint64_t found = c.in_place + c.moved, other = found - c.same;
+    std::string out = fmt::format("{} draws, found at their place {:.1f} %, elsewhere {:.1f} %, not found {:.1f} %; found with the same state "
+                                  "{:.1f} % of all (every slot's words too {:.1f} %, the floats too {:.1f} %); the others' parts that differ "
+                                  "(nothing else does):",
+                                  c.draws, pct(c.in_place, c.draws), pct(c.moved, c.draws), pct(c.draws - found, c.draws), pct(c.same, c.draws),
+                                  pct(c.same_loose, c.draws), pct(c.same_all, c.draws));
+    for (u32 p = 0; p < kParts; ++p)
+      if (c.differ[p])
+        out += fmt::format(" {} {:.1f} % ({:.1f})", kPartNames[p], pct(c.differ[p], other), pct(c.alone[p], other));
+    out += fmt::format("; of {} with the same state and answers to compare, every answer but the block is the same for {:.1f} %:", c.answered,
+                       pct(c.kept, c.answered));
+    for (u32 a = 0; a < kAnswers; ++a)
+      out += fmt::format(" {} {:.1f}", kAnswerNames[a], pct(c.answer[a], c.answered));
+    out += "; the counters that stood since:";
+    for (u32 n = 0; n < kCounters; ++n)
+      out += fmt::format(" {} {:.1f}", kCounterNames[n], pct(c.stood[n], c.answered));
+    out += fmt::format("; {} runs of such draws, in runs of 4 or more {:.1f} % of all draws, 16 {:.1f} %, 64 {:.1f} %", c.runs,
+                       pct(c.run_draws[0], c.draws), pct(c.run_draws[1], c.draws), pct(c.run_draws[2], c.draws));
+    c = {};
+    return out;
+  };
+  std::string out = fmt::format("repeated draws (banjo_renut_diag_repeat_ops, {} frames), against the frame before in the order drawn: ", r.frames);
+  out += counts(r.by_frame);
+  out += fmt::format(" | against the last recording of the same command buffer ({:.2f} frames ago): ", r.aged ? double(r.ages) / double(r.aged) : 0.0);
+  out += counts(r.by_recording);
+  out += fmt::format(" | the draws at which a counter had moved, of {}:", r.moved_of);
+  for (u32 n = 0; n < kCounters; ++n)
+    out += fmt::format(" {} {}", kCounterNames[n], std::exchange(r.moved[n], 0));
+  r.frames = r.moved_of = r.ages = r.aged = 0;
+  return out;
+}
+
 std::string ReplayRepeatCensusReport() {
   RepeatCensus &c = g_repeat_census;
   if (!c.recordings)
@@ -4080,17 +5319,25 @@ std::string ReplayRepeatCensusReport() {
 
 void RecordRun(u32 device_va, u32 command_buffer_va) {
   HostCommandBuffer *buffer = nullptr;
-  if (Op *op = NewOp(device_va, OpKind::Run, &buffer))
-    op->command_buffer = command_buffer_va;
+  if (Op *op = NewOp(device_va, OpKind::Run, &buffer)) {
+    op->call.other = command_buffer_va;
+    buffer->runs.push_back(command_buffer_va);
+  }
 }
+
+// ssasr-nx (2026-11-26, batch 4 #15): each device's counts of waiting vertices, for the hooks' inline check
+// (command_buffers.h VerticesWaitingNone).
+WaitingVertices g_vertices_waiting[64];
 
 void FlushRecordedVertices(u32 device_va) {
   // banjo-nx (2026-10-20, from sa2-nx, banjo_renut_callbacks_fast): every hook calls this first; nothing pending (always so without
   // command buffers, SA2's case) needs no lock. g_pending_count is kept under g_record_mutex (SyncPendingCount).
   // blur-nx (2026-11-17, blur_renut_flush_fast_local): this device's count (FlushDevicePending takes nothing else).
   static const bool local = REXCVAR_GET(blur_renut_flush_fast_local);
-  if (HookFastPathsOn() && (local ? PendingOf(device_va).load(std::memory_order_acquire) == 0
-                                  : g_pending_count.load(std::memory_order_acquire) == 0))
+  // ssasr-nx (2026-11-27, the host follow-up): relaxed loads (were acquire, an LDAR at every hook): nonzero takes
+  // g_record_mutex below, which orders the pending lists.
+  if (HookFastPathsOn() && (local ? PendingOf(device_va).load(std::memory_order_relaxed) == 0
+                                  : g_pending_count.load(std::memory_order_relaxed) == 0))
     return;
   std::lock_guard lock(g_record_mutex);
   FlushDevicePending(device_va);
@@ -4107,7 +5354,7 @@ std::atomic<uint64_t> g_sort_why[kSortWhyCount], g_sort_lengths[6], g_sort_end[6
 // An op's chunk and constant group copies in the arena (CopyState's order: the chunks by index, then the vertex
 // shader's groups and the pixel shader's, each by group).
 void ApplyVersions(const Op &op, u32 *ver) {
-  if (op.state == kNone)
+  if (op.state == kNoState)
     return;
   u32 at = u32(op.state);
   for (uint64_t c = op.plain_dirty; c; c &= c - 1) {
@@ -4140,6 +5387,8 @@ void PlanSortedRuns(HostCommandBuffer &b) {
     return;
   const Op *const ops = b.ops.data();
   const u32 n = u32(b.ops.size());
+  b.sort_facts.resize(n);
+  const OpSort *const facts = b.sort_facts.data();
   uint64_t why[kSortWhyCount] = {}, lengths[6] = {}, ends[6] = {}, draws = 0;
   struct Cand {
     u32 begin, end;
@@ -4149,14 +5398,15 @@ void PlanSortedRuns(HostCommandBuffer &b) {
     const Op &o = ops[i];
     if (o.kind == OpKind::Draw) {
       ++draws;
-      ++why[o.sort_sig ? kSortOk : o.sort_why && o.sort_why < kSortWhyCount ? o.sort_why : kSortCall];  // (Begin*Vertices: no facts)
+      const OpSort &s = facts[i];
+      ++why[s.sort_sig ? kSortOk : s.sort_why && s.sort_why < kSortWhyCount ? s.sort_why : kSortCall];  // (Begin*Vertices: no facts)
     }
-    if (o.kind != OpKind::Draw || !o.sort_sig || o.state == kNone || i == 0) {
+    if (o.kind != OpKind::Draw || !facts[i].sort_sig || o.state == kNoState || i == 0) {
       ++i;
       continue;
     }
     u32 j = i + 1;
-    while (j < n && ops[j].kind == OpKind::Draw && ops[j].sort_sig == o.sort_sig && ops[j].state != kNone) {
+    while (j < n && ops[j].kind == OpKind::Draw && facts[j].sort_sig == facts[i].sort_sig && ops[j].state != kNoState) {
       ++draws;
       ++why[kSortOk];
       ++j;
@@ -4164,7 +5414,7 @@ void PlanSortedRuns(HostCommandBuffer &b) {
     const u32 len = j - i;
     ++lengths[len <= 2 ? 0 : len <= 4 ? 1 : len <= 8 ? 2 : len <= 16 ? 3 : len <= 64 ? 4 : 5];
     // What ended it: the buffer's end, a run op, a clear or resolve, a draw of other targets, an unsortable draw.
-    ++ends[j >= n ? 0 : ops[j].kind == OpKind::Run ? 1 : ops[j].kind != OpKind::Draw ? 2 : ops[j].sort_sig ? 3 : 4];
+    ++ends[j >= n ? 0 : ops[j].kind == OpKind::Run ? 1 : ops[j].kind != OpKind::Draw ? 2 : facts[j].sort_sig ? 3 : 4];
     if (len >= kMinSortRun)
       cands.push_back({i, j});
     i = j;
@@ -4193,7 +5443,7 @@ void PlanSortedRuns(HostCommandBuffer &b) {
     for (u32 k = 0; k < len; ++k)
       order[k] = k;
     const auto less = [&](u32 x, u32 y) {
-      const Op &a = ops[c.begin + x], &bo = ops[c.begin + y];
+      const OpSort &a = facts[c.begin + x], &bo = facts[c.begin + y];
       if (a.sort_key != bo.sort_key)
         return a.sort_key < bo.sort_key;
       if (a.sort_rs != bo.sort_rs)
@@ -4206,8 +5456,8 @@ void PlanSortedRuns(HostCommandBuffer &b) {
     for (u32 k = 0; k < len; ++k) {
       identity = identity && order[k] == k;
       if (k) {
-        changes_before += ops[c.begin + k].sort_key != ops[c.begin + k - 1].sort_key;
-        changes_after += ops[c.begin + order[k]].sort_key != ops[c.begin + order[k - 1]].sort_key;
+        changes_before += facts[c.begin + k].sort_key != facts[c.begin + k - 1].sort_key;
+        changes_after += facts[c.begin + order[k]].sort_key != facts[c.begin + order[k - 1]].sort_key;
       }
     }
     before += changes_before;
@@ -4425,6 +5675,44 @@ std::shared_ptr<Run> NewRun() {
   return std::shared_ptr<Run>(run ? run : new Run, GiveRun);
 }
 
+// banjo-nx (2026-12-29, banjo_constants_where_recorded): the runs whose draws have told the command stage where their constants are recorded, each
+// with what the stage must have played before its recordings may go (record::StageMark). A run held here holds its buffers as a queued one does:
+// a buffer that the game records anew meanwhile is replaced, not cleared (BeginRecording). The stage is a few ms behind at most, so by the
+// time the game records a buffer again it is free, as before. Any thread (their own lock; never destroyed: the stage may still play at the end).
+struct StageRun {
+  std::shared_ptr<Run> run;
+  uint64_t mark;
+};
+std::mutex g_stage_runs_mutex;
+std::deque<StageRun> &StageRuns() {
+  static auto &runs = *new std::deque<StageRun>;
+  return runs;
+}
+std::atomic<size_t> g_stage_run_count{0};  // StageRuns().size(), for a look without the lock
+
+// The runs that the stage has played let go.
+void DropPlayedRuns() {
+  while (g_stage_run_count.load(std::memory_order_acquire)) {
+    std::shared_ptr<Run> gone;  // (let go outside the lock: its buffers go back to their pool)
+    std::lock_guard lock(g_stage_runs_mutex);
+    auto &runs = StageRuns();
+    if (runs.empty() || !banjo::renut_gpu::record::StagePlayed(runs.front().mark))
+      return;
+    gone = std::move(runs.front().run);
+    runs.pop_front();
+    g_stage_run_count.store(runs.size(), std::memory_order_release);
+  }
+}
+// Behind a run's replay, on its thread: kept when the stage reads in its recordings.
+void KeepForStage(std::shared_ptr<Run> run) {
+  DropPlayedRuns();
+  if (!std::exchange(g_recording_named, false))
+    return;
+  std::lock_guard lock(g_stage_runs_mutex);
+  StageRuns().push_back({std::move(run), banjo::renut_gpu::record::StageMark()});
+  g_stage_run_count.store(StageRuns().size(), std::memory_order_release);
+}
+
 void QueueReplay(std::shared_ptr<Run> run, u32 command_buffer_va, u32 predication) {
   if (ReplayPoolOn()) {  // blur-nx (2026-11-17, audit #25)
     ReplayJob *job = TakeReplayJob();
@@ -4433,12 +5721,14 @@ void QueueReplay(std::shared_ptr<Run> run, u32 command_buffer_va, u32 predicatio
     job->predication = predication;
     render_thread::Queue([job] {
       Replay(job->run->running.data(), job->run->buffers, job->command_buffer_va, 0, job->predication);
+      KeepForStage(std::move(job->run));  // banjo-nx (2026-12-29)
       GiveReplayJob(job);
     });
     return;
   }
   render_thread::Queue([run, command_buffer_va, predication] {
     Replay(run->running.data(), run->buffers, command_buffer_va, 0, predication);
+    KeepForStage(run);  // banjo-nx (2026-12-29)
   });
 }
 
@@ -4453,6 +5743,18 @@ struct HeldTileRun {
 };
 std::mutex g_tiles_once_mutex;
 HeldTileRun g_held;  // run null: none
+// Port 1582: g_held taken, or set, under its mutex, with the flag every push looks at (render_thread.h PushLook): the hook is called only
+// while a run is held.
+HeldTileRun TakeHeldRunLocked() {
+  render_thread::g_push_look.run_held.store(false, std::memory_order_relaxed);
+  HeldTileRun held = std::move(g_held);
+  g_held = {};
+  return held;
+}
+void HoldRunLocked(HeldTileRun run) {
+  g_held = std::move(run);
+  render_thread::g_push_look.run_held.store(true, std::memory_order_relaxed);
+}
 std::atomic<uint64_t> g_tiles_once_merged{0}, g_tiles_once_single{0};
 std::atomic<uint32_t> g_tiles_once_why[6];  // per-tile runs by reason, below
 constexpr const char *kTilesOnceWhy[6] = {"another buffer", "a clear or resolve in it", "the running device differs",
@@ -4473,12 +5775,8 @@ int OneTile(u32 mask, u32 tiles) {
 
 bool HasClearOrResolve(const BufferSet &buffers) {
   for (const auto &[va, buffer] : buffers) {
-    if (!buffer)
-      continue;
-    for (const Op &op : buffer->ops) {
-      if (op.kind == OpKind::Clear || op.kind == OpKind::Resolve)
-        return true;
-    }
+    if (buffer && !buffer->others.empty())
+      return true;
   }
   return false;
 }
@@ -4541,8 +5839,7 @@ void FlushHeldTileRun() {
     std::lock_guard lock(g_tiles_once_mutex);
     if (!g_held.run)
       return;
-    held = std::move(g_held);
-    g_held = {};
+    held = TakeHeldRunLocked();
   }
   g_tiles_once_single.fetch_add(1, std::memory_order_relaxed);
   g_tiles_once_why[5].fetch_add(1, std::memory_order_relaxed);
@@ -4572,7 +5869,7 @@ bool TilesOnce(u32 device_va, const u8 *device, u32 command_buffer_va, const std
   static const bool on = [] {
     const bool v = REXCVAR_GET(vivapinata_tiles_once);
     if (v)
-      render_thread::SetBeforePushHook(&FlushHeldTileRun);
+      render_thread::SetBeforePushHook(&FlushHeldTileRun, &render_thread::g_push_look.run_held);  // (port 1582)
     return v;
   }();
   if (!on)
@@ -4645,8 +5942,7 @@ bool TilesOnce(u32 device_va, const u8 *device, u32 command_buffer_va, const std
       for (u32 i = 0; i < tiles; ++i)
         all = all && (g_held.predication & (3u << (2 * i)));
       if (all) {
-        HeldTileRun held = std::move(g_held);
-        g_held = {};
+        HeldTileRun held = TakeHeldRunLocked();
         lock.unlock();
         QueueReplay(held.run, held.command_buffer, held.predication);
       }
@@ -4660,8 +5956,7 @@ bool TilesOnce(u32 device_va, const u8 *device, u32 command_buffer_va, const std
     }
     g_tiles_once_why[why].fetch_add(1, std::memory_order_relaxed);
     // The held one goes as it was; this one is held in its place (it may have a twin of its own).
-    HeldTileRun held = std::move(g_held);
-    g_held = {};
+    HeldTileRun held = TakeHeldRunLocked();
     lock.unlock();
     g_tiles_once_single.fetch_add(1, std::memory_order_relaxed);
     QueueReplay(held.run, held.command_buffer, held.predication);
@@ -4672,10 +5967,7 @@ bool TilesOnce(u32 device_va, const u8 *device, u32 command_buffer_va, const std
     g_tiles_once_single.fetch_add(1, std::memory_order_relaxed);
     return false;
   }
-  g_held.run = run;
-  g_held.command_buffer = command_buffer_va;
-  g_held.predication = predication;
-  g_held.device_va = device_va;
+  HoldRunLocked({run, command_buffer_va, predication, device_va});
   return true;
 }
 }  // namespace
@@ -4700,6 +5992,7 @@ void QueueRunCommandBuffer(u32 device_va, u32 command_buffer_va) {
     }
     CaptureBuffers(command_buffer_va, 0, run->buffers);
   }
+  SasrtNoteRunKickRanges(run->buffers, device);  // sasrt-nx (2026-12-03, the vertex explosions at frames ahead 1, part 2)
   // banjo-nx (2026-10-27, banjo_renut_shadow_sort): each captured recording's sorted runs, here and not on the render
   // thread (once a recording: a buffer run again keeps its plan).
   if (ShadowSortOn()) {
@@ -4848,8 +6141,10 @@ std::string TagsReport() {
     return {};
   // banjo-nx (2026-10-28, banjo_renut_record_lookups): the recording's object lookups (the devices' counts since the
   // last report).
-  uint64_t hits_now = 0, tables_now = 0;
+  uint64_t hits_now = 0, tables_now = 0, empties_now[3] = {};
   for (const ResourceMemo &m : g_resource_memos) {
+    for (u32 k = 0; k < 3; ++k)
+      empties_now[k] += m.empties[k].load(std::memory_order_relaxed);
     hits_now += m.hits.load(std::memory_order_relaxed);
     tables_now += m.tables.load(std::memory_order_relaxed);
   }
@@ -4857,6 +6152,10 @@ std::string TagsReport() {
   const uint64_t memo_hits = hits_now - hits_was, tables = tables_now - tables_was;
   hits_was = hits_now;
   tables_was = tables_now;
+  static uint64_t empties_was[3] = {};
+  uint64_t empties[3];
+  for (u32 k = 0; k < 3; ++k)
+    empties[k] = empties_now[k] - std::exchange(empties_was[k], empties_now[k]);
   return fmt::format("recording from marks (banjo_renut_tags): {} ops, {:.1f} % compared from the setters' marks, {:.1f} "
                      "chunks marked an op of those (of {}), {:.1f} chunks changed an op; {} whole checks, {} chunks "
                      "changed without a mark{}{}",
@@ -4869,6 +6168,52 @@ std::string TagsReport() {
                                        "from the tables ({:.1f} % memo)",
                                        memo_hits, tables, 100.0 * double(memo_hits) / double(memo_hits + tables))
                          : std::string()) +
+         (empties[0] + empties[1] + empties[2]
+              ? fmt::format("; empty texture slots named by their fetch constant (banjo_renut_empty_slots_named, A/B 4162): {} that names nothing, "
+                            "{} that names a texture still; {} with an address alone left unnamed", empties[0], empties[1], empties[2])
+              : std::string()) +
+         // banjo-nx (2026-12-29): the one pass and the texture slots it left out (a count of each 16th op)
+         fmt::format("; {} of the ops in one pass (banjo_renut_record_one_pass, A/B 4253), {} of {} texture slots of their changed chunks "
+                     "looked up (banjo_renut_record_slot_words, A/B 4254){}",
+                     g_pass_ops.exchange(0, std::memory_order_relaxed), 16 * g_pass_word_slots.exchange(0, std::memory_order_relaxed),
+                     16 * g_pass_chunk_slots.exchange(0, std::memory_order_relaxed),
+                     g_pass_verified.load(std::memory_order_relaxed)
+                         ? fmt::format(" (banjo_renut_record_pass_verify: {} ops, {} differ since the start; {} slots left out, {} other since "
+                                       "the start)",
+                                       g_pass_verified.exchange(0, std::memory_order_relaxed), g_pass_differ.load(std::memory_order_relaxed),
+                                       g_slots_verified.exchange(0, std::memory_order_relaxed), g_slots_differ.load(std::memory_order_relaxed))
+                         : std::string()) +
+         fmt::format("; {} draws' binds from the devices' kept ones, {} looked up (banjo_renut_record_kept_bindings, A/B 4257){}",
+                     g_kept_binds.exchange(0, std::memory_order_relaxed), g_bind_looks.exchange(0, std::memory_order_relaxed),
+                     g_binds_verified.load(std::memory_order_relaxed)
+                         ? fmt::format(" (its verify: {} compared, {} differ since the start)",
+                                       g_binds_verified.exchange(0, std::memory_order_relaxed), g_binds_differ.load(std::memory_order_relaxed))
+                         : std::string()) +
+         // banjo-nx (2026-12-30): the shaders the recordings name
+         fmt::format("; {} changes of shader recorded with their records, {} looked up, {} looked up again by the draws "
+                     "(banjo_renut_shaders_in_ops, A/B 4310){}",
+                     g_shader_changes.exchange(0, std::memory_order_relaxed), g_shader_looks.exchange(0, std::memory_order_relaxed),
+                     std::exchange(g_recorded_shaders_asked, 0),
+                     g_recorded_shaders_verified ? fmt::format(" (its verify: {} compared, {} differ since the start)",
+                                                               std::exchange(g_recorded_shaders_verified, 0), g_recorded_shaders_differ)
+                                                 : std::string()) +
+         // banjo-nx (2026-12-30): the objects the recordings name
+         fmt::format("; {} objects at their place of the last recording, {} ops brought others, {} textures known to be far from the exports "
+                     "(banjo_renut_objects_in_order, A/B 4111){}",
+                     g_objects_right.exchange(0, std::memory_order_relaxed), g_objects_other.exchange(0, std::memory_order_relaxed),
+                     g_extents_known.exchange(0, std::memory_order_relaxed),
+                     g_objects_verified.load(std::memory_order_relaxed)
+                         ? fmt::format(" (its verify: {} compared, {} differ since the start)",
+                                       g_objects_verified.exchange(0, std::memory_order_relaxed), g_objects_differ.load(std::memory_order_relaxed))
+                         : std::string()) +
+         fmt::format("; {} ops asked for headers on the stack (banjo_renut_record_bare, A/B 4113)", g_headers_asked.exchange(0, std::memory_order_relaxed)) +
+         // banjo-nx (2026-12-29): the replays by the loop that made them
+         fmt::format("; {} replays by the lean loop ({} ops; banjo_renut_replay_lean, A/B 4100), {} by the general one{}",
+                     std::exchange(g_lean_replays, 0), std::exchange(g_lean_ops, 0), std::exchange(g_general_replays, 0),
+                     g_lean_verified ? fmt::format(" (banjo_renut_replay_lean_verify: {} ops compared, {} of them of changed words, {} differ)",
+                                                   std::exchange(g_lean_verified, 0), std::exchange(g_lean_words, 0),
+                                                   std::exchange(g_lean_differ, 0))
+                                     : std::string()) +
          (g_group_pointer_reads
               ? fmt::format("; group pointers verify (banjo_renut_replay_group_pointers_verify): {} reads, {} differ",
                             std::exchange(g_group_pointer_reads, 0), std::exchange(g_group_pointer_differ, 0))

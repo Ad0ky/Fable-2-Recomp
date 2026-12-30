@@ -4,11 +4,20 @@
 # The log is written unbuffered (log_file_writer = false): the run is stopped by force, which would drop the buffer.
 # -Visible: the window is shown (not minimised): Renut presents (and so captures and paces by vsync) only with a
 # swapchain, which a minimised window does not get.
+# -Game (blur-nx, 2026-11-18): another game folder (a web installer's game_root, with its .lz4b files, for example) in
+# place of Katamari's (passing --game_data_root in -Extra too would give the key twice).
+# Not given: RENUT_GAME_ROOT from the environment (port 1158), else Fable 2's folder (-GameDir, below).
+# ilomilo-nx (2026-11-25; renut-ultimate port 291): -UserData, another profile/save folder in place of out/pc_user
+# (a fresh profile: an empty folder); -License N passes --license_mask=N (an XBLA game: 1 the full game, 0 the
+# trial; the SDK's default is 0). Not given: not passed.
 # fable2-nx (2026-11-24): -Renderer renut (Renut's renderer, as on the Switch) or emulated (the SDK's emulated Xbox 360
 # GPU, the reference); -GameDir the folder with default.xex (default: ..\Fable 2 1.5.0 next to the repo).
+# -Game or RENUT_GAME_ROOT, when given, is taken as -GameDir (fable2-nx, sync 76053388).
 param([int]$Seconds = 90, [string]$Name = "run", [int]$Every = 15, [string]$Extra = "", [switch]$Visible,
+      [string]$Game = $(if ($env:RENUT_GAME_ROOT) { $env:RENUT_GAME_ROOT } else { "" }), [int]$License = -1, [string]$UserData = "",
       [string]$Renderer = "renut", [string]$GameDir = "")
 $root = Split-Path -Parent $PSScriptRoot
+if (-not $GameDir -and $Game) { $GameDir = $Game }
 if (-not $GameDir) { $GameDir = Join-Path (Split-Path -Parent $root) "Fable 2 1.5.0" }
 $gameRoot = $GameDir -replace "\\", "/"  # quoted below: Start-Process joins the arguments with spaces
 $dir = Join-Path $root "app\out\pc"
@@ -19,9 +28,14 @@ $log = Join-Path $logs "$Name.log"
 Remove-Item $log -ErrorAction SilentlyContinue
 $min = if ($Visible) { "false" } else { "true" }
 $args = @("--log_file=$log", "--audio_mute=true", "--window_start_minimized=$min", "--fullscreen=false",
-          "--game_data_root=$gameRoot", "--banjo_renderer=$Renderer", "--user_data_root=$root/out/pc_user",
+          "--game_data_root=$gameRoot", "--banjo_renderer=$Renderer", "--user_data_root=$(if ($UserData) { $UserData } else { "$root/out/pc_user" })",
           "--nfsmw_captura_cada_s=$Every", "--nfsmw_captura_max=60", "--log_file_writer=false") +
-        @($Extra -split ' ' | Where-Object { $_ })
+        # fable2-nx (2026-12-30): the device chunks Fable 2 writes with no setter call, as app/fable2_switch_defaults.toml has them.
+        @(if ($Extra -notmatch 'host50_always_compare') { "--ssasr_renut_host50_always_compare=0x2E00,0x3180" }) +
+        @(if ($License -ge 0) { "--license_mask=$License" }) +
+        # Port 1158 (kanelynch-nx and spongebob-nx, 2026-12-26): split at spaces outside double quotes, the quotes then dropped,
+        # so that a key can name a path with a space (the line below quotes it again for Start-Process).
+        @([regex]::Matches($Extra, '(?:[^\s"]+|"[^"]*")+') | ForEach-Object { $_.Value -replace '"', '' })
 # The emulated GPU is the SDK's plugin (rexgpu-xenos.dll), loaded only when named.
 if ($Renderer -eq "emulated") { $args += "--gpu_plugin=xenos" }
 # banjo-nx (2026-11-19): Start-Process joins -ArgumentList's elements with spaces and quotes none of them, so a path

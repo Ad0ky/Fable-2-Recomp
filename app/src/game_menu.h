@@ -2,15 +2,17 @@
 // closed with the start button the game doesn't accept input when the overlay is up ... make it look nice with green
 // and black colours. any settings that can't be changed during the game running is marked with a *"): the game menu.
 //
-// Tabs: Settings (the player's file's nine keys and rumble), Achievements (the game's own list, names, gamerscores and
-// images, read from its default.xex at run time: nothing of the game's is in the NRO), P1 to P4 Controls (the Switch
-// buttons that press each Xbox 360 button, input_p1_* ... input_p4_*).
+// Tabs (port 1865, game_menu_pages.h): Graphics, Controls, a game's own rows, System and Achievements, each with a list on top
+// that says which of its pages is shown. Controls has a page a player (the Switch buttons that press each Xbox 360 button,
+// input_p1_* ... input_p4_*), one for the sticks and one for rumble and the Joy-Cons. Achievements: the game's own list, names,
+// gamerscores and images, read from its default.xex at run time: nothing of the game's is in the NRO.
 //
 // - Opened by A+B+X+Y+L+R held together (switch_input_driver.cpp sends F8, this dialog's bind; F8 on the PC too).
 //   The six buttons still held are ignored until they are released.
 // - Closed by + (Start; Escape or F8 on the PC). The game sees untouched controllers from the opening until every
 //   button is released after the close (rex::ui::GameInputBlocked), so the + that closes it does not pause the game.
-// - Up / Down choose, Left / Right (or the confirm button) change, L / R change tabs; the touch screen works too.
+// - Up / Down choose, Left / Right (or the confirm button) change, L / R change tabs; the touch screen works too. On the
+//   list's own row Left / Right turn the page, and the confirm button opens the list.
 // - Settings the running game can take apply at once; the others (marked *) are written for the next start. The
 //   player's file (blur.toml, or the test builds' renut.toml) is written when the menu closes, key by key: the rest of
 //   the file is kept as it is.
@@ -25,12 +27,18 @@
 
 #include <rex/ui/imgui_dialog.h>
 
+#include "game_menu_apply_rule.h"  // port 1980
+#include "game_menu_pages.h"  // port 1865
+
 struct ImFont;
 struct ImFontAtlas;
 struct ImGuiIO;
 
 namespace rex {
 class Runtime;
+namespace input {
+class InputSystem;
+}  // namespace input
 namespace system {
 class AchievementManager;
 }  // namespace system
@@ -65,13 +73,16 @@ class GameMenuDialog : public rex::ui::ImGuiDialog {
     std::string label, key, help;
     bool restart = false;          // * (read at start): written for the next start, not applied
     bool always_in_file = true;    // one of the player's file's keys; else written only when not the default
-    bool apply_on_close = false;   // live, but taken when the menu closes (a heavy change: the render targets)
+    bool apply_on_close = false;   // live, but taken when the menu closes
+    bool heavy = false;            // port 1980: live, a heavy change (the render targets): at once, but of presses close together the last (HeavyChoices)
     std::vector<Choice> choices;
     int value = 0;                 // the choice shown (-1: a value of the file's that is none of them, `custom`)
     int running = 0;               // the choice the game runs with (a * setting's value at start)
     int default_choice = 0;
     std::string custom;            // the raw value when value is -1
     bool dirty = false;
+    bool no_wrap = false;          // port 1247: Left at the first choice and Right at the last stay there (a long row of numbers)
+    int page = -1;                 // port 1865: its page (game_menu_pages.h's MenuPage); -1: by its key. A game's hook may name one
   };
 
  protected:
@@ -79,7 +90,6 @@ class GameMenuDialog : public rex::ui::ImGuiDialog {
 
  private:
   enum class State { kClosed, kOpening, kOpen, kClosing };
-  enum Tab { kSettings, kAchievements, kP1, kP2, kP3, kP4, kTabCount };
 
   void Open();
   void BeginClose();
@@ -88,13 +98,27 @@ class GameMenuDialog : public rex::ui::ImGuiDialog {
   void Apply(Setting& s);
   void Save();
   bool AnyButtonDown() const;
-  int UiLanguage() const;  // the game's language's row in game_menu_text.h
+  int UiLanguage() const;  // the player's language's row in game_menu_text.h
   void Relabel();          // the rows' texts again in the menu's language
   rex::system::AchievementManager* Achievements() const;
-  int RowCount() const;
+  rex::input::InputSystem* Input() const;  // port 1570: the game's controllers (null before the runtime)
+  // Port 1865: the page shown, and its rows.
+  int Page() const { return page_[tab_]; }
+  bool PageShown(int page) const;      // it has rows (the achievements' three: always)
+  std::vector<int> PagesOf(int tab) const;
+  bool TabShown(int tab) const { return !PagesOf(tab).empty(); }
+  void SettlePage();                   // the tab's first page with rows, when the one it had has none
+  int FirstRow() const;                // port 2078: -1, the list's own row; 0 where the tab has one page (no list)
+  void TurnPage(int step);             // the tab's next page that is shown, round its end
+  void ShowRow(const Setting& s);      // its tab, its page and itself
+  std::vector<Setting*> Rows();        // the page's rows (none for the achievements)
+  int RowCount();
+  Setting* Chosen();                   // the row chosen, or null (the list's own row, the achievements)
 
   void DrawTabs(float width);
-  void DrawSettingsRows(std::vector<Setting>& rows, bool controls, int player);
+  void DrawPageBar(float width);       // the list's own row
+  void DrawPageList();                 // the list, open, over the page's rows
+  void DrawSettingsRows(const std::vector<Setting*>& rows, bool controls);
   void DrawAchievements();
   void DrawFooter(float height);
   float FooterHeight(float width) const;
@@ -106,13 +130,19 @@ class GameMenuDialog : public rex::ui::ImGuiDialog {
   std::unique_ptr<rex::ui::AchievementIconCache> icons_;
 
   State state_ = State::kClosed;
-  int tab_ = kSettings;
-  int row_[kTabCount] = {};
+  int tab_ = kTabGraphics;
+  int page_[kMenuTabs] = {kPageResolution, kPagePlayer1, kPageGame, kPageSystem, kPageAll};  // each tab's page
+  int row_[kMenuPages];  // each page's row chosen; -1: the list's own row (from the constructor; FirstRow)
+  bool list_open_ = false;
+  int list_row_ = 0;  // the page chosen in the open list (its place among the tab's)
   bool scroll_to_row_ = false;
   std::vector<Setting> settings_;
+  std::vector<Setting> sticks_;  // port 1247: each stick's response
   std::vector<Setting> controls_[4];
   bool loaded_ = false;
   float row_height_ = 0.0f;
+  HeavyChoices heavy_;             // port 1980
+  uint32_t draws_since_open_ = 0;  // port 436: the frames drawn since Open (the log's first and 120th)
 };
 
 // banjo-nx (2026-11-19, the user: "the menu ... to have all the current items in the toml exposed to the user from

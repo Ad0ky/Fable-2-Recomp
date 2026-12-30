@@ -18,8 +18,10 @@ add_library(rexfilesystem OBJECT
     devices/stfs_container_entry.cpp
     devices/stfs_container_file.cpp
     lz4_blocks.cpp
+    mods.cpp  # port 1950: the mods folder
     opus_decoder.cpp  # rr6-nx (2026-11-21): NAME.opcm, raw PCM as Opus (base port 259)
     opus_pcm.cpp
+    read_filter.cpp   # port 630 (nier-nx): an app's filter of the game's file reads
     sfd_hevc.cpp      # rr6-nx (2026-11-21): NAME.hevc[.lz4b], the movies as H.265
     xmo.cpp           # culdcept-nx (2026-11-20) / sasrt-nx (2026-11-21): NAME.xmo / NAME.xmop[.lz4b], XMA as Opus
 )
@@ -62,7 +64,8 @@ add_library(rexblockcodecs STATIC
     ${PROJECT_SOURCE_DIR}/thirdparty/lz4/lz4.c
 )
 set_target_properties(rexblockcodecs PROPERTIES C_STANDARD 11)
-target_compile_definitions(rexblockcodecs PUBLIC ZXC_STATIC_DEFINE PRIVATE ZXC_ONLY_DEFAULT ZXC_FUNCTION_SUFFIX=_default)
+target_compile_definitions(rexblockcodecs PUBLIC ZXC_STATIC_DEFINE PRIVATE ZXC_ONLY_DEFAULT ZXC_FUNCTION_SUFFIX=_default
+    RENUT_ZXC_SMALL)  # port 1923: blocks without dictionaries; a table made by the first context
 target_include_directories(rexblockcodecs
     PUBLIC ${_rex_zxc}/include ${PROJECT_SOURCE_DIR}/thirdparty/lz4
     PRIVATE ${_rex_zxc}/src/lib ${_rex_zxc}/src/lib/vendors)
@@ -71,16 +74,40 @@ target_link_libraries(rexfilesystem PRIVATE rexblockcodecs)
 # Base port 259: libopus (BSD-3) for the Opus re-encodes, one target for both users: rr6-nx's NAME.opcm
 # (opus_decoder.cpp, here) and culdcept-nx / sasrt-nx's NAME.xmo / NAME.xmop (src/audio's xmo_opus.cpp). devkitPro's
 # portlibs build (switch-libopus) linked in on the Switch; a PC loads one at run time (none: those sounds are silent).
+# Port 597 (Theft4-NX U43, 2acd7a2): REX_SWITCH_OPUS ON (the default): switch-libopus is required and linked, as
+# before (a toolchain without it stops here). OFF, for a port with no Opus media built where devkitPro has no
+# switch-libopus (Theft4-NX's GTA IV): not linked; the Switch takes the PC's run-time load path, which finds nothing
+# there, so NAME.opcm / NAME.xmo / NAME.xmop read as silence (a warning here and at the first such file).
+option(REX_SWITCH_OPUS "Switch: link devkitPro's switch-libopus (Opus media); OFF: none, such media silent" ON)
 add_library(rexopus INTERFACE)
+set(REX_CELT_SHORT_ON OFF CACHE INTERNAL "src/audio/celt_short.cpp in front of libopus (port 1681)")
 if(REXGLUE_PLATFORM_SWITCH)
     set(_rex_opus_pl "$ENV{DEVKITPRO}/portlibs/switch")
     if(DEFINED DEVKITPRO)
         set(_rex_opus_pl "${DEVKITPRO}/portlibs/switch")
     endif()
-    if(NOT EXISTS "${_rex_opus_pl}/lib/libopus.a")
-        message(FATAL_ERROR "libopus not found in ${_rex_opus_pl} (devkitPro's switch-libopus)")
+    if(REX_SWITCH_OPUS)
+        if(NOT EXISTS "${_rex_opus_pl}/lib/libopus.a")
+            message(FATAL_ERROR "libopus not found in ${_rex_opus_pl} (devkitPro's switch-libopus; or configure with "
+                                "-DREX_SWITCH_OPUS=OFF for a port with no Opus media: such media would be silent)")
+        endif()
+        target_include_directories(rexopus INTERFACE "${_rex_opus_pl}/include/opus")
+        target_link_libraries(rexopus INTERFACE "${_rex_opus_pl}/lib/libopus.a")
+        target_compile_definitions(rexopus INTERFACE REX_OPUS_LINKED=1)
+        # Port 1681 (host code round 2, 2026-12-27): src/audio/celt_short.cpp decodes the usual packets in place of the library's
+        # celt_decode_with_ec, on the library's own structures and with its machine code's very float operations: only in front of the one
+        # build of libopus it was held against (tools/tests/opus_bits_test.py). With any other libopus.a the library decodes alone.
+        set(_rex_opus_known fc929b9b3794dbb831b21cda9ce3c52c7a77f1ecc4e13baec3fa6deb26550fe3)  # switch-libopus 1.3
+        file(SHA256 "${_rex_opus_pl}/lib/libopus.a" _rex_opus_sum)
+        if(_rex_opus_sum STREQUAL _rex_opus_known)
+            set(REX_CELT_SHORT_ON ON CACHE INTERNAL "src/audio/celt_short.cpp in front of libopus (port 1681)")
+            target_compile_definitions(rexopus INTERFACE REX_CELT_SHORT=1)
+            target_link_options(rexopus INTERFACE "LINKER:--wrap=celt_decode_with_ec")
+        else()
+            message(STATUS "libopus.a is not the switch-libopus 1.3 that src/audio/celt_short.cpp knows: Opus decoded by the library alone")
+        endif()
+    else()
+        message(WARNING "REX_SWITCH_OPUS is OFF: libopus is not linked, Opus media (.opcm, .xmo, .xmop) reads as silence")
     endif()
-    target_include_directories(rexopus INTERFACE "${_rex_opus_pl}/include/opus")
-    target_link_libraries(rexopus INTERFACE "${_rex_opus_pl}/lib/libopus.a")
 endif()
 target_link_libraries(rexfilesystem PUBLIC rexopus)

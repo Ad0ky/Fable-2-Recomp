@@ -32,12 +32,15 @@ uint32_t Le32(const uint8_t* p) {
 }
 uint64_t Le64(const uint8_t* p) { return uint64_t(Le32(p)) | (uint64_t(Le32(p + 4)) << 32); }
 
-bool ReadExactly(FileHandle& f, uint64_t offset, void* to, size_t length) {
+// Port 1478 (host code round, 2026-12-27): not inlined, nor this file's handle's Read and destructor. GCC guesses that the FileHandle behind a
+// virtual call is the one class of it that it sees here and puts a copy of its function at every call: ten reads and
+// closes in OpenSfdHevc alone, though the file below a .hevc is never a .hevc.
+[[gnu::noinline]] bool ReadExactly(FileHandle& f, uint64_t offset, void* to, size_t length) {
   size_t got = 0;
   return f.Read(size_t(offset), to, length, &got) && got == length;
 }
 
-void LogBad(const std::filesystem::path& path, const char* why) {
+[[gnu::cold, gnu::noinline]] void LogBad(const std::filesystem::path& path, const char* why) {
   static std::atomic<uint32_t> logged{0};
   if (logged.fetch_add(1, std::memory_order_relaxed) < 8)
     REXFS_ERROR("[hevc] {}: {}", rex::path_to_utf8(path), why);
@@ -79,6 +82,7 @@ struct Segment {
 class Movie final : public SfdHevcMovie {
  public:
   explicit Movie(std::unique_ptr<FileHandle> file) : file_(std::move(file)) {}
+  [[gnu::noinline]] ~Movie() override {}  // port 1478: one of it, not one in the shared_ptr's code as well
   bool ReadFrame(uint32_t index, std::vector<uint8_t>* out) const override {
     if (index >= frames.size()) return false;
     const SfdHevcFrame& f = frames[index];
@@ -101,6 +105,14 @@ struct Registry {
     std::chrono::steady_clock::time_point closed;
   };
   std::map<uint32_t, Entry> movies;
+  // pgr3-nx (2026-12-03, the user: "videos in menus by going back and forth in menus they get glitchy"): a movie file
+  // keeps the id its first open got. The tags are written into the bytes a read returns, and the read caches under the
+  // handle (host_path_file.cpp's exact-range cache, its window, a parked handle) keep those bytes by path and offset: a
+  // movie opened again with a new id was given its first open's bytes, the old id's tags (PGR3's city movies on a second
+  // visit to the menu: "a tagged frame of movie id 6 that is not open", every frame after the first not shown, the
+  // pictures left in Bink's buffers on screen). The same id for the same file makes any copy of its bytes right.
+  std::map<std::string, uint32_t> ids_by_path;
+  std::map<uint32_t, std::string> paths_by_id;
 
   void Prune() {
     const auto now = std::chrono::steady_clock::now();
@@ -116,8 +128,17 @@ struct Registry {
       const uint32_t id = next_id;
       next_id = (next_id + 1) & 0x1FFFFF;  // 21 bits, the tag's
       if (!next_id) next_id = 1;
-      if (!movies.count(id)) return id;
+      if (!movies.count(id) && !paths_by_id.count(id)) return id;
     }
+  }
+  // The id of the movie file at `path` (pgr3-nx: kept across its opens).
+  uint32_t IdFor(const std::string& path) {
+    auto it = ids_by_path.find(path);
+    if (it != ids_by_path.end()) return it->second;
+    const uint32_t id = NewId();
+    ids_by_path.emplace(path, id);
+    paths_by_id.emplace(id, path);
+    return id;
   }
 };
 
@@ -136,14 +157,14 @@ class SfdHevcHandle final : public FileHandle {
         segments_(std::move(segments)),
         pictures_(std::move(pictures)),
         movie_(std::move(movie)) {}
-  ~SfdHevcHandle() override {
+  [[gnu::noinline]] ~SfdHevcHandle() override {
     Registry& r = GetRegistry();
     std::lock_guard<std::mutex> lock(r.mutex);
     auto it = r.movies.find(movie_->id);
     if (it != r.movies.end() && --it->second.open == 0) it->second.closed = std::chrono::steady_clock::now();
   }
 
-  bool Read(size_t file_offset, void* buffer, size_t buffer_length, size_t* out_bytes_read) override {
+  [[gnu::noinline]] bool Read(size_t file_offset, void* buffer, size_t buffer_length, size_t* out_bytes_read) override {
     std::lock_guard<std::mutex> lock(mutex_);
     *out_bytes_read = 0;
     if (file_offset >= header_.size) return true;
@@ -208,10 +229,10 @@ bool HasSfdHevcSuffix(std::string_view name) {
 }
 
 // NAME.hevc.lz4b (kPackedSfdHevcSuffix): the .hevc movie it holds, through OpenLz4Blocks; any other handle as it is.
-static bool IsPacked(const std::filesystem::path& path) {
+[[gnu::noinline]] static bool IsPacked(const std::filesystem::path& path) {
   return HasLz4BlocksSuffix(rex::path_to_utf8(path.filename()));
 }
-static std::unique_ptr<FileHandle> Unpacked(std::unique_ptr<FileHandle> f) {
+[[gnu::noinline]] static std::unique_ptr<FileHandle> Unpacked(std::unique_ptr<FileHandle> f) {
   if (!f || !IsPacked(f->path())) return f;
   return OpenLz4Blocks(std::move(f));  // logs why when it is not a valid .lz4b file
 }
@@ -332,10 +353,12 @@ std::unique_ptr<FileHandle> OpenSfdHevc(std::unique_ptr<FileHandle> packed) {
     Registry& r = GetRegistry();
     std::lock_guard<std::mutex> lock(r.mutex);
     r.Prune();
-    movie->id = r.NewId();
+    movie->id = r.IdFor(rex::path_to_utf8(path));
+    // pgr3-nx: open again while a handle is still open (or in its grace): the newest Movie answers (the same file),
+    // the count covers both handles.
     auto& e = r.movies[movie->id];
     e.movie = movie;
-    e.open = 1;
+    ++e.open;
   }
   REXFS_INFO("[hevc] {}: {}x{}, {} H.265 frames, movie id {}", movie->name, header.width, header.height,
              header.frames, movie->id);

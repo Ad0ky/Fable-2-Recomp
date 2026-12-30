@@ -24,17 +24,18 @@
 // indirect-dispatch table. This strong definition intercepts both direct bl
 // calls and bctrl dispatch. __imp__DispatchOsNotifications_82185080 remains the original.
 #include "renut_pch.h"  // fable2-nx: the generated project is "renut" (the base keeps its name)
+#include "../guest_calls.h"  // sync 76053388: the game's functions are called with the context in x27
 
-extern "C" void ProcessAndInitializeAndProcess2_82369EE0(PPCContext& ctx, uint8_t* base);
-extern "C" void ProcessAndProcessAndProcess1100_8221EB78(PPCContext& ctx, uint8_t* base);
-extern "C" void ProcessAndSearchAndProcess_8236A530(PPCContext& ctx, uint8_t* base);
-extern "C" void __imp__XNotifyGetNext(PPCContext& ctx, uint8_t* base);
-extern "C" void sub_8233C1D8(PPCContext& ctx, uint8_t* base);
-extern "C" void sub_8233C480(PPCContext& ctx, uint8_t* base);
-extern "C" void sub_8233C600(PPCContext& ctx, uint8_t* base);
-extern "C" void sub_82352AC8(PPCContext& ctx, uint8_t* base);
-extern "C" void sub_82368B20(PPCContext& ctx, uint8_t* base);
-extern "C" void sub_824E5668(PPCContext& ctx, uint8_t* base);
+REX_EXTERN(ProcessAndInitializeAndProcess2_82369EE0);
+REX_EXTERN(ProcessAndProcessAndProcess1100_8221EB78);
+REX_EXTERN(ProcessAndSearchAndProcess_8236A530);
+REX_EXTERN(__imp__XNotifyGetNext);
+REX_EXTERN(sub_8233C1D8);
+REX_EXTERN(sub_8233C480);
+REX_EXTERN(sub_8233C600);
+REX_EXTERN(sub_82352AC8);
+REX_EXTERN(sub_82368B20);
+REX_EXTERN(sub_824E5668);
 
 // Non-volatile equivalents of the pch's REX_LOAD_*/REX_STORE_* macros
 // (identical address math, bswap, and byte order; no volatile).

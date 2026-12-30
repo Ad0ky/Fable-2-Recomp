@@ -5,12 +5,13 @@
 // otherwise identical to the generated body, with the same register side
 // effects. The first line makes tools/make_hotfunc_overrides.py skip this file.
 #include "renut_pch.h"  // fable2-nx: the generated project is "renut" (the base keeps its name)
+#include "../guest_calls.h"  // sync 76053388: the game's functions are called with the context in x27
 
 #include "fable2_renut_yield.h"
-extern "C" void GetGlobalField_8221EE38(PPCContext& ctx, uint8_t* base);
-extern "C" void sub_82BA0E80(PPCContext& ctx, uint8_t* base);
-extern "C" void __restgprlr_29(PPCContext& ctx, uint8_t* base);
-extern "C" void __savegprlr_29(PPCContext& ctx, uint8_t* base);
+REX_EXTERN(GetGlobalField_8221EE38);
+REX_EXTERN(sub_82BA0E80);
+REX_EXTERN(__restgprlr_29);
+REX_EXTERN(__savegprlr_29);
 
 extern "C" void GpuProgressCheck_82B9BF90(PPCContext& __restrict ctx, uint8_t* base) {
   FABLE2_RENUT_YIELD(GpuProgressCheck_82B9BF90)  // reNut's hook when it renders (fable2_renut_yield.h)

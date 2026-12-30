@@ -139,17 +139,34 @@ enum class GpuColorFormat : u32 {
   Fmt32_32_Float = 15,
 };
 
-plume::RenderFormat ColorTargetFormat(GpuColorFormat format);
+// Port 1429 (host code round, 2026-12-27): its answers by format, each made once (they depend on keys read once). UNKNOWN: not made yet.
+extern plume::RenderFormat g_color_target_formats[16];
+plume::RenderFormat ColorTargetFormatMake(GpuColorFormat format);
+inline plume::RenderFormat ColorTargetFormat(GpuColorFormat format) {
+  const plume::RenderFormat made = g_color_target_formats[u32(format) & 15];
+  return made != plume::RenderFormat::UNKNOWN ? made : ColorTargetFormatMake(format);
+}
 // sasrt-nx (2026-11-11, port 75; its formats batch, row 38 and the diagnostic): renut_float32_point_filter's formats
 // and renut_diag_formats' names (the batch's switches are gpu/ultimate.h's: Format10BitExactOn and the others).
-bool IsFloat32TextureFormat(GpuTextureFormat format);
+// (in line since port 1438: the four as a set of bits)
+constexpr bool IsFloat32TextureFormat(GpuTextureFormat format) {
+  constexpr uint64_t kSet = 1ull << u32(GpuTextureFormat::Fmt32_Float) | 1ull << u32(GpuTextureFormat::Fmt32_32_Float) |
+                            1ull << u32(GpuTextureFormat::Fmt32_32_32_32_Float) |
+                            1ull << u32(GpuTextureFormat::Fmt32_32_32_Float);
+  return kSet >> (u32(format) & 63) & 1;
+}
 const char *GpuTextureFormatName(u32 format);  // for the logs: bits 0-5 of a D3D or fetch format word
 plume::RenderFormat DepthTargetFormat();
 // banjo-nx (2026-10-19, banjo_deko3d_depth24): the host format of a depth target of D3D format 'd3d_format': 24-bit
 // unorm with stencil (4 bytes a pixel, the Xenos D24S8's own) for D24S8 on deko3d, else DepthTargetFormat().
 plume::RenderFormat DepthTargetFormat(u32 d3d_format);
+// Port 543 (wwe2k14-nx v1.0.1, banjo_deko3d_float_depth_unorm24, off, not exact): a D24FS8 depth target is made D24S8's
+// 24-bit unorm too (deko3d with banjo_deko3d_depth24 only). The view-format check in surfaces.cpp reads it too.
+bool FloatDepthAsUnormOn();
 
 plume::RenderBlend ConvertBlendFactor(u32 factor);
+// Port 1104: whether the constant's alpha has factors of its own on this host (renut_blend_constant_alpha).
+bool SeparateConstantAlpha();
 plume::RenderBlendOperation ConvertBlendOp(u32 op);
 plume::RenderComparisonFunction ConvertCompareFunction(u32 func);
 plume::RenderStencilOp ConvertStencilOp(u32 op);
@@ -169,6 +186,7 @@ enum class TexelConversion : u8 {
   Depth24,       // Fmt24_8 / Fmt24_8_Float: depth in the high 24 bits, to R32_FLOAT
   CTX1,          // 4x4 blocks of two-component (normal map) data, decoded to R8G8
   DXT3A,         // vivapinata-nx: 4x4 blocks of 4-bit values (DXT3's alpha block alone), decoded to R8
+  R5G6B5Xenos,   // port 921 (renut_format_565_xenos): 5:6:5 expanded to RGBA16 UNORM as the Xenos does (v * 33 / 1024)
 };
 
 struct TextureFormatInfo {

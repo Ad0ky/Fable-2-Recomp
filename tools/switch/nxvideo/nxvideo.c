@@ -3,6 +3,8 @@
 // tools/switch/nxvideo/build.sh into one object with its FFmpeg linked in and every symbol but nxv_* made local.
 #include "nxvideo.h"
 
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -14,6 +16,7 @@
 #include <libavutil/hwcontext.h>
 #include <libavutil/hwcontext_nvtegra.h>
 #include <libavutil/mem.h>
+#include <libavutil/nvtegra.h>
 #include <libavutil/pixfmt.h>
 #include <libavutil/version.h>
 
@@ -75,27 +78,30 @@ static enum AVPixelFormat pick_nvtegra(AVCodecContext *avctx, const enum AVPixel
 // libavcodec.a), and the partial link would take them all. Each is an FFCodec, whose first member is its AVCodec.
 extern const AVCodec ff_hevc_decoder, ff_h264_decoder, ff_wmv3_decoder;
 
-static const AVCodec *find_codec(int codec) {
-  switch (codec) {
-    case NXV_HEVC: return &ff_hevc_decoder;
-    case NXV_H264: return &ff_h264_decoder;
-    case NXV_WMV3: return &ff_wmv3_decoder;
-  }
-  return NULL;
-}
+// Port 1494 (host code round, 2026-12-27): each in an entry of its own that nxv_open's caller names (nxvideo.h), so a
+// decoder no caller can open is not linked.
+struct NxvCodecEntry {
+  const AVCodec *codec;
+};
+const NxvCodecEntry nxv_codec_hevc = {&ff_hevc_decoder};
+const NxvCodecEntry nxv_codec_h264 = {&ff_h264_decoder};
+const NxvCodecEntry nxv_codec_wmv3 = {&ff_wmv3_decoder};
+static _Atomic(const AVCodec *) g_opened[3];  // the decoders opened so far, by NxvCodec - 1: all FFmpeg can ask about
 
-// FFmpeg's own lookups, over these three decoders only. libavcodec's general code (options.o, avcodec.o, utils.o)
+// FFmpeg's own lookups, over the decoders opened only (three at most). libavcodec's general code (options.o, avcodec.o, utils.o)
 // calls them, and their definitions in allcodecs.o, parsers.o and bitstream_filters.o hold the tables of every codec,
 // parser and filter in the library (497 decoders: 10.8 MB of code and 21 MB of tables in the object). Defined here, the
 // partial link takes none of those three files. No parser and no bitstream filter is used (the decoders take whole
 // frames; HEVC, H.264 and WMV3 name no bitstream filter of their own).
 #include <libavcodec/bsf.h>
 const AVCodec *av_codec_iterate(void **opaque) {
-  static const AVCodec *const list[] = {&ff_hevc_decoder, &ff_h264_decoder, &ff_wmv3_decoder};
-  uintptr_t i = (uintptr_t)*opaque;
-  if (i >= sizeof(list) / sizeof(list[0])) return NULL;
-  *opaque = (void *)(i + 1);
-  return list[i];
+  for (uintptr_t i = (uintptr_t)*opaque; i < sizeof(g_opened) / sizeof(g_opened[0]); ++i) {
+    const AVCodec *c = atomic_load_explicit(&g_opened[i], memory_order_acquire);
+    if (!c) continue;
+    *opaque = (void *)(i + 1);
+    return c;
+  }
+  return NULL;
 }
 const AVCodec *avcodec_find_decoder(enum AVCodecID id) {
   void *it = NULL;
@@ -115,6 +121,25 @@ const struct AVCodecParser *av_parser_iterate(void **opaque) { return NULL; }
 const AVBitStreamFilter *av_bsf_get_by_name(const char *name) { return NULL; }
 const AVBitStreamFilter *av_bsf_iterate(void **opaque) { return NULL; }
 const AVClass *ff_bsf_child_class_iterate(void **opaque) { return NULL; }
+
+#include "nxvideo_less.h"  // port 1927: and what else no movie here can reach
+
+// pgr3-nx (2026-12-02, the heap quarantine's find: the XMA worker's crashes were this). nvtegra's av_nvtegra_driver_init
+// (devkitPro's FFmpeg 7.1, prebuilt) keeps the driver state in a static AVBufferRef and hands that very reference to
+// its first caller (av_buffer_create's result, not a new reference to it); later callers get av_buffer_ref of it, and
+// the state's free callback clears the static only when the last reference goes. Each NVDEC device takes one
+// (nvtegra_device_create). So when the first device is closed while another still holds the state (two movies open at
+// once: the player opens the next one ahead), its av_buffer_unref frees the static's AVBufferRef and the static is
+// left pointing at freed memory; the next device's av_buffer_ref then reads a buffer pointer from whatever was given
+// that memory since and adds one to the word 16 bytes into it (AVBuffer's refcount): a write into someone else's block
+// (FFmpeg's XMA side data, found overwritten), or a fault. Seen in a quarantine build (freed blocks held poisoned): the
+// fault at the poison + 0x10 in av_buffer_ref under av_nvtegra_driver_init, from nxv_open on the movie thread.
+// Fixed here, before any device opens and once for the process: this shim takes the first reference (the static's
+// own) and never lets it go, so the static is valid for good and every device gets a reference of its own. The driver
+// stays initialised between movies (nvtegra closed it when the last device went and opened it again with the next).
+static pthread_once_t g_driver_once = PTHREAD_ONCE_INIT;
+static AVBufferRef *g_driver_kept;
+static void keep_driver(void) { g_driver_kept = av_nvtegra_driver_init(); }
 
 static void close_codec(NxvDecoder *d) {
   if (d->avctx) avcodec_free_context(&d->avctx);
@@ -138,6 +163,7 @@ static int open_codec(NxvDecoder *d, int hw, char *why, int why_size) {
   }
   int device_err = 0;
   if (hw) {
+    pthread_once(&g_driver_once, keep_driver);  // pgr3-nx (2026-12-02): see keep_driver
     device_err = av_hwdevice_ctx_create(&d->device, AV_HWDEVICE_TYPE_NVTEGRA, NULL, NULL, 0);
     if (device_err >= 0) {
       d->avctx->hw_device_ctx = av_buffer_ref(d->device);
@@ -158,9 +184,10 @@ static int open_codec(NxvDecoder *d, int hw, char *why, int why_size) {
   return err;
 }
 
-NxvDecoder *nxv_open(int codec, const uint8_t *extradata, int extradata_size, int width, int height, int hw, char *why,
-                     int why_size) {
-  const AVCodec *c = find_codec(codec);
+NxvDecoder *nxv_open_with(const NxvCodecEntry *entry, int codec, const uint8_t *extradata, int extradata_size, int width,
+                          int height, int hw, char *why, int why_size) {
+  const AVCodec *c = entry ? entry->codec : NULL;
+  if (c) atomic_store_explicit(&g_opened[codec - NXV_HEVC], c, memory_order_release);  // (NxvCodec: 1 to 3)
   if (!c) {
     if (why && why_size > 0) snprintf(why, (size_t)why_size, "no decoder for codec %d (%s)", codec, nxv_version());
     return NULL;

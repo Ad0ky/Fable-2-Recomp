@@ -42,6 +42,18 @@ void FreeRaw(void *host);
 void Register(u32 guest_va, RecordKind kind);
 void Unregister(u32 guest_va);
 bool Lookup(u32 guest_va, RecordKind *out_kind);
+// Port 1439 (host code round, 2026-12-27): Lookup for one kind: whether guest_va is a record of it.
+bool IsKind(u32 guest_va, RecordKind kind);
+// Port 1640: the block the records come from: its first guest address and its size, 0 before Init; and the host address of the first.
+bool HeapBlock(u32 *base_va, u32 *bytes, void **host);
+// Port 2182 (naughty-bear-nx): how much of that block the records use, now and at most so far (bytes; all 0 before Init): what
+// renut_record_heap_mb can be.
+struct HeapUse {
+  size_t capacity = 0, used = 0, peak = 0;
+};
+HeapUse HeapUsage();
+// Port 1591: the line Lookup(guest_va) will read, asked for (a hint; any address).
+void Ask(u32 guest_va);
 // Changes whenever a record is unregistered: lookups cached under an older
 // value may name a destroyed record.
 uint64_t Generation();
@@ -52,10 +64,16 @@ uint64_t Generation();
 void MarkOwned(u32 guest_va, bool owned);
 int OwnedFast(u32 guest_va);
 int OursFast(u32 guest_va);
+// pgr3-nx perf slice 2 (2026-12-29; renut_records_outside_plain): the key and this frame's A/B word (render_thread.cpp RefreshPushHot).
+void SetOursFastPlain(int ab);
 
 // A block of the guest physical window for renderer-owned guest memory (the
 // Begin*Vertices scratch). Never freed. 0 on failure.
 u32 AllocPhysicalBlock(u32 size, bool quiet = false);  // quiet: no error logged on failure (port 161)
+// Port 679 (prototype-nx; renut_early_physical_mb): reserves `size` bytes before the game starts, from which
+// AllocPhysicalBlock serves the renderer's blocks once the heap has no room. PrepareBeforeGame does nothing with the key at 0.
+bool ReserveEarlyBlocks(u32 size);
+void PrepareBeforeGame();
 
 } // namespace records
 
@@ -86,8 +104,7 @@ void DestroyRecord(T *record) {
 // Our record at guest_va if it is one of 'kind', else nullptr.
 template <typename T>
 T *FindRecord(u32 guest_va, RecordKind kind) {
-  RecordKind found;
-  if (!guest_va || !records::Lookup(guest_va, &found) || found != kind)
+  if (!guest_va || !records::IsKind(guest_va, kind))
     return nullptr;
   return REX_KERNEL_MEMORY()->TranslateVirtual<T *>(guest_va);
 }

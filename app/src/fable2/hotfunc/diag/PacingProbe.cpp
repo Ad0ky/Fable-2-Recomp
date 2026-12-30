@@ -13,6 +13,7 @@
 // Every 2 s: the time to show, now, the packet times, and the frame's inputs, so the log shows which side runs off:
 // the packets' times ahead of now (the game's clock) or the time to show behind (the 3D Engine's).
 #include "renut_pch.h"  // fable2-nx: the generated project is "renut" (the base keeps its name)
+#include "../guest_calls.h"  // sync 76053388: the game's functions are called with the context in x27
 
 #include <atomic>
 #include <chrono>
@@ -25,8 +26,8 @@
 REXCVAR_DEFINE_BOOL(fable2_pacing_report, false, "Fable2",
                     "Log every 2 s the 3D Engine's time to show against the game packets' times (the game slowing)");
 
-extern "C" void __imp__ProcessAndProcessAndProcess1408_822E0508(PPCContext& __restrict ctx, uint8_t* base);
-extern "C" void __imp__ProcessAndProcessAndProcess1389_8236C520(PPCContext& __restrict ctx, uint8_t* base);
+REX_EXTERN(__imp__ProcessAndProcessAndProcess1408_822E0508);
+REX_EXTERN(__imp__ProcessAndProcessAndProcess1389_8236C520);
 
 namespace {
 

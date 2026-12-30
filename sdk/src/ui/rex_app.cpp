@@ -18,6 +18,8 @@
 #include <rex/ui/flags.h>
 #include <rex/kernel/crt/heap.h>
 #include <rex/filesystem.h>
+#include <rex/filesystem/no_throw.h>  // port 2071
+#include <rex/filesystem/rename_rule.h>  // port 1574
 #include <rex/logging/sink.h>
 #include <rex/logging.h>
 #include <rex/ui/overlay/achievement_toast.h>
@@ -38,6 +40,7 @@
 #include <rex/system/achievement_manager.h>
 #include <rex/system/gpu_plugin.h>
 #include <rex/system/kernel_state.h>
+#include <rex/system/user_module.h>  // port 1259
 #include <rex/system/xthread.h>
 #include <rex/ui/graphics_provider.h>
 #include <rex/ui/keybinds.h>
@@ -80,6 +83,17 @@ extern "C" int RexSwitchEnsureForwarderNpdm(void);
 // (OnShutdown: the renderer stops its threads, waits for the GPU's queued work and saves its caches' last batch) on a
 // thread of its own, waited for at most 3 s, before the hard exit. The close is held until then (appletLockExit after
 // the config is read; Horizon still ends the process 15 s after the request). Off: the hard exit at once, as before.
+// Port 559 (me2a-nx): the entry XEX looked for in the game's file system too (a stand-in such as default.xex.lz4b).
+REXCVAR_DEFINE_BOOL(entry_xex_check_vfs, true, "Kernel",
+                    "At start, default.xex is found when the game's file system has it (an installer's stand-in, such as "
+                    "default.xex.lz4b, loads as the game reads it). false: only the plain file in game_data_root, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// Port 565 (fnv-nx, CypherNoodle/FNV-NX at e9e53ce, its rex_app.cpp): the paths were taken from the keys before the
+// config file was loaded, so a game_data_root or update_data_root set in the toml did nothing.
+REXCVAR_DEFINE_BOOL(config_toml_data_roots, true, "Kernel",
+                    "A game_data_root or update_data_root set in the config file is used (the command line's and the "
+                    "application's own are read before the file is). false: the file's two are ignored, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(banjo_switch_close_shutdown, false, "GPU",
                     "Switch: closing from HOME runs the app's shutdown (at most 3 s: GPU work finished, caches "
                     "saved) before the process ends")
@@ -96,6 +110,7 @@ REXCVAR_DEFINE_STRING(gpu_backend, "any", "GPU",
 // that header is in every generated file's include chain, and changing it recompiles the whole game.
 namespace rex::cvar {
 const std::string& LastConfigError();
+std::string UnreadConfigKeys(bool misplaced);  // port 2164
 }  // namespace rex::cvar
 
 namespace rex {
@@ -130,22 +145,38 @@ system::AchievementManager& ReXApp::achievements() const {
   return runtime_->kernel_state()->achievements();
 }
 
+// prototype-nx (2026-11-28): the start's stages in boot.txt beside the NRO (windowed_app_main_switch.cpp RexBootMark).
+#if REX_PLATFORM_SWITCH
+extern "C" void RexBootMark(const char* stage);
+extern "C" void RexBootMarksDecideNow(void);  // windowed_app_main_switch.cpp: writes or drops the marks kept so far, by renut_boot_marks
+#define REX_BOOT_MARK(s) RexBootMark(s)
+#else
+#define REX_BOOT_MARK(s) ((void)0)
+#endif
+
 bool ReXApp::OnInitialize() {
+  REX_BOOT_MARK("SetupEnvironment");
   if (!SetupEnvironment())
     return false;
+  REX_BOOT_MARK("SetupPresentation");
   if (!SetupPresentation())
     return false;
 
+  REX_BOOT_MARK("OnFinalizePaths");
   auto paths = OnFinalizePaths(resolved_defaults_, MakeResumeCallback());
   if (!paths) {
     // Async: consumer will invoke resume when ready. OnInitialize returns
     // true so the event loop keeps pumping (wizard dialogs render).
+    REX_BOOT_MARK("paths pending (async)");
     return true;
   }
 
+  REX_BOOT_MARK("ConstructRuntime");
   if (!ConstructRuntime(*paths))
     return false;
+  REX_BOOT_MARK("LaunchModule");
   LaunchModule();
+  REX_BOOT_MARK("LaunchModule returned");
   return true;
 }
 
@@ -203,15 +234,37 @@ bool ReXApp::SetupEnvironment() {
   // Load config FIRST so log cvars have final values. The application's built-in defaults go first; the config
   // file overrides them key by key. sa2-nx: without a config file, the application's default one is written first,
   // so the player has a file to edit.
+  rex::filesystem::PutBackReplaced(config_path_);  // port 1574: the settings the game menu was writing when the power went
   if (const std::string_view default_file = DefaultConfigFile();
-      !default_file.empty() && !config_path_.empty() && !std::filesystem::exists(config_path_)) {
+      !default_file.empty() && !config_path_.empty() && rex::filesystem::Missing(config_path_)) {
     std::ofstream out(config_path_, std::ios::binary);
     out.write(default_file.data(), std::streamsize(default_file.size()));
   }
   if (const std::string_view built_in = BuiltInConfig(); !built_in.empty())
     rex::cvar::LoadConfigString(built_in, "built-in defaults");
-  if (std::filesystem::exists(config_path_))
+  if (!rex::filesystem::Missing(config_path_))
     rex::cvar::LoadConfig(config_path_);
+#if REX_PLATFORM_SWITCH
+  RexBootMarksDecideNow();  // port 682: the key as the toml sets it (main ran before the toml was loaded)
+#endif
+  // Port 565 (fnv-nx; config_toml_data_roots): a data root the config changed (only then: the command line's, or what
+  // OnConfigurePaths made of it, stays otherwise) replaces the one taken above.
+  std::string toml_roots_said;
+  if (REXCVAR_GET(config_toml_data_roots)) {
+    const std::string game_after = REXCVAR_GET(game_data_root);
+    if (!game_after.empty() && game_after != game_data_cvar) {
+      game_data_root_ = game_after;
+      resolved_defaults_.game_data_root = game_data_root_;
+      toml_roots_said += " game_data_root=" + game_after;
+    }
+    const std::string update_after = REXCVAR_GET(update_data_root);
+    if (!update_after.empty() && update_after != update_data_cvar) {
+      update_data_root_ = update_after;
+      resolved_defaults_.update_data_root = update_data_root_;
+      toml_roots_said += " update_data_root=" + update_after;
+    }
+  }
+  OnPostConfig();
 #if REX_PLATFORM_SWITCH
   // banjo-nx (2026-10-27): the four-core mode's keys as the toml sets them (main read them before the toml was loaded:
   // the command line's and the defaults only), and the forwarder's NPDM for the toml's program id.
@@ -225,6 +278,15 @@ bool ReXApp::SetupEnvironment() {
 
   // Late-phase logging
   std::string log_file_cvar = REXCVAR_GET(log_file);
+#if REX_PLATFORM_SWITCH
+  {
+    std::error_code boot_ec;
+    const std::string line =
+        fmt::format("config '{}' exists {} | log_level '{}' log_file '{}'", config_path_.string(),
+                    std::filesystem::exists(config_path_, boot_ec), REXCVAR_GET(log_level), log_file_cvar);
+    REX_BOOT_MARK(line.c_str());
+  }
+#endif
   std::string log_level_str = REXCVAR_GET(log_level);
   if (REXCVAR_GET(log_verbose) && log_level_str == "info")
     log_level_str = "trace";
@@ -248,10 +310,17 @@ bool ReXApp::SetupEnvironment() {
   // Port 193 (TFU-nx's): said at info level, and a parse failure as an error, so a log always shows which settings ran.
   if (!rex::cvar::LastConfigError().empty())
     REXLOG_ERROR("CONFIG NOT LOADED (every setting in it ignored): {}", rex::cvar::LastConfigError());
-  else if (std::filesystem::exists(config_path_))
+  else if (!rex::filesystem::Missing(config_path_))
     REXLOG_INFO("Loaded config: {}", config_path_.string());
-  else
+  else  // port 1259 (kanelynch-nx, gracemeria-nx, BAO-NX): port 565's line stood between, and this was said on every run
     REXLOG_INFO("No config file at {}: defaults", config_path_.string());
+  // Port 2164: a key behind a table is not the setting of its name, and nothing said so.
+  if (const std::string keys = rex::cvar::UnreadConfigKeys(true); !keys.empty())
+    REXLOG_WARN("NOT READ, because they stand behind a table of the config file (put them above the first [...] line): {}", keys);
+  if (const std::string keys = rex::cvar::UnreadConfigKeys(false); !keys.empty())
+    REXLOG_INFO("Keys of the config file that no setting of this build has so far: {}", keys);
+  if (!toml_roots_said.empty())  // port 565
+    REXLOG_INFO("Data roots from the config file (config_toml_data_roots):{}", toml_roots_said);
 
   REXLOG_DEBUG("{} starting", GetName());
   if (!game_data_root_.empty()) {
@@ -272,28 +341,43 @@ bool ReXApp::SetupEnvironment() {
 }
 
 bool ReXApp::ConstructRuntime(const PathConfig& paths) {
-  if (paths.game_data_root.empty()) {
+  PathConfig sanitized_paths = paths;
+#if defined(__SWITCH__)
+  auto strip_sdmc = [](std::filesystem::path& p) {
+    std::string s = p.string();
+    if (s.rfind("sdmc:/", 0) == 0) {
+      p = s.substr(5);
+    }
+  };
+  strip_sdmc(sanitized_paths.game_data_root);
+  strip_sdmc(sanitized_paths.user_data_root);
+  strip_sdmc(sanitized_paths.update_data_root);
+  strip_sdmc(sanitized_paths.cache_root);
+  strip_sdmc(sanitized_paths.metadata_root);
+#endif
+  if (sanitized_paths.game_data_root.empty()) {
     auto msg = std::string("--game_data_root was not provided.");
     REXLOG_ERROR("{}", msg);
     rex::ShowSimpleMessageBox(rex::SimpleMessageBoxType::Error, msg);
     return false;
   }
-  if (!std::filesystem::is_directory(paths.game_data_root)) {
-    auto msg = fmt::format("--game_data_root does not exist: {}", paths.game_data_root.string());
+  std::error_code ec;
+  if (!std::filesystem::is_directory(sanitized_paths.game_data_root, ec)) {
+    auto msg = fmt::format("--game_data_root does not exist: {}", sanitized_paths.game_data_root.string());
     REXLOG_ERROR("{}", msg);
     rex::ShowSimpleMessageBox(rex::SimpleMessageBoxType::Error, msg);
     return false;
   }
 
-  game_data_root_ = paths.game_data_root;
-  user_data_root_ = paths.user_data_root;
-  update_data_root_ = paths.update_data_root;
-  cache_root_ = paths.cache_root;
-  metadata_root_ = paths.metadata_root;
+  game_data_root_ = sanitized_paths.game_data_root;
+  user_data_root_ = sanitized_paths.user_data_root;
+  update_data_root_ = sanitized_paths.update_data_root;
+  cache_root_ = sanitized_paths.cache_root;
+  metadata_root_ = sanitized_paths.metadata_root;
 
   runtime_ =
-      std::make_unique<rex::Runtime>(paths.game_data_root, paths.user_data_root,
-                                     paths.update_data_root, paths.cache_root, paths.metadata_root);
+      std::make_unique<rex::Runtime>(sanitized_paths.game_data_root, sanitized_paths.user_data_root,
+                                     sanitized_paths.update_data_root, sanitized_paths.cache_root, sanitized_paths.metadata_root);
   runtime_->set_app_context(&app_context());
 
   // Window and ImGui drawer already exist from SetupPresentation; publish them
@@ -305,7 +389,9 @@ bool ReXApp::ConstructRuntime(const PathConfig& paths) {
     runtime_->set_imgui_drawer(imgui_drawer_.get());
   }
 
+  REX_BOOT_MARK("runtime Setup");
   auto status = runtime_->Setup(ppc_info_, std::move(config_));
+  REX_BOOT_MARK(XFAILED(status) ? "runtime Setup failed" : "runtime Setup done");
   if (XFAILED(status)) {
     REXLOG_ERROR("Runtime setup failed: {:08X}", status);
     return false;
@@ -355,7 +441,20 @@ bool ReXApp::ConstructRuntime(const PathConfig& paths) {
     std::string host_tail{tail};
     std::replace(host_tail.begin(), host_tail.end(), '\\', '/');
     auto xex_host = paths.game_data_root / host_tail;
-    if (!std::filesystem::is_regular_file(xex_host)) {
+    // Port 559 (me2a-nx v1.0.2, JohnJames29/ME2A-NX's source of 2026-12-04): the game's file system answers too, as
+    // LoadXexImage below reads the image through it: an installer's stand-in (default.xex.lz4b, rex/filesystem/
+    // lz4_blocks.h) loads, but the host file alone was looked for and the start stopped here. entry_xex_check_vfs false:
+    // the host file only, as before.
+    std::error_code xex_ec;
+    bool found = std::filesystem::is_regular_file(xex_host, xex_ec);
+    if (!found && REXCVAR_GET(entry_xex_check_vfs) && runtime_ && runtime_->file_system()) {
+      found = runtime_->file_system()->ResolvePath(xex_image) != nullptr;
+      if (found) {
+        REXLOG_INFO("Entrypoint XEX {}: no {} on the host, the game's file system has it (a stand-in)", xex_image,
+                    xex_host.string());
+      }
+    }
+    if (!found) {
       auto msg = fmt::format("Entrypoint XEX not found: {}", xex_host.string());
       REXLOG_ERROR("{}", msg);
       rex::ShowSimpleMessageBox(rex::SimpleMessageBoxType::Error, msg);
@@ -369,6 +468,15 @@ bool ReXApp::ConstructRuntime(const PathConfig& paths) {
     REXLOG_ERROR("{}", msg);
     rex::ShowSimpleMessageBox(rex::SimpleMessageBoxType::Error, msg);
     return false;
+  }
+
+  // Port 1259 (gracemeria-nx): a wrong XEX (a title update that is missing) is said, not run into.
+  if (auto module = runtime_->kernel_state()->GetExecutableModule()) {
+    if (const std::string wrong = ValidateXexEntryPoint(module->entry_point()); !wrong.empty()) {
+      REXLOG_ERROR("{}", wrong);
+      rex::ShowSimpleMessageBox(rex::SimpleMessageBoxType::Error, wrong);
+      return false;
+    }
   }
 
   OnPostLoadXexImage();
@@ -459,7 +567,8 @@ bool ReXApp::SetupPresentation() {
       }
     }
     window_->SetPresenter(presenter);
-  } else if (!graphics_system) {
+  } else if (!graphics_system || !graphics_system->presenter()) {
+    // Port 1280 (nfsmw-nx): also a graphics system without a presenter (it only gives the guest its vblank).
     // Detached mode: the app brings its own renderer and drives its own paint
     // loop. ReXApp owns the returned drawer via immediate_drawer_.
     immediate_drawer_ = OnCreateImmediateDrawer();
@@ -494,21 +603,21 @@ void ReXApp::SetupOverlays(rex::ui::Presenter* presenter, rex::ui::ImmediateDraw
       debug_overlay_->SetPositionFile(config_path_.parent_path() / "overlay_debug.txt");
 #endif
     }
-  });
+  }, rex::ui::BindOpens::kDeveloper);
   rex::ui::RegisterBind("bind_console", "Backtick", "Toggle console overlay", [this] {
     if (console_overlay_) {
       console_overlay_.reset();
     } else {
       console_overlay_ = std::make_unique<ui::ConsoleDialog>(imgui_drawer_.get(), log_sink_);
     }
-  });
+  }, rex::ui::BindOpens::kDeveloper);
   rex::ui::RegisterBind("bind_settings", "F4", "Toggle settings overlay", [this] {
     if (settings_overlay_) {
       settings_overlay_.reset();
     } else {
       settings_overlay_ = std::make_unique<ui::SettingsDialog>(imgui_drawer_.get(), config_path_);
     }
-  });
+  }, rex::ui::BindOpens::kDeveloper);
   rex::ui::RegisterBind("bind_achievements", "F7", "Toggle achievements overlay", [this] {
     if (achievements_overlay_) {
       achievements_overlay_.reset();

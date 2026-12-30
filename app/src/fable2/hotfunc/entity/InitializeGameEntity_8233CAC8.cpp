@@ -43,18 +43,19 @@
 //   }
 
 #include "renut_pch.h"  // fable2-nx: the generated project is "renut" (the base keeps its name)
+#include "../guest_calls.h"  // sync 76053388: the game's functions are called with the context in x27
 
-extern "C" void CopyAssign_RefCounted2_82265160(PPCContext& ctx, uint8_t* base);
-extern "C" void DestructRefCounted_82214F08(PPCContext& ctx, uint8_t* base);
-extern "C" void ProcessAndProcessAndProcess1309_822EC348(PPCContext& ctx, uint8_t* base);
-extern "C" void ProcessAndProcessAndProcess2254_82172EE8(PPCContext& ctx, uint8_t* base);
-extern "C" void ProcessAndProcessAndProcess938_8217E3F8(PPCContext& ctx, uint8_t* base);
-extern "C" void __restgprlr_29(PPCContext& ctx, uint8_t* base);
-extern "C" void __savegprlr_29(PPCContext& ctx, uint8_t* base);
-extern "C" void sub_822F9EC0(PPCContext& ctx, uint8_t* base);
-extern "C" void sub_8230FEB0(PPCContext& ctx, uint8_t* base);
-extern "C" void sub_8233D250(PPCContext& ctx, uint8_t* base);
-extern "C" void sub_829F7E18(PPCContext& ctx, uint8_t* base);
+REX_EXTERN(CopyAssign_RefCounted2_82265160);
+REX_EXTERN(DestructRefCounted_82214F08);
+REX_EXTERN(ProcessAndProcessAndProcess1309_822EC348);
+REX_EXTERN(ProcessAndProcessAndProcess2254_82172EE8);
+REX_EXTERN(ProcessAndProcessAndProcess938_8217E3F8);
+REX_EXTERN(__restgprlr_29);
+REX_EXTERN(__savegprlr_29);
+REX_EXTERN(sub_822F9EC0);
+REX_EXTERN(sub_8230FEB0);
+REX_EXTERN(sub_8233D250);
+REX_EXTERN(sub_829F7E18);
 
 namespace {
 

@@ -46,7 +46,7 @@ NORETURN = {'82BB59B0', '822B27A0', '822B8648', '82BAEAB8', '82BB1130', '82BB4AE
 
 
 def instructions(lines):
-    return [(m.group(1), m.group(2).strip()) for m in (lds.COMMENT.match(l) for l in lds.resolve_stubs(lines)) if m]
+    return [(m.group(1), m.group(2).strip()) for m in (lds.COMMENT.match(l) for l in lds.resolve_stubs(lines) if l.startswith('\t// ')) if m]
 
 
 def flow(nodes, ins, chunks, pres, assume):
@@ -75,6 +75,11 @@ def flow(nodes, ins, chunks, pres, assume):
         node = nodes[i]
         stmts = [t for _, t in chunks[i][1]]
         for k, t in enumerate(stmts):
+            if 'LR_' not in t and 'ctx.lr' not in t and 'ctx.r1.u32, -8)' not in t:  # port 1045: none of the forms down to old_lr
+                m = ASSIGN.match(t) if regs else None
+                if m:
+                    regs.discard(m.group(1))
+                continue
             m = re.match(r'^REX_LR_READ\(((?:ctx\.)?r\d+)\);', t)
             if m:
                 (regs.add if lr == E else regs.discard)(m.group(1))
@@ -148,6 +153,13 @@ def flow(nodes, ins, chunks, pres, assume):
                     lr = T
             elif not assume:
                 lr = T
+            # renut-ultimate (2026-12-09, game-code idea 93): a promoted call's further targets are calls too, and its
+            # indirect fallback is an indirect call (node.call names only the first target)
+            for t, kn in getattr(node, 'extra', ()):
+                if (kn and not pres(t)) or (not kn and not assume):
+                    lr = T
+            if not assume and ('REX_CALL_INDIRECT' in text or 'REX_PROMOTED' in text):
+                lr = T
         if node.exit and lr != E:
             exits_ok = False
         st = (d, lr, slot, frozenset(regs), frozenset(fps.items()))
@@ -173,6 +185,13 @@ def main():
     ap.add_argument('--rewrite', action='store_true', help='write REX_LR_WRITE_SAME at the proven sites of --gen')
     ap.add_argument('--restore', action='store_true', help='REX_LR_WRITE_SAME back to REX_LR_WRITE (then stop)')
     ap.add_argument('--only-file', help='JSON list: rewrite only these functions (the per-function choice)')
+    # renut-ultimate (2026-12-09, game-code idea 93; docs/game-code-ideas.md): --assume-indirect checked, not assumed.
+    # An indirect call reaches a function whose address is taken, and a call of a hooked function runs its hook (host
+    # code, which leaves ctx.lr as it is: TranslateFrame writes back its own low word) or the guest body. When every
+    # such function preserves ctx.lr under the assumption, the assumption holds (a call returns after its callees
+    # returned: by induction on the depth of the calls every one preserves). When one does not, the proof is made
+    # again without the assumption. IMAGE: the image dump for the address scan.
+    ap.add_argument('--validate-indirect', metavar='IMAGE')
     a = ap.parse_args()
     if a.restore:
         n = 0
@@ -200,21 +219,47 @@ def main():
         parsed[addr] = (nodes, instructions(lines), chunks)
         if any(re.match(r'^\tctx\.lr = (?:ctx\.)?r\d+\.u64;', l) for l in lines):
             plain.append(names.get(addr, 'sub_%08X' % addr))
-    pres = set(parsed)
     callers = collections.defaultdict(set)
     for addr, (nodes, _, _) in parsed.items():
         for nd in nodes:
             if nd.call:
                 callers[nd.call[0]].add(addr)
-    work = set(parsed)
-    while work:
-        addr = work.pop()
-        if addr not in pres:
-            continue
-        ok, _, _ = flow(*parsed[addr], lambda x: x in pres, a.assume_indirect)
-        if not ok:
-            pres.discard(addr)
-            work |= callers[addr]
+            for t, _ in getattr(nd, 'extra', ()):
+                callers[t].add(addr)
+
+    def fixpoint(assume):
+        pres = set(parsed)
+        work = set(parsed)
+        while work:
+            addr = work.pop()
+            if addr not in pres:
+                continue
+            ok, _, _ = flow(*parsed[addr], lambda x: x in pres, assume)
+            if not ok:
+                pres.discard(addr)
+                work |= callers[addr]
+        return pres
+
+    pres = fixpoint(a.assume_indirect)
+    if a.assume_indirect and a.validate_indirect:
+        taken = lds.address_taken(a.gen, a.validate_indirect, set(bodies), bodies)
+        hooked_bodies = set()
+        for nodes, _, _ in parsed.values():
+            for nd in nodes:
+                for t, kn in ((nd.call,) if nd.call else ()) + tuple(getattr(nd, 'extra', ())):
+                    if not kn and t in parsed:
+                        hooked_bodies.add(t)
+        need = (set(taken) | hooked_bodies) & set(parsed)
+        bad = sorted(need - pres)
+        if bad:
+            print('lr_preserve: %d functions reached through a pointer or a hook do not preserve ctx.lr (%s%s): the '
+                  'proof without the assumption (game-code idea 93)' % (
+                      len(bad), ', '.join(names.get(x, 'sub_%08X' % x) for x in bad[:6]), ' ...' if len(bad) > 6 else ''))
+            a.assume_indirect = False
+            pres = fixpoint(False)
+        else:
+            print('lr_preserve: all %d functions reached through a pointer or a hook preserve ctx.lr: the assumption '
+                  'holds (game-code idea 93)' % len(need))
     proven, unproven = {}, {}
     np = nu = 0
     for addr in parsed:

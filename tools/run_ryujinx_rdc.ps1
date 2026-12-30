@@ -9,8 +9,10 @@ param([int]$Seconds = 420, [string]$Name = "rdc", [string]$Toml = "", [string]$T
 $root = Split-Path -Parent $PSScriptRoot
 # renut-ultimate (2026-11-13): the RenderDoc folder from RENDERDOC_DIR, else banjo-nx's copy.
 $rdcDir = if ($env:RENDERDOC_DIR) { $env:RENDERDOC_DIR } else { "D:\Banjo kazooie port\tools\RenderDoc_1.46_64" }
-$ryu = "D:\New folder\Ryubing-src\ryubing\build\Ryujinx.exe"
-$data = "D:\New folder\ryu-data\katamari"
+# Port 1158 (Street12-NX, 2026-12-26): another PC's emulator, data folder and .NET from RENUT_RYU_EXE, RENUT_RYU_DATA and
+# RENUT_DOTNET_ROOT.
+$ryu = if ($env:RENUT_RYU_EXE) { $env:RENUT_RYU_EXE } else { "D:\New folder\Ryubing-src\ryubing\build\Ryujinx.exe" }
+$data = if ($env:RENUT_RYU_DATA) { $env:RENUT_RYU_DATA } else { "D:\New folder\ryu-data\katamari" }
 $sd = Join-Path $data "sdcard\switch\katamari-nx"
 $nro = Join-Path $sd "katamari-nx.nro"
 $out = Join-Path $root "out\emu_runs\$Name"
@@ -18,11 +20,14 @@ if (Get-Process -Name Ryujinx -ErrorAction SilentlyContinue) { Write-Output "a R
 $os = Get-CimInstance Win32_OperatingSystem
 $freeCommit = $os.FreeVirtualMemory / 1MB
 if ($freeCommit -lt $MinCommitGB) { Write-Output ("free commit memory {0:N1} GB < {1} GB: not starting" -f $freeCommit, $MinCommitGB); exit 3 }
-if ($Toml) { Copy-Item $Toml (Join-Path $sd "katamari.toml") -Force }
+# ilomilo-nx (2026-11-25; renut-ultimate port 291): the SD's own toml is saved and put back after the run.
+$sdToml = Join-Path $sd "katamari.toml"
+$savedToml = Join-Path $sd "katamari.toml.saved"
+if ($Toml) { if (Test-Path $sdToml) { Copy-Item $sdToml $savedToml -Force }; Copy-Item $Toml $sdToml -Force }
 New-Item -ItemType Directory -Force $out | Out-Null
 $logs = Join-Path $sd "logs"
 if (Test-Path $logs) { Remove-Item -Recurse -Force $logs }
-$env:DOTNET_ROOT = "D:\New folder\dotnet10"
+$env:DOTNET_ROOT = if ($env:RENUT_DOTNET_ROOT) { $env:RENUT_DOTNET_ROOT } else { "D:\New folder\dotnet10" }
 # An explicit layer through VK_LAYER_PATH: it is enabled by VK_INSTANCE_LAYERS (ENABLE_VULKAN_RENDERDOC_CAPTURE alone only
 # acts on an implicit, registered layer: the first run's trigger found no target).
 $env:VK_LAYER_PATH = $rdcDir
@@ -42,6 +47,7 @@ if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force; Write-Output "stopped Ry
 Start-Sleep -Seconds 3
 if (-not $q.HasExited) { Stop-Process -Id $q.Id -Force; Write-Output "stopped qrenderdoc pid $($q.Id)" }
 if (Test-Path $logs) { Copy-Item -Recurse $logs (Join-Path $out "logs") -Force }
+if ($Toml) { if (Test-Path $savedToml) { Copy-Item $savedToml $sdToml -Force; Remove-Item $savedToml } else { Remove-Item $sdToml -ErrorAction SilentlyContinue } }
 $caps = Join-Path $sd "capturas"
 if (Test-Path $caps) { Get-ChildItem $caps -Filter *.png | Move-Item -Destination $out -Force -ErrorAction SilentlyContinue }
 Get-Content (Join-Path $out "trigger.txt") -ErrorAction SilentlyContinue

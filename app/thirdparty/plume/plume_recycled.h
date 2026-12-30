@@ -22,6 +22,10 @@ struct Recycled {
             if (void *p = list().take())
                 return p;
         }
+        // fable2-nx (sync 76053388): a class aligned past malloc's (the base's alignas(64) Deko3DFramebuffer, port 1454) gets its
+        // alignment; its own operator new is the one a new of it calls, so the aligned global one is asked for here.
+        if constexpr (alignof(T) > __STDCPP_DEFAULT_NEW_ALIGNMENT__)
+            return ::operator new(size, std::align_val_t(alignof(T)));
         return ::operator new(size);
     }
     static void operator delete(void *p, std::size_t size) {
@@ -29,6 +33,8 @@ struct Recycled {
             return;
         if (size == sizeof(T) && list().give(p))
             return;
+        if constexpr (alignof(T) > __STDCPP_DEFAULT_NEW_ALIGNMENT__)
+            return ::operator delete(p, std::align_val_t(alignof(T)));
         ::operator delete(p);
     }
 

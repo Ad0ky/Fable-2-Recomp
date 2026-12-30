@@ -181,6 +181,16 @@ REXCVAR_DEFINE_BOOL(sasrt_gpu_convert_memo_keep, true, "SASRT/GPU",
                     "a hit")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
+REXCVAR_DEFINE_BOOL(renut_diag_opaque_blend_off, false, "Renut",
+                    "Port 1532, a measurement, NOT pixel-identical: draws that write depth and blend by their source's alpha are drawn "
+                    "without blending. How much GPU time leaving the blending out could save at most, where the alpha is proven to be 1. "
+                    "In-run A/B 632 (its off half: the game's blending). deko3d renderer. Never in a player's toml")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(renut_depth_resolve_ms_float_ps, true, "Renut/Enhancements",
+                    "Port 1290, with sasrt_gpu_depth_resolve_float_ps (and its in-run A/B 109): the same for a multisampled depth "
+                    "target: sample 0's depth loaded and written, without the word's encode and output nothing reads. The same "
+                    "pixels. Console: 0.16 ms less GPU a frame")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(sasrt_gpu_depth_resolve_float_ps, true, "SASRT/GPU",
                     "Renut renderer (second GPU round, item 19, A/B 109; both back ends): a single-sampled depth resolve "
                     "whose words nothing reads (banjo_renut_depth_words_lazy: the race's shadow cascades and scene depth, "
@@ -438,6 +448,10 @@ REXCVAR_DEFINE_BOOL(sasrt_image_best_fit, true, "SASRT/GPU",
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 // fable2-nx (2026-11-17, Fable 2's town: ~10% of the render thread making textures, most of it dkImageInitialize's GPU
 // mapping ioctl, for resolve destinations and render targets made again every frame): plume_deko3d.h, Deko3DSetImagePoolMb.
+REXCVAR_DEFINE_INT32(renut_deko3d_image_pool_mb, 64, "Banjo/Renut",
+                     "Retired GPU images kept (up to this many MB) and reused by new textures of the same layout, "
+                     "instead of new memory and a new GPU mapping each time (Fable 2 NX: ~10% of its render thread); trimmed to "
+                     "0 while the heap is short; 0 = off");
 // fable2-nx (2026-11-19, the GPU fault: deko3d's flush aborts with no word of what faulted): plume_deko3d.h,
 // Deko3DSetGpuCrumbs. Each draw, dispatch and copy leaves a breadcrumb the GPU writes when it is done; when the GPU
 // refuses a submission, deko3d.log gets the channel's error notification and the operations around where it stopped.
@@ -445,9 +459,6 @@ REXCVAR_DEFINE_BOOL(fable2_gpu_crumbs, false, "Fable2",
                     "Diagnostic: GPU breadcrumbs after every draw, dispatch and copy; on a GPU fault deko3d.log names "
                     "the operations where the GPU stopped (a little GPU and CPU time)")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-REXCVAR_DEFINE_INT32(fable2_image_pool_mb, 64, "Fable2",
-                     "Retired GPU images kept (up to this many MB) and reused by new textures of the same layout, "
-                     "instead of new memory and a new GPU mapping each time; 0 = off");
 // blur-nx (2026-11-18, for 1 % lows, every port): plume_deko3d.h, Deko3DSetImageSpareChunk.
 REXCVAR_DEFINE_BOOL(blur_renut_image_spare_chunk, true, "SASRT/GPU",
                     "The image heap keeps one empty 32 MB chunk ready, made ahead on a thread of its own (the uam "
@@ -672,6 +683,8 @@ REXCVAR_DEFINE_BOOL(sasrt_rt4_export_reads_fast, true, "SASRT/RenderThread",
 #if defined(PLUME_DEKO3D)
 #include <plume_deko3d.h>
 
+#include "renut_engine/gpu/backend/stage_round.h"  // port 1660
+#include "renut_engine/gpu/backend/pre_pass.h"     // port 2173
 #include "renut_engine/gpu/banjo_renut_record.h"  // banjo-nx (2026-11-21): StageActive
 #include "renut_engine/gpu/banjo_renut_tuning.h"  // sasrt-nx 1.0.1: RegionCpuReserveBytes
 #endif
@@ -682,7 +695,7 @@ Latched g_latched;
 std::atomic<bool> g_latched_ready{false};
 std::atomic<uint64_t> g_counts[kCount][2] = {};
 
-void LatchNow() {
+[[gnu::cold]] void LatchNow() {
   using banjo::EnhancementActive;
   using banjo::EnhancementGroup;
   Latched l;
@@ -696,7 +709,7 @@ void LatchNow() {
 
 // banjo-nx (2026-11-20): On()'s answers (see the header): the latched key, and not this item's A/B "off" half.
 uint8_t g_effective[kCount] = {};  // constant-initialised to 0: not latched
-void RefreshEffective() {
+[[gnu::cold]] void RefreshEffective() {
   const int ab = banjo::renut_gpu::g_ab_off.load(std::memory_order_relaxed);
   for (int i = 0; i < kCount; ++i) {
     // sasrt-nx (2026-11-22, the base port of the render-thread rounds 2-4): each item's own target (AbTargetOf), and
@@ -725,7 +738,7 @@ REXCVAR_DEFINE_BOOL(banjo_deko3d_cached_commands_with_stage, true, "Banjo/Enhanc
                     "command stage plays the lists (banjo_deko3d_command_stage), its clean then off the render thread")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
-void ApplyPlume() {
+[[gnu::cold]] void ApplyPlume() {
 #if defined(PLUME_DEKO3D)
   {
     static const bool cached = REXCVAR_GET(banjo_deko3d_cached_commands);
@@ -748,11 +761,25 @@ void ApplyPlume() {
   plume::g_deko3dOptions.trackedImageInvalidate = On(kTexDropTracked);
   plume::g_deko3dOptions.trackedTargetWait = On(kTargetWaitTracked);
   plume::g_deko3dOptions.trackedReadWait = On(kReadWaitTracked);
+  {
+    static const bool sunk_clears = banjo::renut_gpu::Deko3DSunkClearsOn();  // port 1289
+    plume::g_deko3dOptions.sunkClears = sunk_clears && banjo::renut_gpu::g_ab_off.load(std::memory_order_relaxed) != 664;
+    static const bool sunk_stencil = banjo::renut_gpu::Deko3DSunkStencilOn();  // port 1530
+    plume::g_deko3dOptions.sunkStencil = sunk_stencil && banjo::renut_gpu::g_ab_off.load(std::memory_order_relaxed) != 630;
+    static const bool covered_clears = banjo::renut_gpu::Deko3DCoveredClearsOn();  // port 1545
+    plume::g_deko3dOptions.coveredClears = covered_clears && banjo::renut_gpu::g_ab_off.load(std::memory_order_relaxed) != 670;
+    static const bool opaque_blend_off = REXCVAR_GET(renut_diag_opaque_blend_off);  // port 1532 (a measurement)
+    plume::g_deko3dOptions.diagOpaqueBlendOff = opaque_blend_off && banjo::renut_gpu::g_ab_off.load(std::memory_order_relaxed) != 632;
+    renut::gpu::stage_round::Apply();  // ports 1660 to 1669
+    renut::gpu::pre_pass::Apply();     // port 2173
+    static const uint32_t tiled_passes = plume::g_deko3dOptions.tiledPasses;  // port 1229 (renut_deko3d_tiled_passes): set just before the first call
+    plume::g_deko3dOptions.tiledPasses = banjo::renut_gpu::g_ab_off.load(std::memory_order_relaxed) != 665 ? tiled_passes : 0;
+  }
   // sasrt-nx (2026-11-11, port 82; its GPU list's row 2; UNTESTED): read as each pipeline is built.
   plume::g_deko3dOptions.preciseStencilWrite = REXCVAR_GET(sasrt_gpu_precise_stencil_write);
   plume::g_deko3dOptions.expSphStoreBits = uint32_t(REXCVAR_GET(sasrt_gpu_exp_sph_no_global_store));  // an experiment
   plume::Deko3DSetDedicatedTargets(REXCVAR_GET(sasrt_dedicated_targets));  // sasrt-nx (2026-11-09; port 58)
-  plume::Deko3DSetImagePoolMb(REXCVAR_GET(fable2_image_pool_mb) > 0 ? uint32_t(REXCVAR_GET(fable2_image_pool_mb)) : 0u);  // fable2-nx (2026-11-17)
+  plume::Deko3DSetImagePoolMb(REXCVAR_GET(renut_deko3d_image_pool_mb) > 0 ? uint32_t(REXCVAR_GET(renut_deko3d_image_pool_mb)) : 0u);  // fable2-nx (2026-11-17)
   plume::Deko3DSetGpuCrumbs(REXCVAR_GET(fable2_gpu_crumbs));  // fable2-nx (2026-11-19)
   plume::Deko3DSetTargetBlockCacheMb(uint32_t(REXCVAR_GET(sasrt_target_block_cache_mb)));  // sasrt-nx (2026-11-11)
   plume::Deko3DSetRegionBestFit(REXCVAR_GET(sasrt_region_best_fit));      // sasrt-nx (2026-11-09 night; port 58)
@@ -763,7 +790,7 @@ void ApplyPlume() {
 #endif
 }
 
-const char *AbName(int target) {
+[[gnu::cold]] const char *AbName(int target) {
   static const char *const kNames[] = {
 #define SASRT_GPU_ROUND_NAME(name, key, what) what " (" #key ")",
       SASRT_GPU_ROUND_ITEMS(SASRT_GPU_ROUND_NAME)
@@ -781,10 +808,38 @@ const char *AbName(int target) {
   for (int i = 0; i < kCount; ++i)
     if (AbTargetOf(i) == target)
       return kNames[i];
-  return nullptr;
+  // ssasr-nx (2026-11-30, the shader-cost goal's batch 1; render/draw.cpp, tools/deko3d_glsl_opt.py): its own numbers.
+  switch (target) {
+  case 306: return "fetch constants 8-15's conversion words as constants (ssasr_gpu_fetch_conversion_hi)";
+  case 307: return "fetch constants 0-15's scale codes as constants (ssasr_gpu_fetch_scale_spec)";
+  case 308: return "bound vertex fetches' fetch index as a constant (ssasr_gpu_vfetch_index)";
+  case 309: return "bound vertex fetches' offset and stride as constants (ssasr_gpu_vfetch_layout)";
+  case 310: return "bound vertex fetches' byte order as a constant (ssasr_gpu_vfetch_order)";
+  case 311: return "bound vertex fetches 4-15's types as constants (ssasr_gpu_vfetch_types_hi)";
+  case 312: return "the texel step's size round trip left out where the scale code is 0 (ssasr_gpu_size_roundtrip)";
+  case 313: return "the pixel origin known (0, 0) (ssasr_gpu_pixel_origin_spec)";
+  case 314: return "the host vertex index's offset known 0 (ssasr_gpu_base_index_spec)";
+  case 315: return "the byte order's selects folded (ssasr_gpu_vfetch_order_select)";
+  case 316: return "the shader-cost batch 1 (306-315) all at once";
+  case 317: return "colour resolves copy only what the target's draws changed (ssasr_resolve_dirty_rect)";
+  case 318: return "the frame's last resolve scanned out from the target's first rows (ssasr_scanout_rows_handover)";
+  case 319: return "the UI depth target filled only where draws use it (ssasr_ui_depth_partial)";
+  case 304: return "the shadow cascades drawn straight into the array's layers (ssasr_cascade_layers)";
+  // ssasr-nx (2026-12-01, the Sunshine Tour shader work; render/draw.cpp, tools/deko3d_glsl_opt.py)
+  case 330: return "a stacked texture's layer count as a constant (ssasr_gpu_stack_layers_spec)";
+  case 331: return "the clamps' -FLT_MAX read, not negated (ssasr_gpu_flt_max_neg)";
+  case 332: return "a scaled texture's texel step size made on the CPU (ssasr_gpu_texel_step_size)";
+  case 333: return "the texel step's reciprocal from the GPU's table (ssasr_gpu_texel_step_rcp)";
+  case 334: return "the pixel shaders' exact uniform arithmetic once a draw (ssasr_gpu_preshader)";
+  case 335: return "the Sunshine Tour shader items (330-334) all at once";
+  case 336: return "the preshader's reciprocals by the GPU's model (ssasr_gpu_preshader_rcp)";
+  case 337: return "the scan-out through the gamma table by the compute engine (ssasr_present_compute)";
+  case 327: return "the shader-cost batch 2 (317-326) all at once";
+  default: return nullptr;
+  }
 }
 
-std::string Report() {
+[[gnu::cold]] std::string Report() {
   static const char *const kKeys[] = {
 #define SASRT_GPU_ROUND_KEY(name, key, what) #key,
       SASRT_GPU_ROUND_ITEMS(SASRT_GPU_ROUND_KEY)
@@ -798,7 +853,7 @@ std::string Report() {
   static uint64_t plume_last[64] = {};
   uint64_t plume_now[64] = {};
   for (int i = 0; i < 64; ++i)
-    plume_now[i] = plume::GetDeko3DStats().sasrtRound[i].load(std::memory_order_relaxed);
+    plume_now[i] = plume::Deko3DRoundCount(i);
 #endif
   for (int i = 0; i < kCount; ++i) {
     uint64_t a = g_counts[i][0].exchange(0, std::memory_order_relaxed);
@@ -827,7 +882,7 @@ bool SkipCullBothOn() {
 }
 std::atomic<uint64_t> g_census_stencil_noop{0}, g_census_cull_both{0}, g_census_cull_both_skipped{0};
 
-std::string UntestedReport() {
+[[gnu::cold]] std::string UntestedReport() {
   const auto off = [](bool on) { return on ? "" : " off"; };
 #if defined(PLUME_DEKO3D)
   const uint64_t marks = plume::g_deko3dPreciseStencilSaved.load(std::memory_order_relaxed);

@@ -14,7 +14,14 @@ cover every level. REX_HOT_LAYOUT_OFF (CMake BANJO_GEN_HOT_LAYOUT=OFF) leaves th
 
   hot_layout.py --gen <app/generated> [--list app/config/hot_functions.txt] [--restore]
   hot_layout.py --make-list <game_pcs.json> --out app/config/hot_functions.txt [--min 1]
+  hot_layout.py --make-list-pgo pgo-inplace --out app/config/hot_functions.txt [--coverage 0.999]   (game-code idea 67)
+  hot_layout.py --add-profile PROFILE ELF --out app/config/hot_functions.txt [--from-report N] [--min 1]
+
+--add-profile (banjo-nx, 2026-12-29): the generated functions a console profile (logs/rex/rex_profile.log and the ELF of the
+NRO that wrote it) samples at least --min times behind its first N reports join the list; what the list has stays. A
+localized copy is left out: its symbol stands alone, a generated function's beside its __imp__ twin at the same address.
 """
+import bisect
 import glob
 import json
 import os
@@ -63,8 +70,81 @@ def make_list(pcs_path, out, minimum):
     print(f'hot_layout: {len(names)} functions listed')
 
 
+def localized(root):
+    """The functions of the copies' lists (app/src/cpu/hot/localized*.txt)."""
+    copies = set()
+    for lst in glob.glob(os.path.join(root, 'app', 'src', 'cpu', 'hot', 'localized*.txt')):
+        copies |= {'sub_' + m.upper() for m in re.findall(r'^\s*([0-9A-Fa-f]{8})\b', open(lst, encoding='utf-8').read(),
+                                                          re.M)}
+    return copies
+
+
+def make_list_pgo(pgo, out, coverage):
+    """renut-ultimate (2026-12-09, game-code idea 67; docs/game-code-ideas.md): the list from a PGO run's counts
+    (tools/pgo_activity.py): the generated functions the run entered, the busiest first, until they hold `coverage` of
+    the activity of those that are not copies. The copies' lists (app/src/cpu/hot/localized*.txt) stay out: in place
+    the copy is the symbol that runs (game-code ideas 60 and 25 place it), and its original is dropped."""
+    import pgo_activity
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    act, matched, _ = pgo_activity.activity(pgo, os.path.join(root, 'app', 'generated'))
+    copies = localized(root)
+    rest = sorted(((v, s) for s, v in act.items() if v and s not in copies), reverse=True)
+    total = sum(v for v, _ in rest) or 1
+    names, cum = [], 0
+    for v, s in rest:
+        if cum >= coverage * total:
+            break
+        names.append(s)
+        cum += v
+    with open(out, 'w', encoding='utf-8', newline='\n') as f:
+        f.write(f'# renut-ultimate (game-code idea 67, tools/hot_layout.py --make-list-pgo): the generated functions the PGO run\n'
+                f'# of {os.path.basename(os.path.normpath(pgo))} entered (the 1.0.2 console run), the busiest first until '
+                f'{100 * coverage:g} % of the activity\n# of those that are not copies: {len(names)} of {len(rest)}.\n')
+        for n in sorted(names):
+            f.write(n + '\n')
+    print(f'hot_layout: {len(names)} functions listed (of {len(rest)} that ran and are not copies)')
+
+
+def add_profile(profile, elf, out, from_report, minimum):
+    import switch_hot_bulk as shb
+    starts, names, by_name, _ = shb.symbols(elf)
+    found, report = {}, 0
+    for line in open(profile, encoding='utf-8', errors='replace'):
+        if shb.WIN.match(line):
+            report += 1
+            continue
+        m = shb.PC.match(line)
+        if not m or report <= from_report:
+            continue
+        k = bisect.bisect_right(starts, int(m.group(1), 16)) - 1
+        name = shb.CLONE.sub('', names[k]).removeprefix('__imp__') if k >= 0 else ''
+        if name in by_name and by_name.get('__imp__' + name) == by_name[name]:
+            found[name] = found.get(name, 0) + int(m.group(2))
+    text = open(out, encoding='utf-8').read() if os.path.isfile(out) else ''
+    have = {l.strip() for l in text.split('\n') if l.strip() and not l.startswith('#')}
+    copies = localized(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # (one the profiled build did not have yet)
+    new = sorted(n for n, c in found.items() if c >= minimum and n not in have and n not in copies)
+    if new:
+        text = text.rstrip('\n') + '\n' + (
+            f'# banjo-nx (tools/hot_layout.py --add-profile): {len(new)} more, sampled in {os.path.basename(os.path.dirname(os.path.abspath(profile)))}\n'
+            f'# behind report {from_report} (at least {minimum} sample{"s" if minimum > 1 else ""}).\n') + '\n'.join(new) + '\n'
+        open(out, 'w', encoding='utf-8', newline='\n').write(text)
+    print(f'hot_layout: {len(new)} functions added ({sum(found[n] for n in new)} samples); {len(found)} generated functions sampled, '
+          f'{len(have)} were listed')
+
+
 def main():
     args = sys.argv[1:]
+    if '--add-profile' in args:
+        at = args.index('--add-profile')
+        add_profile(args[at + 1], args[at + 2], args[args.index('--out') + 1],
+                    int(args[args.index('--from-report') + 1]) if '--from-report' in args else 0,
+                    int(args[args.index('--min') + 1]) if '--min' in args else 1)
+        return
+    if '--make-list-pgo' in args:  # game-code idea 67
+        make_list_pgo(args[args.index('--make-list-pgo') + 1], args[args.index('--out') + 1],
+                      float(args[args.index('--coverage') + 1]) if '--coverage' in args else 0.999)
+        return
     if '--make-list' in args:
         make_list(args[args.index('--make-list') + 1], args[args.index('--out') + 1],
                   int(args[args.index('--min') + 1]) if '--min' in args else 1)

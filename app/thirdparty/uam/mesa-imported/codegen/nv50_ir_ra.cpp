@@ -32,6 +32,8 @@
 #include <tr1/unordered_map>
 #endif
 
+extern "C" unsigned nv50_ir_get_banjo_flags2();  // port 2009
+
 namespace nv50_ir {
 
 #if __cplusplus >= 201103L
@@ -590,7 +592,7 @@ RegAlloc::buildLiveSets(BasicBlock *bb)
    //   return true;
 
    if (bb == BasicBlock::get(f->cfgExit)) {
-      for (std::deque<ValueRef>::iterator it = f->outs.begin();
+      for (ValueRefDeque::iterator it = f->outs.begin();
            it != f->outs.end(); ++it) {
          assert(it->get()->asLValue());
          bb->liveSet.set(it->get()->id);
@@ -689,7 +691,7 @@ RegAlloc::BuildIntervalsPass::visit(BasicBlock *bb)
    }
 
    if (bb == BasicBlock::get(func->cfg.getRoot())) {
-      for (std::deque<ValueDef>::iterator it = func->ins.begin();
+      for (ValueDefDeque::iterator it = func->ins.begin();
            it != func->ins.end(); ++it) {
          if (it->get()->reg.data.id >= 0) // add hazard for fixed regs
             it->get()->livei.extend(0, 1);
@@ -1211,7 +1213,7 @@ GCRA::buildRIG(ArrayList& insns)
 {
    std::list<RIG_Node *> values, active;
 
-   for (std::deque<ValueDef>::iterator it = func->ins.begin();
+   for (ValueDefDeque::iterator it = func->ins.begin();
         it != func->ins.end(); ++it)
       insertOrderedTail(values, getNode(it->get()->asLValue()));
 
@@ -1570,10 +1572,26 @@ GCRA::cleanup(const bool success)
       if (success) {
          lval->reg.data.id = lval->join->reg.data.id;
       } else {
-         for (Value::DefIterator d = lval->defs.begin(); d != lval->defs.end();
-              ++d)
-            lval->join->defs.remove(*d);
          lval->join = lval;
+      }
+   }
+
+   // pgr3-nx (2026-12-01): after a failed round, every value's definitions rebuilt from the instructions that are
+   // left. Coalescing copied a joined value's definitions into its representative (and into an intermediate one when
+   // joins chained), and undoing that here removed only what the joined value itself still listed. But the spill code
+   // runs first: it deletes pseudo instructions (OP_SPLIT and the like define several values), and a deleted
+   // instruction unlinks each definition from its own value's list only, so the copies in the representatives were
+   // left pointing at freed memory and the next round read them (GCRA::checkInterference: a heap use-after-free under
+   // AddressSanitizer; a null access on the Switch, Project Gotham Racing 3's game gone at a race's load, its pixel
+   // shader 96ACDB44E6073A72 spilling). The rebuild reads no old list entry. A round that succeeds is unchanged.
+   if (!success) {
+      for (ArrayList::Iterator it = func->allLValues.iterator(); !it.end(); it.next())
+         reinterpret_cast<LValue *>(it.get())->defs.clear();
+      for (ArrayList::Iterator it = func->allInsns.iterator(); !it.end(); it.next()) {
+         Instruction *insn = reinterpret_cast<Instruction *>(it.get());
+         for (int d = 0; insn->defExists(d); ++d)
+            if (LValue *v = insn->getDef(d)->asLValue())
+               v->defs.push_back(&insn->def(d));
       }
    }
 
@@ -2116,6 +2134,31 @@ RegAlloc::InsertConstraintsPass::condenseSrcs(Instruction *insn,
       size += insn->getSrc(s)->reg.size;
    if (!size)
       return;
+   // Port 2009, uam patch 41 (splatterhouse-nx, 2026-12-26): an export of the same words as an export before it in the block
+   // reads that one's registers. A translated vertex shader writes zeros to each interpolator the game leaves alone, about 17
+   // of them, and each had four registers of its own set to zero first. Off: flags2 bit 1048576.
+   // unleashed-deko3d (2026-12-30), uam patch 46: so does a texture read whose coordinates are the same words as those of a read
+   // before it in the block: a material's textures share theirs, and each read had a copy of its own. Off: flags2 bit 67108864.
+   const bool exports = insn->op == OP_EXPORT && !(nv50_ir_get_banjo_flags2() & 1048576u);
+   const bool coordinates = isTextureOp(insn->op) && a == 0 && !(nv50_ir_get_banjo_flags2() & 67108864u);
+   if ((exports || coordinates) && !insn->getPredicate() && !insn->src(0).isIndirect(0) && !insn->src(0).isIndirect(1)) {
+      for (Instruction *m : constrList) {
+         if (m->op != OP_MERGE || m->bb != insn->bb || m->getDef(0)->reg.size != size || !m->srcExists(b - a) ||
+             m->srcExists(b - a + 1))
+            continue;
+         bool same = true;
+         for (int s = a; same && s <= b; ++s)
+            same = m->getSrc(s - a) == insn->getSrc(s) && !insn->src(s).mod && !m->src(s - a).mod;
+         if (!same)
+            continue;
+         Value *extra[3];
+         insn->takeExtraSources(0, extra);
+         insn->moveSources(b + 1, a - b);
+         insn->setSrc(a, m->getDef(0));
+         insn->putExtraSources(0, extra);
+         return;
+      }
+   }
    LValue *lval = new_LValue(func, FILE_GPR);
    lval->reg.size = size;
 
@@ -2294,6 +2337,19 @@ RegAlloc::InsertConstraintsPass::texConstraintGM107(TexInstruction *tex)
 {
    int n, s;
 
+   if (tex->tex.f16) {
+      // pgr4-nx patch 1: TLD4S.F16 (GM107LegalizeSSA::handleH2Packs), its defs a register of packed halves each
+      // (components 0 1, then 2 3): the scalar form's sources, no def pairs. Patch 19: TEXS.F16 and TLDS.F16 too, 2D and
+      // RECT only (handleScalarTexGM107's sources for those; its TXF.A2D case is never F16).
+      const int srcCount = tex->srcCount(0xff);
+      tex->tex.scalar = true;
+      if (srcCount > 3)
+         condenseSrcs(tex, 2, 3);
+      if (srcCount > 2)
+         condenseSrcs(tex, 0, 1);
+      return;
+   }
+
    if (isTextureOp(tex->op))
       textureMask(tex);
 
@@ -2344,7 +2400,9 @@ RegAlloc::InsertConstraintsPass::texConstraintGM107(TexInstruction *tex)
          // level that the first arg is, not necessarily to 4. This
          // requirement has not been rigorously verified, as it has been on
          // Kepler.
-         if (n > 0 && n < 3) {
+         // unleashed-deko3d (2026-12-30), uam patch 46: it is not: NAK, Mesa's newer compiler, gives one word any register and
+         // two an even one on Maxwell. Here a read's handle alone needed four free ones. Off: flags2 bit 134217728.
+         if (n > 0 && n < 3 && (nv50_ir_get_banjo_flags2() & 134217728u)) {
             if (tex->srcExists(n + s)) // move potential predicate out of the way
                tex->moveSources(n + s, 3 - n);
             while (n < 3)

@@ -21,13 +21,13 @@ the Switch the main goal; work uninterrupted until 20:00 AEST.
 | Port folder | `D:\beautifulkatamari\katamari-nx` (git, local commits only) | next to the game, like `D:\kingdomkeflings\keflings-nx` |
 | Ryujinx data folder | `D:\New folder\ryu-data\katamari` | the port's own, as the request asks |
 | `app/assets` | a junction to `D:\beautifulkatamari\game` | the manifest reads `assets/default.xex`; no second 2.7 GB copy on a D: drive with 7-20 GB free |
-| Internal project name | `renut` (as banjo-nx) | banjo-nx's CMake, post-codegen passes and renderer glue name `renut_*` files and targets; the NRO, its title and the SD folder are katamari-nx |
+| Internal project name | `renut` (as banjo-nx) | banjo-nx's CMake, post-codegen passes and renderer glue name `renut_*` files and targets (the passes take a port's own project name too since port 186); the NRO, its title and the SD folder are katamari-nx |
 | First boot | the SDK's emulated GPU (`gpu_plugin = "xenos"`), Renut compiled out | separates CPU / kernel problems from renderer problems (peggle2-nx's order of work); Renut's hooks are at N&B's addresses and must be moved first |
 | Renut's hooks | compiled but not registered until moved (`KATAMARI_RENUT_HOOKS`, `banjo_renut_select.h`) | an N&B address is an unrelated function in this game |
 | Banjo-only sources | not built: cheats / mid-asm hooks (`hooks.cpp`), title update, DLC, `banjo_me_hooks.cpp`, XAudio natives, hand natives, hot copies, shader harvest | each is written for N&B's addresses; `src/katamari_keys.cpp` defines the keys the kept files read (off) |
 | Host shader tools | glslangValidator, SPIRV-Cross, uam copied from banjo-nx's `out/` | built from the same sources this tree carries (`tools/deko3d_build_tools.sh`) |
 | Shipped `renut.toml` | 720 lines handheld, 1080 docked (the user's choice, 2026-10-31; rc4 and rc5 shipped 720 docked by mistake, fixed in rc6), no dynamic resolution, the game's MSAA (`disable_msaa = false`), shadow scale 1x, post-processing at the game's precision, no extra frame cap | the user decides what changes the picture; the Xbox 360's own 720 lines docked, banjo-nx's 648/864 lines, dynamic resolution and MSAA off are `configs/*.toml` (`tools/make_katamari_tomls.py`) |
-| Four-core forwarder | program id `05D6EA1333487100` (banjo-nx's is `...7000`), NPDM `tools/forwarder/katamari_main.npdm` | its own id so the two NPDMs never collide; the user makes the forwarder; since rc6 off (the user: three cores): `banjo_forwarder_program_id = ""`, the package's NPDM only with `package_switch.ps1 -FourCore` |
+| Four-core forwarder | program id `05D6EA1333487100` (banjo-nx's is `...7000`), NPDM `tools/forwarder/katamari_main.npdm` | its own id so the two NPDMs never collide; the user makes the forwarder; since rc6 off (the user: three cores): `banjo_forwarder_program_id = ""`, the package's NPDM only with `package_switch.ps1 -FourCore`; four cores again since 2026-11-22 (port 252): `banjo_forwarder_program_id = "0100080021954000"`, the user's forwarder |
 | PGO + LTO | **deferred by the user** (14:55): the package is a normal `-O3` build (`app/out/switch`); PGO + LTO only for the final build, after more optimisation and the user's console tests, when the user says so | the user's message. The instrumented build (`app/out/switch-pgo-gen`, `-DBANJO_PGO=generate`) was stopped at 991 of 1044 steps and left as it is; `tools/build_switch.bat` takes `BUILD_DIR` and `CMAKE_EXTRA` for it (banjo-nx's docs/pgo-lto.md) |
 
 ## The game (2026-10-30)
@@ -113,7 +113,9 @@ and image dump, never the base game.
   hand: EndIndexedVertices is `sub_824D9CE8` (`Ring = VerticesRingEnd`, then a kick unless Flags has 0x80): on
   Renut's devices, which carry the no-hardware flag 0x80, the game's code does exactly what Renut's hook does, so it
   stays unhooked; BeginIndexedVertices `sub_824D97B8` (0.85 against N&B's `sub_8263EDA0`, called once from
-  `0x8271F7C8`) is not hooked in banjo-nx either.
+  `0x8271F7C8`) is hooked since port 2179, and DrawTessellatedVertices `sub_824DA548` (called once, from
+  `0x8271F5CC`) with it, and BeginZPass `sub_824F0610` and EndZPass `sub_824F0958` (called by `sub_8271F8F8` and
+  `sub_8271F948`, two methods of an object of the game's). No run has shown a call of the four.
 - **Tiling: XDK 2.0.5632 keeps the full public forms** (N&B's update dropped the unused arguments).
   BeginTiling is **`sub_824EFBC8`** (it stores the count at TileCount and the targets at TilingSurfaces, where the
   zones below put N&B's fields; the game calls it at `0x8271E62C`): BeginTiling(Flags r4, Count r5, pTileRects r6,
@@ -328,6 +330,12 @@ trace of the post-processing), starting with the multisampled depth resolve's fl
 render thread between its halves, as much as most targets; only the fast draw path (25) stood out (render thread
 8.6 vs 9.8 ms). **The user (16:5x): the emulator is not for performance A/Bs**, only for the picture; the A/B is the
 console's (renut_ab.toml in the package).
+
+### Which thread is which in the A/B's lines (2026-12-27, console)
+
+The drawing thread (`XT@82225E10`) calls Swap, so the lines' "main thread" is the drawing thread, not `Main XThread`,
+which has a column of its own since port 1593. Every "main thread" number of a Katamari A/B before that is the drawing
+thread's (663: -0.046 ms, 669: -0.177 ms); what a change did to `Main XThread` was only inside "all threads".
 
 ## Codegen options: the register diet (2026-10-30 evening, the user's request)
 
@@ -705,6 +713,8 @@ that (a busy moment) it still catches up as before.
   original's order: every call with `katamari_hand_transform_chain_verify` or `banjo_cpu_verify`, else the first
   2000 calls and one in 256. On the A57 the original stored each matrix (byte-swapped) and the next native loaded it
   back at once: failed store forwarding, plus fourteen vector registers written to the context per product.
+  Since port 1861 each of its four paths is a straight line of its own (`Paths`, `PathB`, `PathX`) with every matrix in registers: one
+  body for all four saved and loaded its own vector registers for a quarter of its time (`RENUT_HAND_CHAIN_STRAIGHT=OFF`: as before).
 - `sub_82265C08`: the visibility manager's box test, sub_822683D0's hot loop: the eight corners without each one's
   store, 4-byte store and reload through the stack, the loop's invariant merges once, and the next object of the
   walk (the link at +1500, read only when it is on the corners' own page) prefetched while this one is tested.
@@ -883,3 +893,80 @@ now always comes from the floor.
 
 **PGO.** `pgo/` is still 1.0.0's profile. New functions are at the end of their files, and the SDK's core has no profile. A
 function changed since then keeps none (`-Wno-coverage-mismatch`).
+
+## 1.0.2, the PGO-instrumented build (2026-11-24)
+
+The user: "could you make nro 1.0.2 id like an instrumented nro now for collecting pgo data for final pgo+lto build",
+"Make sure 4xmsaa is on by default".
+- NRO version 1.0.2 (`app/CMakeLists.txt`). In it: the H.265 / Opus / LZ4-ZXC media, the installer's VFS index, the DLC
+  read in place, and the collection screen's tile fix (`banjo_renut_tile_screen_viewports`, render/draw.cpp
+  ComputeViewportSlow). Columns 2 and 4 now draw their objects; the user checked it on the console.
+- 4x MSAA by default: `msaa_level = 4` in `app/katamari_switch.toml` (the player's file) and in
+  `app/katamari_switch_defaults.toml` (built in); the game menu's reset gives 4x when `KATAMARI_BUILTIN_CONFIG` is set.
+  The base's cvar stays 1 (port 118). A `katamari.toml` an older NRO wrote keeps its own value.
+- Instrumented build: `app/out/switch-pgo-gen`, `-DBANJO_PGO=generate -DBANJO_SWITCH_LTO=ON
+  -DBANJO_RENUT_RELEASE_SHADERS=ON`, in place, no guard forms. It reads `deko3d_glsl.bin` beside itself, as the final
+  build does. The streams name `pgo-inplace/`. Merge: `python tools/pgo_merge.py <folder> pgo-inplace --gen-build
+  app/out/switch-pgo-gen/renut.nro`. Final: `tools/build_switch_release.bat` (`app/out/switch-pgo-use`).
+- Built from an uncommitted tree: the final build must use the same sources, or the changed functions keep no profile.
+
+## 1.0.2, the final build (2026-11-24)
+
+The user: "move the final build please and put it on my sd card and make it public on github as well as the installer",
+"Katamari's own repos".
+- **Training:** one console session of the instrumented NRO (`pgo/banjo_pgo_1.stream`, 6.6 MB, fetched by ftp).
+  `tools/pgo_merge.py out/pgo102_streams pgo-inplace --gen-build app/out/switch-pgo-gen/renut.nro`: 540 `.gcda`, largest
+  arc count 648,186,976, in `pgo-inplace/`.
+- **Final:** `tools/build_switch_release.bat` (`app/out/switch-pgo-use`: PGO use, LTO, in place, release shaders). No
+  profile mismatch in the log. NRO 67,387,684 bytes, SHA-256 b63136725dfadd3f8637700e5be02b4927f2043d3fca6199283a12ac64fee89b
+  (copied to `out/final_2026-11-24/katamari-nx.nro`).
+- **The console:** on the user's card as `katamari-nx.nro` (the instrumented NRO kept beside it). From the Home screen:
+  the logos, then the H.265 opening movie at 22-36 s.
+- **Shader records** for the installer: `tools/katamari_shader_files.py` again (`out/katamari_shader_files_102.json`):
+  195 shaders, 111 in `default.xex`, 84 in 57 records of the game's files (6.4 MB to read).
+
+## 1.0.3 (2026-12-14)
+
+The user: "prepare a new release build of katamari please make sure it has the same settings as the previous release build make sure you PGO + LTO
+train it as well and increment the version", then "make sure logging is off besides crash logs", "release 1.0.3 publically".
+- **In it:** the base's ports 269 to 766: the game code of batches 1, 3 and 4, the memory predictor with Katamari's rules, the renderer's and the
+  kernel's later ports. Built from base commit 4a6dbdc5b with port 766's line.
+- **Settings:** both tomls are 1.0.2's, byte for byte. Of the 1,450 keys 1.0.2 had, two have another default
+  (`tools/cvar_default_diff.py --rev d36fd247c`): `banjo_renut_heap_walk_every` 0 (a diagnostic), and `frame_cap` "Game", which the player's toml sets
+  to "Off" and which paces nothing in a game that asks for every refresh. `log_level` "off" is built in: a session leaves no file in `logs/`.
+- **Training:** one console session of the instrumented NRO, the demos and the user's play: 9.0 MB of stream, 567 `.gcda`, largest arc count 554,075,956,
+  in `pgo-inplace/`. Instrumented without LTO, which the instrumented build does not need. Both builds were made at C:\renut-ultimate\base: a release build from
+  this profile needs its sources at that path (docs/building.md, section 4).
+- **Final:** PGO use, LTO, in place, release shaders; 73,290,020 bytes, SHA-256
+  0697961a1409644f24fdf7296aee73c0ecc27fdeb28b5d833c499537f0669739. `tools/pgo_profile_check.py`: no function of the draw path without its profile.
+  Its first link found port 766's fault.
+- **For the installer:** `tools/renut_release_shaders.py` again (the shader table's offsets had changed), `tools/katamari_shader_files.py` (195 shaders, 57
+  records), and the pipeline list of the console after that session (list version 9; 1.0.2's, version 7, is not read): 351 stage variants of 58 shaders.
+- **Traps:** `CMAKE_EXTRA` reaches only a new build folder: an instrumented folder kept an older profile folder's name, and the first merge added the session to
+  an older profile there. Look at the folder's CMakeCache.txt, and merge into an empty folder.
+
+## 1.0.4 (2026-12-29)
+
+The user: "let's prepare the next offical release of beautiful katamari up the version by 0.0.1 prepare an instrumented .nro make sure all
+logging off besides crash logging and set default MSAA to 0x and default AA for both handheld and docked to CMAA2 please".
+- **In it:** the base's ports 767 to 2080, on the generated tree regen_s27.
+- **Settings, against 1.0.3:** `msaa_level` 1 (it was 4) in both tomls, `renut_aa_handheld` and `renut_aa_docked` "CMAA2" in the built-in ones; the
+  menu's reset gives the same. Of the 2,021 keys 1.0.3 had, three have another default (`tools/cvar_default_diff.py --rev 1d9bebf81`): `banjo_show_fps`
+  false (the built-in settings said so before), `thread_alertable_slice_ms` 50, and a code generator's flag. `log_level` "off" is built in.
+- **A player who comes from 1.0.3** has a `katamari.toml` with `msaa_level = 4` in it, which the game wrote at its first start: 4x MSAA stays there, with
+  CMAA2 in SMAA's place. Only a new file, or the menu, turns MSAA off.
+- **CMAA2 over the whole picture** (the user, after a level of the instrumented build: "the prince in the corner during levels and the item pickup in corner
+  during levels and the menus when selecting save file don't have AA fix that please"): port 2081, `renut_aa_whole_picture`, on in the built-in settings.
+  The Prince, the thing picked up and the King are drawn after the depth of field's copy, which CMAA2 followed; a menu has no such copy. With 4x MSAA
+  in 1.0.3 they had MSAA's edges. Checked with before/after pictures of the same frames (attract levels, the save files' menu, the hub).
+- **Training:** both builds from the same source folder, the profile in an empty folder of its own; the instrumented one without LTO.
+  The user played it on 2026-12-29: 6.5 MB of stream, 587 `.gcda`, largest arc count 388,940,839. `tools/bulk_shard_map.py <profile folder>` by hand after
+  the merge (`pgo_merge.py` runs it only for a folder named `pgo-inplace`): 1,469 of 1,469 copies in their shard.
+- **Final:** PGO use, LTO, in place, release shaders, with port 2081 made after the training; 49,488,164 bytes, SHA-256
+  dc5f4ece1accc08022f1569a53f29117658a8355fb0aa0245ddcb14c96de0e07. Of draw.cpp's 1,452 functions one has no counts (the hook port 2081 changed).
+- **For the installer:** the page's passes, translator and uam had to be the base's of today (the template was behind: ports 1100 to 2011). The pipeline
+  list is the console's after the training, each pipeline with one sample (the default now) and those met with four; 2x and 8x are left out.
+  `test/full_node.mjs` on the game: 195 shaders, 123 as the native chain makes them byte for byte and 72 but for the numbers in variable names (another
+  DXC); 563 variants; the final NRO in Ryujinx with these files compiles 4 shaders in 100 s. `test/check_zip.py`: 1,392 game files right.
+- **The profile** is in `pgo-inplace/` (587 `.gcda`); a build from it needs `tools/bulk_shard_map.py pgo-inplace` before the copies are written, and its
+  sources at the path of the training (docs/building.md, section 4).

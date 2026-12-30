@@ -98,6 +98,8 @@
 //     if (thresholdMet) { /* indirect call via vtable */ } else YieldAndCheckThreshold();
 //   }
 #include "renut_pch.h"  // fable2-nx: the generated project is "renut" (the base keeps its name)
+#include "../guest_calls.h"  // sync 76053388: the game's functions are called with the context in x27
+#include "../global_lock_count.h"  // sync 76053388: ppc_global_lock_count_ (the base defines it only with REX_MSR_GLOBAL_LOCK)
 
 #include <atomic>
 #include <chrono>
@@ -138,36 +140,36 @@ void play_loop_report() {
 }
 }  // namespace
 
-extern "C" void CallActivePlayerMethod_821A11E8(PPCContext& ctx, uint8_t* base);
-extern "C" void ConstructRefCounted_8222CF18(PPCContext& ctx, uint8_t* base);
-extern "C" void DispatchFrameCallback_821A6010(PPCContext& ctx, uint8_t* base);
-extern "C" void DispatchOsNotifications_82185080(PPCContext& ctx, uint8_t* base);
-extern "C" void InitializeGameEntity_8233CAC8(PPCContext& ctx, uint8_t* base);
-extern "C" void LazyInitSubsystemA_8217FD08(PPCContext& ctx, uint8_t* base);
-extern "C" void LazyInitSubsystemB_822C6C60(PPCContext& ctx, uint8_t* base);
-extern "C" void PollAndProcessOsNotifications_8229A9D8(PPCContext& ctx, uint8_t* base);
-extern "C" void ProcessGameStateUpdate_821C9008(PPCContext& ctx, uint8_t* base);
-extern "C" void ProcessGrowBitArray_821EC668(PPCContext& ctx, uint8_t* base);
-extern "C" void QueryActivePlayerMethod_821EC8A0(PPCContext& ctx, uint8_t* base);
-extern "C" void RegisterFrameCallback_821DCF10(PPCContext& ctx, uint8_t* base);
-extern "C" void Release_RefCounted_821C67D8(PPCContext& ctx, uint8_t* base);
-extern "C" void ResolveSubsystemReference_821F8760(PPCContext& ctx, uint8_t* base);
-extern "C" void Yield_82CBD098(PPCContext& ctx, uint8_t* base);
-extern "C" void __imp__RtlEnterCriticalSection(PPCContext& ctx, uint8_t* base);
-extern "C" void __imp__RtlLeaveCriticalSection(PPCContext& ctx, uint8_t* base);
-extern "C" void __restfpr_21(PPCContext& ctx, uint8_t* base);
-extern "C" void __restgprlr_14(PPCContext& ctx, uint8_t* base);
-extern "C" void __savefpr_21(PPCContext& ctx, uint8_t* base);
-extern "C" void __savegprlr_14(PPCContext& ctx, uint8_t* base);
-extern "C" void sub_82198860(PPCContext& ctx, uint8_t* base);
-extern "C" void sub_821EE858(PPCContext& ctx, uint8_t* base);
-extern "C" void sub_82278C90(PPCContext& ctx, uint8_t* base);
-extern "C" void sub_822A9B20(PPCContext& ctx, uint8_t* base);
-extern "C" void sub_822C1FB8(PPCContext& ctx, uint8_t* base);
-extern "C" void sub_822C93C0(PPCContext& ctx, uint8_t* base);
-extern "C" void sub_8235D728(PPCContext& ctx, uint8_t* base);
-extern "C" void sub_8236CC28(PPCContext& ctx, uint8_t* base);
-extern "C" void sub_8243A2C8(PPCContext& ctx, uint8_t* base);
+REX_EXTERN(CallActivePlayerMethod_821A11E8);
+REX_EXTERN(ConstructRefCounted_8222CF18);
+REX_EXTERN(DispatchFrameCallback_821A6010);
+REX_EXTERN(DispatchOsNotifications_82185080);
+REX_EXTERN(InitializeGameEntity_8233CAC8);
+REX_EXTERN(LazyInitSubsystemA_8217FD08);
+REX_EXTERN(LazyInitSubsystemB_822C6C60);
+REX_EXTERN(PollAndProcessOsNotifications_8229A9D8);
+REX_EXTERN(ProcessGameStateUpdate_821C9008);
+REX_EXTERN(ProcessGrowBitArray_821EC668);
+REX_EXTERN(QueryActivePlayerMethod_821EC8A0);
+REX_EXTERN(RegisterFrameCallback_821DCF10);
+REX_EXTERN(Release_RefCounted_821C67D8);
+REX_EXTERN(ResolveSubsystemReference_821F8760);
+REX_EXTERN(Yield_82CBD098);
+REX_EXTERN(__imp__RtlEnterCriticalSection);
+REX_EXTERN(__imp__RtlLeaveCriticalSection);
+REX_EXTERN(__restfpr_21);
+REX_EXTERN(__restgprlr_14);
+REX_EXTERN(__savefpr_21);
+REX_EXTERN(__savegprlr_14);
+REX_EXTERN(sub_82198860);
+REX_EXTERN(sub_821EE858);
+REX_EXTERN(sub_82278C90);
+REX_EXTERN(sub_822A9B20);
+REX_EXTERN(sub_822C1FB8);
+REX_EXTERN(sub_822C93C0);
+REX_EXTERN(sub_8235D728);
+REX_EXTERN(sub_8236CC28);
+REX_EXTERN(sub_8243A2C8);
 
 // Non-volatile equivalents of the pch's REX_LOAD_*/REX_STORE_* macros
 // (identical address math, bswap, and byte order; no volatile).

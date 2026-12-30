@@ -44,9 +44,10 @@
 //    across the guest calls; r5/f1 are restored from them before the final vcall.)
 
 #include "renut_pch.h"  // fable2-nx: the generated project is "renut" (the base keeps its name)
+#include "../guest_calls.h"  // sync 76053388: the game's functions are called with the context in x27
 
-extern "C" void __restgprlr_29(PPCContext& ctx, uint8_t* base);
-extern "C" void __savegprlr_29(PPCContext& ctx, uint8_t* base);
+REX_EXTERN(__restgprlr_29);
+REX_EXTERN(__savegprlr_29);
 
 namespace {
 

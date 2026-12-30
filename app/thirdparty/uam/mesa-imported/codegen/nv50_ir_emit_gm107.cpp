@@ -23,6 +23,10 @@
  */
 
 #include "codegen/nv50_ir_target_gm107.h"
+#include <algorithm>  // uam patch 45
+#include <vector>
+
+extern "C" unsigned nv50_ir_get_banjo_flags();  // banjo-nx (nv50_ir_peephole.cpp); dmc_devil-nx: flag 1048576 below
 
 //#define GM107_DEBUG_SCHED_DATA
 
@@ -211,6 +215,7 @@ private:
    void emitMEMBAR();
 
    void emitVOTE();
+   void emitH2(); // pgr4-nx patch 1
 
    void emitSUTarget();
    void emitSUHandle(const int s);
@@ -472,7 +477,9 @@ CodeEmitterGM107::emitNEG2(int pos, const ValueRef &a, const ValueRef &b)
 void
 CodeEmitterGM107::emitFMZ(int pos, int len)
 {
-   emitField(pos, len, insn->dnz << 1 | insn->ftz);
+   // Base port 612 (uam patch 14): FMZ (2) when dnz, else FTZ (1): both set was 3, no mode of the field (FMZ flushes
+   // denormals too). A one-bit field (FADD, F2F, FMNMX) has FTZ only.
+   emitField(pos, len, len >= 2 && insn->dnz ? 2 : (insn->dnz << 1 | insn->ftz));
 }
 
 void
@@ -2937,18 +2944,18 @@ CodeEmitterGM107::emitTEXS()
    switch (insn->op) {
    case OP_TEX:
    case OP_TXL:
-      emitInsn (0xd8000000);
+      emitInsn (insn->tex.f16 ? 0xd0000000 : 0xd8000000);  // patch 19: TEXS.F16, bit 59 clear
       emitField(0x35, 4, getTEXSTarget(insn));
       emitField(0x32, 3, getTEXSMask(insn->tex.mask));
       break;
    case OP_TXF:
-      emitInsn (0xda000000);
+      emitInsn (insn->tex.f16 ? 0xd2000000 : 0xda000000);  // patch 19: TLDS.F16, bit 59 clear
       emitField(0x35, 4, getTLDSTarget(insn));
       emitField(0x32, 3, getTEXSMask(insn->tex.mask));
       break;
    case OP_TXG:
       assert(insn->tex.useOffsets != 4);
-      emitInsn (0xdf000000);
+      emitInsn (insn->tex.f16 ? 0xdf800000 : 0xdf000000);  // pgr4-nx patch 1: F16 (bit 55)
       emitField(0x34, 2, insn->tex.gatherComp);
       emitField(0x33, 1, insn->tex.useOffsets == 1);
       emitField(0x32, 1, insn->tex.target.isShadow());
@@ -3215,6 +3222,70 @@ CodeEmitterGM107::emitMEMBAR()
 {
    emitInsn (0xef980000);
    emitField(0x08, 2, insn->subOp >> 2);
+}
+
+// pgr4-nx patch 1 (packed half precision): OP_H2 as the register forms of HADD2 (0x5d10), HMUL2 (0x5d08), HFMA2
+// (0x5d00) and HSET2 (0x5d18). Fields from Ryujinx's decoder: A 8, B 20, C 39 (HFMA2); A swizzle 47, B 28,
+// C 35 (HFMA2); output format 49 (F16 packed / F32); sat 32. HADD2/HSET2: neg A 43, abs A 44, neg B 31, abs B 30,
+// ftz 39 (HADD2) or 50 (HSET2). HMUL2/HFMA2: one negate at 31 (of B: the product), HMUL2 abs A 44 and abs B 30,
+// HFMA2 neg C 30; FMZ mode at 39 (HMUL2) or 37 (HFMA2). HSET2: compare 35, boolean op 45 (AND), predicate 39
+// (PT), 1.0 instead of a mask 49.
+void
+CodeEmitterGM107::emitH2()
+{
+   const unsigned s = insn->subOp;
+   const unsigned fmz = insn->dnz ? 2 : (insn->ftz ? 1 : 0);
+   const unsigned neg_product = NV50_IR_SUBOP_H2_NEGA(s) ^ NV50_IR_SUBOP_H2_NEGB(s);
+
+   switch (NV50_IR_SUBOP_H2_KIND(s)) {
+   case 0: // HADD2
+      emitInsn (0x5d100000);
+      emitField(0x31, 2, NV50_IR_SUBOP_H2_OUTF(s));
+      emitField(0x2c, 1, NV50_IR_SUBOP_H2_ABSA(s));
+      emitField(0x2b, 1, NV50_IR_SUBOP_H2_NEGA(s));
+      emitField(0x27, 1, insn->ftz);
+      emitField(0x20, 1, insn->saturate);
+      emitField(0x1f, 1, NV50_IR_SUBOP_H2_NEGB(s));
+      emitField(0x1e, 1, NV50_IR_SUBOP_H2_ABSB(s));
+      break;
+   case 1: // HMUL2
+      emitInsn (0x5d080000);
+      emitField(0x31, 2, NV50_IR_SUBOP_H2_OUTF(s));
+      emitField(0x2c, 1, NV50_IR_SUBOP_H2_ABSA(s));
+      emitField(0x27, 2, fmz);
+      emitField(0x20, 1, insn->saturate);
+      emitField(0x1f, 1, neg_product);
+      emitField(0x1e, 1, NV50_IR_SUBOP_H2_ABSB(s));
+      break;
+   case 2: // HFMA2
+      emitInsn (0x5d000000);
+      emitField(0x31, 2, NV50_IR_SUBOP_H2_OUTF(s));
+      emitGPR  (0x27, insn->src(2));
+      emitField(0x25, 2, fmz);
+      emitField(0x23, 2, NV50_IR_SUBOP_H2_SWZC(s));
+      emitField(0x20, 1, insn->saturate);
+      emitField(0x1f, 1, neg_product);
+      emitField(0x1e, 1, NV50_IR_SUBOP_H2_NEGC(s));
+      break;
+   default: // HSET2
+      emitInsn (0x5d180000);
+      emitField(0x32, 1, insn->ftz);
+      emitField(0x31, 1, NV50_IR_SUBOP_H2_OUTF(s));
+      emitField(0x2d, 2, 0);   // AND
+      emitField(0x2c, 1, NV50_IR_SUBOP_H2_ABSA(s));
+      emitField(0x2b, 1, NV50_IR_SUBOP_H2_NEGA(s));
+      emitField(0x2a, 1, 0);
+      emitField(0x27, 3, 7);   // PT
+      emitField(0x23, 4, NV50_IR_SUBOP_H2_CMP(s));
+      emitField(0x1f, 1, NV50_IR_SUBOP_H2_NEGB(s));
+      emitField(0x1e, 1, NV50_IR_SUBOP_H2_ABSB(s));
+      break;
+   }
+   emitField(0x2f, 2, NV50_IR_SUBOP_H2_SWZA(s));
+   emitField(0x1c, 2, NV50_IR_SUBOP_H2_SWZB(s));
+   emitGPR  (0x14, insn->src(1));
+   emitGPR  (0x08, insn->src(0));
+   emitGPR  (0x00, insn->def(0));
 }
 
 void
@@ -3744,6 +3815,9 @@ CodeEmitterGM107::emitInstruction(Instruction *i)
    case OP_VOTE:
       emitVOTE();
       break;
+   case OP_H2: // pgr4-nx patch 1
+      emitH2();
+      break;
    case OP_SUSTB:
    case OP_SUSTP:
       emitSUSTx();
@@ -3889,6 +3963,7 @@ private:
 
    void commitInsn(const Instruction *, int);
    int calcDelay(const Instruction *, int) const;
+   int calcDelayInto(BasicBlock *, int, int) const;  // port 1208
    void setDelay(Instruction *, int, const Instruction *);
    void recordWr(const Value *, int, int);
    void checkRd(const Value *, int, int&) const;
@@ -3924,6 +3999,7 @@ private:
    };
 
    bool insertBarriers(BasicBlock *);
+   bool giveBarriers(BasicBlock *, class BarrierHandOut *, bool);  // uam patch 45
 
    bool doesInsnWriteTo(const Instruction *insn, const Value *val) const;
    Instruction *findFirstUse(const Instruction *) const;
@@ -4123,6 +4199,32 @@ SchedDataCalculatorGM107::commitInsn(const Instruction *insn, int cycle)
 #endif
 }
 
+// Port 1208 (found with fh1-nx's hazard checker, tools/uam_hazards.py, 2026-12-26; Mesa's bug): the clocks a block's last
+// instruction must wait for what runs first after an EMPTY block. An empty block has no first instruction to ask, and Mesa
+// took the latency of the last instruction, 6 for an ISETP: the predicate it sets needs 13. An `if` whose code went away in
+// a flattened chain (an inner switch, a condition folded into the next one) then let `set or .. %p0` read the predicate from
+// before. So the empty block's own successors are asked; past 8 of them, or going back, everything is waited for.
+// (nv50_ir_set_banjo_flags2 bit 2048: Mesa's rule alone.)
+extern "C" unsigned nv50_ir_get_banjo_flags2();
+// Port 2187 (2026-12-30): what no instruction of its block waits for goes on barrier 5, unless the second word's bit 268435456 is set (the first
+// word's 1048576, which asked for it before, still does).
+static bool sharedBarrier() { return (nv50_ir_get_banjo_flags() & 1048576u) || !(nv50_ir_get_banjo_flags2() & 268435456u); }
+
+int
+SchedDataCalculatorGM107::calcDelayInto(BasicBlock *out, int cycle, int depth) const
+{
+   if (const Instruction *next = out->getEntry())
+      return calcDelay(next, cycle);
+   int delay = 0;
+   for (Graph::EdgeIterator ei = out->cfg.outgoing(); !ei.end(); ei.next()) {
+      if (ei.getType() == Graph::Edge::BACK || depth <= 0)
+         delay = MAX2(delay, score->getLatest() - cycle);
+      else
+         delay = MAX2(delay, calcDelayInto(BasicBlock::get(ei.getNode()), cycle, depth - 1));
+   }
+   return delay;  // (setDelay clamps it to 15: more than any fixed latency)
+}
+
 #define GM107_MIN_ISSUE_DELAY 0x1
 #define GM107_MAX_ISSUE_DELAY 0xf
 
@@ -4181,7 +4283,10 @@ SchedDataCalculatorGM107::setDelay(Instruction *insn, int delay,
    // wwhd patch 7: no dual issue. On the console a dual-issued pair in the lit (sunlight) terms of the game's
    // shaders made whole 32-thread fragment warps (4x8-pixel screen blocks) flicker with wrong lighting;
    // gfx/gl's Mesa 20.1 never dual-issues. See runtime/third_party/uam/PATCHES.md.
-   static const bool kDualIssue = false;
+   // pgr3-nx (2026-12-15): the PC tool's UAM_DUAL_ISSUE for measuring it (bit 0 on, 1 no operand reuse around a pair, 2 no
+   // yield flag, 3-7 no pair whose second is SMEM, GMEM, SFU, FLOW or unclassified): unset everywhere else.
+   static const unsigned dualTest = uam_test_env("UAM_DUAL_ISSUE") ? strtoul(uam_test_env("UAM_DUAL_ISSUE"), NULL, 0) : 0u;
+   const bool kDualIssue = (dualTest & 1) && !(next && ((dualTest >> (2 + targ->dualIssueClassOf(next))) & 1));
    if (!kDualIssue || lastDualIssued || !next || delay > 1 || !targ->canDualIssue(insn, next)) {
       delay = CLAMP(delay, GM107_MIN_ISSUE_DELAY, GM107_MAX_ISSUE_DELAY);
       lastDualIssued = false;
@@ -4191,7 +4296,7 @@ SchedDataCalculatorGM107::setDelay(Instruction *insn, int delay,
    }
 
    emitStall(insn, delay);
-   if (lastDualIssued)
+   if (lastDualIssued && !(dualTest & 4))
       emitYield(insn);
 }
 
@@ -4358,9 +4463,100 @@ SchedDataCalculatorGM107::findFirstDef(const Instruction *bari) const
 //
 // The main idea is to avoid WaR and RaW hazards by emitting read/write
 // dependency barriers using the control codes.
+// Uam patch 45 (Unleashed Recompiled, 2026-12-30; the second flags word's bit 33554432, OFF): which of the six each one gets. A
+// scoreboard counts: whoever waits for it waits for all that is out on it. With more than six at once, or some that nobody in the
+// block waits for, it matters who shares: a fetch behind another costs that one nothing if its own first use comes sooner. From the
+// choice above each one is moved to the barrier that makes the block shorter, with fetches of 200 and of 500 clocks (the console's hub
+// fits any latency between), until nothing helps. Every first use still waits for its own one, so only the waiting changes.
+class BarrierHandOut
+{
+public:
+   struct Op { int at, use, bar, latency; };  // places in the block; use: INT_MAX if nobody waits; latency 0: a fetch
+   std::vector<Op> ops;                       // in the order they are issued
+
+   bool run()  // whether one was moved
+   {
+      const int n = int(ops.size());
+      if (n < 2 || n > 200)
+         return false;
+      for (int k = 0; k < n; ++k) {
+         events.push_back({ ops[k].at, 1, k });
+         if (ops[k].use != INT_MAX)
+            events.push_back({ ops[k].use, 0, k });
+      }
+      std::sort(events.begin(), events.end(), [](const Event &a, const Event &b) {
+         return a.place != b.place ? a.place < b.place : a.set != b.set ? a.set < b.set : a.op < b.op;
+      });
+      int best = clocks(200) + clocks(500);
+      const int first = best;
+      for (int round = 0; round < 4; ++round) {
+         const int before = best;
+         for (Op &op : ops) {
+            int bar = op.bar;
+            for (int b = 0; b < 6; ++b) {
+               op.bar = b;
+               const int now = b == bar ? best : clocks(200) + clocks(500);
+               if (now < best) {
+                  best = now;
+                  bar = b;
+               }
+            }
+            op.bar = bar;
+         }
+         if (best == before)
+            break;
+      }
+      return best < first;
+   }
+
+private:
+   struct Event { int place, set, op; };
+   std::vector<Event> events;
+
+   int clocks(int fetch) const  // of one warp through the block, an instruction taking two
+   {
+      int waited = 0, ready[6] = {};
+      for (const Event &e : events) {
+         const Op &op = ops[e.op];
+         const int now = e.place * 2 + waited;
+         if (e.set)
+            ready[op.bar] = MAX2(ready[op.bar], now + (op.latency ? op.latency : fetch));
+         else
+            waited += MAX2(0, ready[op.bar] - now);
+      }
+      return waited;
+   }
+};
+
 bool
 SchedDataCalculatorGM107::insertBarriers(BasicBlock *bb)
 {
+   if (nv50_ir_get_banjo_flags2() & 33554432u)
+      return giveBarriers(bb, NULL, false);
+   BarrierHandOut handOut;
+   giveBarriers(bb, &handOut, false);
+   if (!handOut.run())
+      return true;
+   for (Instruction *i = bb->getEntry(); i; i = i->next)
+      i->sched = 0x7e0;  // as visit() set it
+   return giveBarriers(bb, &handOut, true);
+}
+
+// plan: what is given is noted there (take: false), or it says what to give (true).
+bool
+SchedDataCalculatorGM107::giveBarriers(BasicBlock *bb, BarrierHandOut *plan, bool take)
+{
+   size_t given = 0;
+   const int start = bb->getEntry() ? bb->getEntry()->serial : 0;
+   const auto noted = [&](const Instruction *i, const Instruction *use, int bar, bool write) {
+      if (!plan)
+         return bar;
+      if (take)
+         return plan->ops[given++].bar;
+      const int latency = !write ? 8 : isTextureOp(i->op) ? 0 : i->op == OP_LOAD ? 100 : i->op == OP_LINTERP || i->op == OP_PINTERP ? 16 : 14;
+      plan->ops.push_back({ i->serial - start, use ? use->serial - start : INT_MAX, bar, latency });
+      return bar;
+   };
    std::list<LiveBarUse> live_uses;
    std::list<LiveBarDef> live_defs;
    Instruction *insn, *next;
@@ -4410,9 +4606,14 @@ SchedDataCalculatorGM107::insertBarriers(BasicBlock *bb)
          usei = findFirstUse(insn);
 
          // Allocate and emit a new barrier.
-         bar_id = bars.findFreeRange(1);
+         // dmc_devil-nx (e3cbf45e, its #38, sharedBarrier): a write with no reader in this block shares barrier 5
+         // (the fallback below: a Maxwell scoreboard counts every write on it), which the next block's entry waits on
+         // anyway (visit: all six), so 0-4 stay free for the waits inside the block. Waiting on a shared barrier only
+         // waits longer: the same results. Without the flag: the first free one, as before.
+         bar_id = (!usei && sharedBarrier()) ? 5 : bars.findFreeRange(1);
          if (bar_id == -1)
             bar_id = 5;
+         bar_id = noted(insn, usei, bar_id, true);  // uam patch 45
          bars.set(bar_id);
          emitWrDepBar(insn, bar_id);
          if (usei)
@@ -4429,9 +4630,11 @@ SchedDataCalculatorGM107::insertBarriers(BasicBlock *bb)
             continue;
 
          // Allocate and emit a new barrier.
-         bar_id = bars.findFreeRange(1);
+         // dmc_devil-nx (sharedBarrier): a read with no overwrite in this block, likewise on barrier 5.
+         bar_id = (!defi && sharedBarrier()) ? 5 : bars.findFreeRange(1);
          if (bar_id == -1)
             bar_id = 5;
+         bar_id = noted(insn, defi, bar_id, false);
          bars.set(bar_id);
          emitRdDepBar(insn, bar_id);
          if (defi)
@@ -4573,6 +4776,8 @@ SchedDataCalculatorGM107::visit(BasicBlock *bb)
             // stall counts needed by the instruction because we don't know the
             // next instruction.
             bbDelay = MAX2(bbDelay, targ->getLatency(insn));
+            if (!(nv50_ir_get_banjo_flags2() & 2048u))  // port 1208: and what the blocks after it need
+               bbDelay = MAX2(bbDelay, calcDelayInto(out, cycle, 8));
          }
       } else {
          // Wait until all dependencies are satisfied.
@@ -4595,6 +4800,21 @@ SchedDataCalculatorGM107::visit(BasicBlock *bb)
    next = (i >= func->bbCount - 1) ? NULL : func->bbArray[i + 1]->getEntry();
    setDelay(insn, bbDelay, next);
    cycle += getStall(insn);
+
+   {  // pgr3-nx (the PC tool's UAM_DUAL_ISSUE, bit 1): no operand kept for reuse by or across a pair
+      static const unsigned dualTest = uam_test_env("UAM_DUAL_ISSUE") ? strtoul(uam_test_env("UAM_DUAL_ISSUE"), NULL, 0) : 0u;
+      if (dualTest & 2) {
+         for (Instruction *p = bb->getEntry(); p; p = p->next) {
+            if (getStall(p) != 0)
+               continue;
+            p->sched &= ~(0xfu << 17);
+            if (p->next)
+               p->next->sched &= ~(0xfu << 17);
+            if (p->prev)
+               p->prev->sched &= ~(0xfu << 17);
+         }
+      }
+   }
 
    score->rebase(cycle); // common base for initializing out blocks' scores
    return true;

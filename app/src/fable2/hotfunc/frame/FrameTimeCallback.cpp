@@ -23,6 +23,7 @@
 // sites: 82B9C7F8, 8227F0B0, 821B9AD0, 82BA6F08, 82286D00; never run so far, a test). Each callback's first insertion
 // is logged.
 #include "renut_pch.h"  // fable2-nx: the generated project is "renut" (the base keeps its name)
+#include "../guest_calls.h"  // sync 76053388: the game's functions are called with the context in x27
 
 #include <atomic>
 #include <cstdint>
@@ -58,8 +59,8 @@ void RunReadyCallbacks();
 void FlushDeferredVertices(uint32_t device_va);  // gpu/backend/queued.h
 }  // namespace renut::gpu
 
-extern "C" void __imp__ProcessAndProcessAndProcess952_821F5F20(PPCContext& __restrict ctx, uint8_t* base);
-extern "C" void ProcessAndProcessAndProcess1267_82B89A78(PPCContext& __restrict ctx, uint8_t* base);
+REX_EXTERN(__imp__ProcessAndProcessAndProcess952_821F5F20);
+REX_EXTERN(ProcessAndProcessAndProcess1267_82B89A78);
 
 namespace {
 constexpr uint32_t kFrameTimeCallback = 0x82B89A78u;

@@ -1,0 +1,467 @@
+# pgr3-nx 78d842ad
+diff --git a/app/src/renut_engine/gpu/d3d/hooks/draw.cpp b/app/src/renut_engine/gpu/d3d/hooks/draw.cpp
+index 241ce08a..23955811 100644
+--- a/app/src/renut_engine/gpu/d3d/hooks/draw.cpp
++++ b/app/src/renut_engine/gpu/d3d/hooks/draw.cpp
+@@ -34,6 +34,7 @@
+ #include "renut_engine/gpu/d3d/d3d.h"
+ #include "renut_engine/gpu/d3d/d3d_native.h"
+ #include "renut_engine/gpu/d3d/d3d_native_setters.h"  // port 1409: RENUT_QUICK_HOOK
++#include "renut_engine/gpu/d3d/hooks/pgr3_bindings.h"  // pgr3-nx perf slice 5 (2026-12-29)
+ #include "renut_engine/gpu/d3d/code_ahead.h"  // port 1720
+ #include "renut_engine/gpu/render/draw.h"
+ #include "renut_engine/gpu/guest/guest_memory.h"
+@@ -483,8 +484,10 @@ void D3DDevice_Resolve_hook(u32 device, u32 flags, u32 rect_va, u32 dest_texture
+ void Rr6EndVertices(u32 /*device*/) {}
+ 
+ // rr6-nx: the setters that keep a binding on Renut's own objects in this XDK (zuma-nx's reading of sub_82124A50).
+-u32 g_rr6_vs = 0, g_rr6_ps = 0;
+-void Rr6SetVertexShader(u32 device, u32 shader) {
++// pgr3-nx perf slice 5 (2026-12-29): the slots in one block with the setters' short way (d3d/hooks/pgr3_bindings.h; P3_QUICK_HOOK
++// below), which keeps the same ones: these functions are what it leaves.
++u32 &g_rr6_vs = native::p3::g_bound.vertex_shader, &g_rr6_ps = native::p3::g_bound.pixel_shader;
++[[gnu::noinline]] void Rr6SetVertexShader(u32 device, u32 shader) {
+   u32 old = 0;
+   if (shader != g_rr6_vs) {
+     native::Rr6Bind(shader);
+@@ -494,7 +497,7 @@ void Rr6SetVertexShader(u32 device, u32 shader) {
+   native::SetVertexShader(native::DeviceAt(device), shader);
+   native::Rr6Unbind(old);  // after the setter, as in state.cpp's Rr6Rebind
+ }
+-void Rr6SetPixelShader(u32 device, u32 shader) {
++[[gnu::noinline]] void Rr6SetPixelShader(u32 device, u32 shader) {
+   u32 old = 0;
+   if (shader != g_rr6_ps) {
+     native::Rr6Bind(shader);
+@@ -980,6 +983,12 @@ BANJO_RENUT_UNHOOKED_HOOK_SHARED(unlinked_82237D80, D3DDevice_EndExport_hook);
+ // buffers its CreateDevice made from gw's presentation parameters.
+ BANJO_RENUT_HOOK(sub_82032CF8, D3DDevice_Present_hook);  // D3DDevice_Present  // pgr3-nx gw: gw.xex only
+ BANJO_RENUT_UNHOOKED_HOOK(unlinked_8225A008, D3DDevice_Present_hook);  // D3DDevice_Present  // rr6-nx: Zuma pair of sub_821221C0; 1 site; Katamari 824E9428  // pgr3-nx: not linked in this game (RR6 sub_8225A008)
++// pgr3-nx perf slice 5 (2026-12-29): this game's shader setters, which keep a reference on the shader, the short way for the drawing
++// device (d3d/hooks/pgr3_bindings.h; pgr3_bind_short_way, A/B 3500).
++namespace banjo::renut_gpu {
++P3_QUICK_HOOK(Rr6SetVertexShader, return ::renut::gpu::native::p3::SetVertexShader(d, ctx.r4.u32);)
++P3_QUICK_HOOK(Rr6SetPixelShader, return ::renut::gpu::native::p3::SetPixelShader(d, ctx.r4.u32);)
++}  // namespace banjo::renut_gpu
+ BANJO_RENUT_HOOK(sub_823CA578, Rr6SetVertexShader);  // D3DDevice_SetVertexShader  // rr6-nx: Zuma pair of sub_82124A50; 58 sites; keeps a reference; Katamari 824D4930  // pgr3-nx: RR6 sub_8224EC38 (addrmask)
+ BANJO_RENUT_HOOK(sub_82033860, Rr6SetVertexShader);  // pgr3-nx gw: gw.xex's twin of sub_823CA578
+ BANJO_RENUT_HOOK(sub_823CA208, Rr6SetPixelShader);  // D3DDevice_SetPixelShader  // rr6-nx: Zuma pair of sub_821246E0; 58 sites; Katamari 824D4630  // pgr3-nx: RR6 sub_8224E8C8 (struct)
+diff --git a/app/src/renut_engine/gpu/d3d/hooks/resource.cpp b/app/src/renut_engine/gpu/d3d/hooks/resource.cpp
+index 37407485..2b6a25ee 100644
+--- a/app/src/renut_engine/gpu/d3d/hooks/resource.cpp
++++ b/app/src/renut_engine/gpu/d3d/hooks/resource.cpp
+@@ -59,6 +59,7 @@
+ #include "renut_engine/gpu/guest/resources.h"
+ #include "renut_engine/gpu/render/surfaces.h"
+ #include "renut_engine/gpu/render/textures.h"
++#include "renut_engine/gpu/d3d/hooks/pgr3_bindings.h"  // pgr3-nx perf slice 5 (2026-12-29)
+ #include "renut_engine/gpu/render/resolved_va_table.h"  // port 618: GuestPixelWord
+ #include "renut_engine/gpu/backend/video.h"
+ #include "renut_engine/gpu/host30_ab.h"  // renut-ultimate (2026-12-18): group A/B targets 695-699
+@@ -1785,9 +1786,37 @@ u32 Rr6TypeFromRenut(u32 type) {
+   }
+ }
+ 
++// pgr3-nx perf slice 5 (2026-12-29): the setters' short way for the game's own objects (d3d/hooks/pgr3_bindings.h). Read once; the
++// shadows' kept words follow the key alone (Rr6ShadowTextureOf), not its A/B half: the general way's copies have to take a kept entry
++// away whenever there may be one.
++REXCVAR_DEFINE_BOOL(pgr3_bind_short_way, true, "PGR3",
++                    "The setters of textures, vertex and index buffers, declarations and shaders bind the game's own objects in one go in "
++                    "the hook, on the drawing device: a texture's shadow kept beside its address with the words it holds (no map, no lock, "
++                    "no copy while the game's header is the same), the bind count a plain store of the drawing thread, the device's words "
++                    "compared and marked in place. false: the general functions (Rr6Set*). In-run A/B 3500")
++    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
++REXCVAR_DEFINE_BOOL(pgr3_bind_ask_ahead, true, "PGR3",
++                    "With pgr3_bind_short_way: each setter call that reads a game's header steps along the last frame's list of them "
++                    "(the setters' header list) and asks for the header the call after the next will read, and its kept shadow entry. "
++                    "Hints only. false: no list. In-run A/B 3501")
++    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
++REXCVAR_DEFINE_BOOL(pgr3_bind_short_way_verify, false, "PGR3",
++                    "With pgr3_bind_short_way: every bind is made the short way from the general hooks and held against what the "
++                    "general functions leave (the counts, the fences, the shadow and its words, the device's words and their marks); "
++                    "differences are logged and counted ([pgr3 bind])")
++    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
++bool P3ShortWayOn() {
++  static std::atomic<int8_t> slot{0};
++  return ::rex::LatchedFlag(slot, [] { return bool(REXCVAR_GET(pgr3_bind_short_way)); });
++}
++
+ // The shadow of a game texture, its fetch constant copied again at every use (the game's header may be set up again in
+ // place). A shadow is kept for the address once made: a texture made again there reuses it.
+-u32 Rr6ShadowTexture(u32 texture) {
++// pgr3-nx perf slice 5 (2026-12-29): with pgr3_bind_short_way, what a shadow holds is kept beside the texture's address too
++// (p3::g_kept). So the words are written only when the game's header has others (the same bytes otherwise), and its entry
++// is taken away first, under the lock. 'keep' (the setters' thread alone, p3::FillShadow): the entry made anew from the
++// words the shadow holds now.
++u32 Rr6ShadowTextureOf(u32 texture, bool keep) {
+   const auto *g = GuestPtr<const be_u32>(texture);
+   if (!g)
+     return 0;
+@@ -1804,10 +1833,28 @@ u32 Rr6ShadowTexture(u32 texture) {
+     t[6] = 0xFFFF0000u;  // MipFlush
+   }
+   auto *t = GuestPtr<be_u32>(shadow);
+-  for (u32 i = 0; i < 6; ++i)
+-    t[7 + i] = u32(g[4 + i]);  // the fetch constant: XDK 2135's +16 to N&B's +0x1C
++  const auto fill = [&] {
++    for (u32 i = 0; i < 6; ++i)
++      t[7 + i] = u32(g[4 + i]);  // the fetch constant: XDK 2135's +16 to N&B's +0x1C
++  };
++  if (!P3ShortWayOn()) {
++    fill();
++    return shadow;
++  }
++  using native::KeptKind;
++  const u32 key = native::KeptHeaders::KeyOf(texture, KeptKind::kTexture);
++  const u8 *const words = GuestPtr<const u8>(shadow);
++  if (native::ImageOf<KeptKind::kTexture>(GuestPtr<const u8>(texture)) != native::ImageOfShadow<KeptKind::kTexture>(words)) {
++    native::p3::g_kept.Forget(key);
++    fill();
++  }
++  if (keep && !(texture & 3))
++    native::p3::g_kept.Keep(key, shadow, native::ImageOfShadow<KeptKind::kTexture>(words));
+   return shadow;
+ }
++u32 Rr6ShadowTexture(u32 texture) {
++  return Rr6ShadowTextureOf(texture, false);
++}
+ 
+ // A game surface's Renut record: made at the game's CreateSurface (the format is only an argument there); a surface the
+ // game built some other way, from its header.
+@@ -2489,6 +2536,7 @@ void RefSeqFrame() {
+     seen_lines = list_once;
+   }
+   g_ref_seq.Frame();
++  p3::RefreshBindings();  // pgr3-nx perf slice 5 (2026-12-29)
+ }
+ 
+ // rr6-nx: XDK 2135's objects, for hooks/state.cpp and hooks/draw.cpp (the section above).
+@@ -2532,6 +2580,35 @@ u32 Rr6AddRefAny(u32 resource) {
+   return Rr6AddRef(resource);
+ }
+ 
++// pgr3-nx perf slice 5 (2026-12-29): the setters' short way (d3d/hooks/pgr3_bindings.h): what it keeps, and what it leaves to a call.
++namespace p3 {
++constinit Bindings g_bound{};
++constinit KeptHeaders g_kept{};
++u32 FillShadow(u32 texture) { return Rr6ShadowTextureOf(texture, true); }
++// Rr6Unbind's destroy (the count's exchange had no barrier: the object's other words as the thread that let it go left them).
++[[gnu::cold]] void DestroyUnbound(u32 resource) {
++  std::atomic_thread_fence(std::memory_order_acquire);
++  Rr6GuestDestroy(resource);
++  Rr6DropShadow(resource);
++}
++// Open while the setters have their drawing device (SetterHot::plain) and the record heap's block is known. Each way leaves the
++// device, the slots and the counts as the other does: they may change at any frame (A/B 3500).
++void RefreshBindings() {
++  if (!P3ShortWayOn())
++    return;
++  const int ab = banjo::renut_gpu::g_ab_off_plain;
++  static std::atomic<int8_t> verify_slot{0}, asks_slot{0};
++  const bool verify = ::rex::LatchedFlag(verify_slot, [] { return bool(REXCVAR_GET(pgr3_bind_short_way_verify)); });
++  const u64 plain = g_setter_hot.plain;
++  void *host;
++  const bool open = plain != kNoPlainDevice && (g_bound.heap_bytes || records::HeapBlock(&g_bound.heap_va, &g_bound.heap_bytes, &host));
++  g_bound.device = open && !verify && !banjo::renut_gpu::H30AbOff(ab, 3500) ? u32(plain) : 0;
++  g_bound.checked = open && verify ? u32(plain) : 0;
++  g_bound.asks = ::rex::LatchedFlag(asks_slot, [] { return bool(REXCVAR_GET(pgr3_bind_ask_ahead)); }) &&
++                 !banjo::renut_gpu::H30AbOff(ab, 3501);
++}
++}  // namespace p3
++
+ } // namespace renut::gpu::native
+ 
+ // Port 1405: the two hooks' short way.
+diff --git a/app/src/renut_engine/gpu/d3d/hooks/state.cpp b/app/src/renut_engine/gpu/d3d/hooks/state.cpp
+index a5bae961..75226e36 100644
+--- a/app/src/renut_engine/gpu/d3d/hooks/state.cpp
++++ b/app/src/renut_engine/gpu/d3d/hooks/state.cpp
+@@ -19,6 +19,7 @@
+ 
+ #include "renut_engine/gpu/d3d/d3d_native.h"
+ #include "renut_engine/gpu/d3d/d3d_native_setters.h"  // port 1402
++#include "renut_engine/gpu/d3d/hooks/pgr3_bindings.h"  // pgr3-nx perf slice 5 (2026-12-29)
+ #include "renut_engine/gpu/guest/guest_memory.h"
+ #include "renut_engine/gpu/banjo_renut_tuning.h"  // blur-nx (2026-11-10, port 76; its key 213): OcclusionQueriesOn
+ #include "renut_engine/gpu/log.h"
+@@ -135,8 +136,12 @@ u32 AddRefResource(u32 resource) {
+ // 2.0.2135's own objects"). Renut's state code sees the object's shadow. What each slot holds as the game knows it is kept
+ // here: one title device in this game (1 CreateDevice call site).
+ constexpr u32 kRr6Samplers = 26, kRr6Streams = 16, kRr6Targets = 4;
+-u32 g_rr6_textures[kRr6Samplers] = {}, g_rr6_streams[kRr6Streams] = {}, g_rr6_targets[kRr6Targets] = {};
+-u32 g_rr6_depth = 0, g_rr6_indices = 0, g_rr6_declaration = 0;
++// pgr3-nx perf slice 5 (2026-12-29): in one block with the setters' short way (d3d/hooks/pgr3_bindings.h), which keeps the same slots.
++u32 (&g_rr6_textures)[kRr6Samplers] = native::p3::g_bound.textures;
++u32 (&g_rr6_streams)[kRr6Streams] = native::p3::g_bound.streams;
++u32 (&g_rr6_targets)[kRr6Targets] = native::p3::g_bound.targets;
++u32 &g_rr6_depth = native::p3::g_bound.depth, &g_rr6_indices = native::p3::g_bound.indices,
++    &g_rr6_declaration = native::p3::g_bound.declaration;
+ 
+ // Binds the new and returns the old, for the caller to unbind after the native setter: that setter fences what it replaces
+ // (TagResourceFence), and an old object unbound first may be gone by then, its fence landing in the record heap's free list.
+@@ -149,7 +154,110 @@ inline u32 Rr6Rebind(u32 &slot, u32 value) {
+   return old;
+ }
+ 
+-void Rr6SetTexture(u32 device, u32 sampler, u32 texture) {
++// pgr3-nx perf slice 5 (2026-12-29): pgr3_bind_short_way_verify. A bind goes the short way (d3d/hooks/pgr3_bindings.h), as the hooks
++// take it, and then every word is held against what the general functions make of the same call: the counts of the new and the old
++// object, the previous object's fence, the slot and the shadow (the general Rr6TextureShadow's, with its head and words), the device's
++// words and the marks of those that changed. False: the short way left the call to the general way, or nothing is checked.
++namespace bind_check {
++using namespace native;
++std::atomic<u64> g_calls{0}, g_general{0}, g_different{0};
++u32 Word(u32 va) { return *GuestPtr<const be_u32>(va); }
++void Hold(bool same, const char *what, u32 slot, u32 to) {
++  if (!same && g_different.fetch_add(1, std::memory_order_relaxed) < 32)
++    RGPU_WARN("[pgr3 bind] {} differs: slot {}, object {:08X}", what, slot, to);
++}
++void CountCall() {
++  const u64 n = g_calls.fetch_add(1, std::memory_order_relaxed) + 1;
++  if (n % 1000000 == 0)
++    RGPU_INFO("[pgr3 bind] {} calls checked, {} left to the general way, {} differences", n, g_general.load(), g_different.load());
++}
++// 'kFence': where the previous object's fence lies (a texture's shadow +8, a buffer +4). 'slot_at' the device's slot, 'fetch_at' its
++// fetch words (kWords of them).
++template <u32 kFence, u32 kWords, class Call, class Rest>
++bool Run(u32 device, u32 slot, u32 slot_at, u32 fetch_at, u32 to, u32 old, const u32 &game_slot, Call call, Rest rest) {
++  const u64 plain = g_setter_hot.plain;
++  if (p3::g_bound.checked != device || u32(plain) != device) [[likely]]
++    return false;
++  const setters::PlainDevice d = p3::ShortDevice(plain);
++  constexpr u32 kBinds = 0x00F80000;
++  const bool of_game = to && !p3::Ours(to), old_of_game = old && !p3::Ours(old);
++  const u32 to_was = of_game ? Word(to) : 0, old_was = old_of_game ? Word(old) : 0, previous = d.W(slot_at);
++  u32 was[kWords + 1];
++  for (u32 i = 0; i < kWords; ++i)
++    was[i] = d.W(fetch_at + 4 * i);
++  CountCall();
++  if (!call(d)) {
++    g_general.fetch_add(1, std::memory_order_relaxed);
++    return false;
++  }
++  const u32 fence = d.W(off::FenceTag);
++  const bool old_gone = to != old && old_of_game && !((old_was - kOneBind) & kBindsAndReferences);  // (destroyed: not read again)
++  if (to != old && of_game)
++    Hold(((Word(to) ^ (to_was + kOneBind)) & kBinds) == 0, "the new object's count", slot, to);
++  if (to != old && old_of_game && !old_gone)
++    Hold(((Word(old) ^ (old_was - kOneBind)) & kBinds) == 0, "the old object's count", slot, old);
++  if (previous && fence && !(old_gone && previous == old))
++    Hold(Word(previous + kFence) == fence, "the previous object's fence", slot, previous);
++  Hold(game_slot == to, "the game's slot", slot, to);
++  const u32 now = d.W(slot_at);
++  if (kFence == 8 && to) {  // a texture: its shadow
++    const u8 *const shadow = GuestPtr<const u8>(now);
++    Hold(now && ImageOf<KeptKind::kTexture>(GuestPtr<const u8>(to)) == ImageOfShadow<KeptKind::kTexture>(shadow), "the shadow's words", slot, to);
++    Hold(now && Word(now) == 0x100003u && Word(now + 4) == 1 && Word(now + 20) == 0xFFFF0000u && Word(now + 24) == 0xFFFF0000u,
++         "the shadow's head", slot, to);
++    Hold(Rr6TextureShadow(to) == now, "the shadow", slot, to);
++  } else {
++    Hold(now == to, "the slot", slot, to);
++  }
++  const u64 marks = g_touch[SlotOfMark(u32(plain >> 32))].chunks;
++  bool marked = previous == now || (marks & setters::TouchBitInChunks(slot_at)), same = true;
++  for (u32 i = 0; i < kWords; ++i) {
++    const bool other = d.W(fetch_at + 4 * i) != was[i];
++    marked = marked && (!other || (marks & setters::TouchBitInChunks(fetch_at + 4 * i)));
++    same = same && !other;
++  }
++  Hold(marked, "a changed word's mark", slot, to);
++  if (!to)
++    Hold(same, "the fetch words", slot, to);
++  else if (now)
++    Hold(rest(d, now), "the device's words", slot, to);
++  return true;
++}
++bool Texture(u32 device, u32 sampler, u32 texture) {
++  if (sampler >= kRr6Samplers)
++    return false;
++  const u32 at = setters::Fetch(sampler, 0);
++  return Run<8, 6>(device, sampler, off::Textures + sampler * 4, at, texture, g_rr6_textures[sampler], g_rr6_textures[sampler],
++                   [&](setters::PlainDevice d) { return p3::SetTexture(d, sampler, texture); },
++                   [&](setters::PlainDevice d, u32 shadow) {
++                     const TextureFetchChange c = ChangedFetchWords(GuestPtr<const u8>(shadow), d.bytes + at, d.B(setters::kMaxMipLevel + sampler),
++                                                                    d.B(setters::kMinMipLevel + sampler));
++                     return !(c.pair[0] | c.pair[1] | c.pair[2]);
++                   });
++}
++bool Stream(u32 device, u32 stream, u32 buffer, u32 offset, u32 stride) {
++  if (stream >= kRr6Streams)
++    return false;
++  const u32 at = off::VertexFetch + (17 - stream) * 8;
++  return Run<4, 2>(device, stream, off::StreamSources + stream * 4, at, buffer, g_rr6_streams[stream], g_rr6_streams[stream],
++                   [&](setters::PlainDevice d) {
++                     const bool done = p3::SetStreamSource(d, stream, buffer, offset, stride);
++                     Hold(!done || d.B(off::StreamStrides + stream) == u8(stride >> 2), "the stride", stream, buffer);
++                     return done;
++                   },
++                   [&](setters::PlainDevice d, u32) {  // native::SetStreamSource's: XDK 2099's words at +12
++                     return d.W(at) == GpuAddress(Word(buffer + 12) + offset) && d.W(at + 4) == Word(buffer + 16) - offset;
++                   });
++}
++bool Indices(u32 device, u32 buffer) {
++  return Run<4, 0>(device, 0, off::IndexBuffer, 0, buffer, g_rr6_indices, g_rr6_indices,
++                   [&](setters::PlainDevice d) { return p3::SetIndices(d, buffer); }, [](setters::PlainDevice, u32) { return true; });
++}
++}  // namespace bind_check
++
++QUICK_HOOKS_REST void Rr6SetTexture(u32 device, u32 sampler, u32 texture) {
++  if (bind_check::Texture(device, sampler, texture))  // pgr3-nx perf slice 5 (2026-12-29)
++    return;
+   const u32 old = sampler < kRr6Samplers ? Rr6Rebind(g_rr6_textures[sampler], texture) : 0;
+   native::SetTexture(native::DeviceAt(device), sampler, native::Rr6TextureShadow(texture));
+   native::Rr6Unbind(old);
+@@ -185,17 +293,21 @@ u32 Rr6GetDepthStencil(u32 device) {
+     native::Rr6AddRefAny(surface);
+   return surface;
+ }
+-void Rr6SetStreamSource(u32 device, u32 stream, u32 vertex_buffer, u32 offset, u32 stride) {
++QUICK_HOOKS_REST void Rr6SetStreamSource(u32 device, u32 stream, u32 vertex_buffer, u32 offset, u32 stride) {
++  if (bind_check::Stream(device, stream, vertex_buffer, offset, stride))  // pgr3-nx perf slice 5 (2026-12-29)
++    return;
+   const u32 old = stream < kRr6Streams ? Rr6Rebind(g_rr6_streams[stream], vertex_buffer) : 0;
+   native::SetStreamSource(native::DeviceAt(device), stream, vertex_buffer, offset, stride);
+   native::Rr6Unbind(old);
+ }
+-void Rr6SetIndices(u32 device, u32 index_buffer) {
++QUICK_HOOKS_REST void Rr6SetIndices(u32 device, u32 index_buffer) {
++  if (bind_check::Indices(device, index_buffer))  // pgr3-nx perf slice 5 (2026-12-29)
++    return;
+   const u32 old = Rr6Rebind(g_rr6_indices, index_buffer);
+   native::SetIndices(native::DeviceAt(device), index_buffer);
+   native::Rr6Unbind(old);
+ }
+-void Rr6SetVertexDeclaration(u32 device, u32 declaration) {
++QUICK_HOOKS_REST void Rr6SetVertexDeclaration(u32 device, u32 declaration) {
+   const u32 old = Rr6Rebind(g_rr6_declaration, declaration);
+   native::SetVertexDeclaration(native::DeviceAt(device), declaration);
+   native::Rr6Unbind(old);
+@@ -1325,7 +1437,20 @@ RENUT_QUICK_HOOK(D3DDevice_SetRenderTarget_hook, NoteSurfaceHeader(ctx.r5.u32);
+ RENUT_QUICK_HOOK(D3DDevice_SetDepthStencilSurface_hook, NoteSurfaceHeader(ctx.r4.u32);
+                  setters::SetDepthStencilSurface(d.id, d.base, ctx.r4.u32); return true;)
+ RENUT_QUICK_HOOK(D3D_SetSurfaceInfo_hook, setters::SetSurfaceInfo(d.id, d.base, ctx.r4.u32); return true;)
++// pgr3-nx perf slice 5 (2026-12-29): this game's setters of its own objects (d3d/hooks/pgr3_bindings.h; pgr3_bind_short_way, A/B 3500).
++namespace p3 = ::renut::gpu::native::p3;
++P3_QUICK_HOOK(Rr6SetTexture, return p3::SetTexture(d, ctx.r4.u32, ctx.r5.u32);)
++P3_QUICK_HOOK(Rr6SetStreamSource, return p3::SetStreamSource(d, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32, ctx.r7.u32);)
++P3_QUICK_HOOK(Rr6SetIndices, return p3::SetIndices(d, ctx.r4.u32);)
++P3_QUICK_HOOK(Rr6SetVertexDeclaration, return p3::SetVertexDeclaration(d, ctx.r4.u32);)
+ }  // namespace banjo::renut_gpu
++namespace renut::gpu::native::p3 {
++bool SetTextureSlow(u64 plain, u8 *base, u32 sampler, u32 to) { return SetTexture<Way::kSlow>(PlainDevice(plain, base), sampler, to); }
++bool SetStreamSourceSlow(u64 plain, u8 *base, u32 stream, u32 to, u32 offset, u32 stride) {
++  return SetStreamSource<Way::kSlow>(PlainDevice(plain, base), stream, to, offset, stride);
++}
++bool SetIndicesSlow(u64 plain, u8 *base, u32 to) { return SetIndices<Way::kSlow>(PlainDevice(plain, base), to); }
++}  // namespace renut::gpu::native::p3
+ 
+ // Render states, by their index in N&B's table (off_82E506F0).
+ BANJO_RENUT_HOOK(sub_823CBCB0, SetRenderStateHook<10>);  // D3DDevice_SetRenderState_ZEnable  // rr6-nx: the game's state table; Katamari 824DC2F8  // pgr3-nx: RR6 sub_82255838 (struct)
+# pgr3-nx f61267de
+diff --git a/app/src/renut_engine/gpu/d3d/hooks/resource.cpp b/app/src/renut_engine/gpu/d3d/hooks/resource.cpp
+index 2b6a25ee..7f848fd8 100644
+--- a/app/src/renut_engine/gpu/d3d/hooks/resource.cpp
++++ b/app/src/renut_engine/gpu/d3d/hooks/resource.cpp
+@@ -1805,6 +1805,18 @@ REXCVAR_DEFINE_BOOL(pgr3_bind_short_way_verify, false, "PGR3",
+                     "general functions leave (the counts, the fences, the shadow and its words, the device's words and their marks); "
+                     "differences are logged and counted ([pgr3 bind])")
+     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
++// pgr3-nx round 3, slice 5 (2026-12-30; the Main XThread's host code without a render thread): two more, read once, their switches
++// set at the Swap (p3::RefreshBindings; d3d/hooks/pgr3_bindings.h, Bindings::quick). In-run A/B 6349: both off at once.
++REXCVAR_DEFINE_BOOL(pgr3_quick_constants, true, "PGR3",
++                    "sub_823D8E08 (XDK 2099's float constants through the ring) for the drawing device in its hook: the groups' pending "
++                    "word compared and set in place and the address handed back, without the look for the device, the loop over the "
++                    "groups and the two calls. The same word, the same address. In-run A/B 6300")
++    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
++REXCVAR_DEFINE_BOOL(pgr3_bind_old_line, true, "PGR3",
++                    "With pgr3_bind_short_way: SetTexture, SetStreamSource and SetIndices ask for the line of the game's object they let "
++                    "go of, to write, as they begin; its count's exclusive pair at the end finds it in the cache. Hints only. In-run "
++                    "A/B 6301")
++    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+ bool P3ShortWayOn() {
+   static std::atomic<int8_t> slot{0};
+   return ::rex::LatchedFlag(slot, [] { return bool(REXCVAR_GET(pgr3_bind_short_way)); });
+@@ -2594,9 +2606,17 @@ u32 FillShadow(u32 texture) { return Rr6ShadowTextureOf(texture, true); }
+ // Open while the setters have their drawing device (SetterHot::plain) and the record heap's block is known. Each way leaves the
+ // device, the slots and the counts as the other does: they may change at any frame (A/B 3500).
+ void RefreshBindings() {
++  const int ab = banjo::renut_gpu::g_ab_off_plain;
++  // Round 3, slice 5 (2026-12-30): its switches, each off in its own A/B half and in 6349's.
++  {
++    static std::atomic<int8_t> constants_slot{0}, old_line_slot{0};
++    const bool on = ab != 6349;
++    g_bound.quick =
++        (on && ab != 6300 && ::rex::LatchedFlag(constants_slot, [] { return bool(REXCVAR_GET(pgr3_quick_constants)); }) ? kQuickConstants : 0) |
++        (on && ab != 6301 && ::rex::LatchedFlag(old_line_slot, [] { return bool(REXCVAR_GET(pgr3_bind_old_line)); }) ? kQuickOldLine : 0);
++  }
+   if (!P3ShortWayOn())
+     return;
+-  const int ab = banjo::renut_gpu::g_ab_off_plain;
+   static std::atomic<int8_t> verify_slot{0}, asks_slot{0};
+   const bool verify = ::rex::LatchedFlag(verify_slot, [] { return bool(REXCVAR_GET(pgr3_bind_short_way_verify)); });
+   const u64 plain = g_setter_hot.plain;
+diff --git a/app/src/renut_engine/gpu/d3d/hooks/state.cpp b/app/src/renut_engine/gpu/d3d/hooks/state.cpp
+index 1c81682e..dd92aba6 100644
+--- a/app/src/renut_engine/gpu/d3d/hooks/state.cpp
++++ b/app/src/renut_engine/gpu/d3d/hooks/state.cpp
+@@ -1444,10 +1444,27 @@ RENUT_QUICK_HOOK(D3DDevice_SetDepthStencilSurface_hook, NoteSurfaceHeader(ctx.r4
+ RENUT_QUICK_HOOK(D3D_SetSurfaceInfo_hook, setters::SetSurfaceInfo(d.id, d.base, ctx.r4.u32); return true;)
+ // pgr3-nx perf slice 5 (2026-12-29): this game's setters of its own objects (d3d/hooks/pgr3_bindings.h; pgr3_bind_short_way, A/B 3500).
+ namespace p3 = ::renut::gpu::native::p3;
+-P3_QUICK_HOOK(Rr6SetTexture, return p3::SetTexture(d, ctx.r4.u32, ctx.r5.u32);)
+-P3_QUICK_HOOK(Rr6SetStreamSource, return p3::SetStreamSource(d, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32, ctx.r7.u32);)
+-P3_QUICK_HOOK(Rr6SetIndices, return p3::SetIndices(d, ctx.r4.u32);)
++P3_QUICK_HOOK(Rr6SetTexture, return P3_BIND_FORM(SetTexture, d, ctx.r4.u32, ctx.r5.u32);)  // (round 3: P3_BIND_FORM, A/B 6301)
++P3_QUICK_HOOK(Rr6SetStreamSource, return P3_BIND_FORM(SetStreamSource, d, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32, ctx.r7.u32);)
++P3_QUICK_HOOK(Rr6SetIndices, return P3_BIND_FORM(SetIndices, d, ctx.r4.u32);)
+ P3_QUICK_HOOK(Rr6SetVertexDeclaration, return p3::SetVertexDeclaration(d, ctx.r4.u32);)
++// pgr3-nx round 3, slice 5 (2026-12-30): sub_823D8E08's float constants for the drawing device in the hook (p3::BeginConstantsF4;
++// pgr3_quick_constants, A/B 6300). Not behind the binds' short way: it needs the drawing device alone. The address goes back in r3 as
++// HostToGuestFunction gives a u32 back (the upper half zero).
++template <>
++struct QuickHook<Pgr3BeginShaderConstantF4_hook> {
++  static constexpr bool kHas = true;
++  [[gnu::always_inline]] static bool Run(PPCContext &ctx, uint8_t *base) {
++    const u64 plain = ::renut::gpu::native::g_setter_hot.plain;
++    if (u32(plain) != ctx.r3.u32 || !(p3::g_bound.quick & p3::kQuickConstants)) [[unlikely]]
++      return false;
++    u32 at;
++    if (!p3::BeginConstantsF4(setters::PlainDevice(plain, base), ctx.r4.u32, ctx.r5.u32, ctx.r6.u32, &at)) [[unlikely]]
++      return false;
++    ctx.r3.u64 = at;
++    return true;
++  }
++};
+ }  // namespace banjo::renut_gpu
+ namespace renut::gpu::native::p3 {
+ bool SetTextureSlow(u64 plain, u8 *base, u32 sampler, u32 to) { return SetTexture<Way::kSlow>(PlainDevice(plain, base), sampler, to); }
+# pgr3-nx 3e23fce7
+diff --git a/app/src/renut_engine/gpu/d3d/hooks/resource.cpp b/app/src/renut_engine/gpu/d3d/hooks/resource.cpp
+index 7f848fd8..ffa9bd64 100644
+--- a/app/src/renut_engine/gpu/d3d/hooks/resource.cpp
++++ b/app/src/renut_engine/gpu/d3d/hooks/resource.cpp
+@@ -2614,6 +2614,7 @@ void RefreshBindings() {
+     g_bound.quick =
+         (on && ab != 6300 && ::rex::LatchedFlag(constants_slot, [] { return bool(REXCVAR_GET(pgr3_quick_constants)); }) ? kQuickConstants : 0) |
+         (on && ab != 6301 && ::rex::LatchedFlag(old_line_slot, [] { return bool(REXCVAR_GET(pgr3_bind_old_line)); }) ? kQuickOldLine : 0);
++    g_bound.old_mask = g_bound.quick & kQuickOldLine ? ~0u : 0;
+   }
+   if (!P3ShortWayOn())
+     return;
+diff --git a/app/src/renut_engine/gpu/d3d/hooks/state.cpp b/app/src/renut_engine/gpu/d3d/hooks/state.cpp
+index dd92aba6..17208d07 100644
+--- a/app/src/renut_engine/gpu/d3d/hooks/state.cpp
++++ b/app/src/renut_engine/gpu/d3d/hooks/state.cpp
+@@ -1444,9 +1444,9 @@ RENUT_QUICK_HOOK(D3DDevice_SetDepthStencilSurface_hook, NoteSurfaceHeader(ctx.r4
+ RENUT_QUICK_HOOK(D3D_SetSurfaceInfo_hook, setters::SetSurfaceInfo(d.id, d.base, ctx.r4.u32); return true;)
+ // pgr3-nx perf slice 5 (2026-12-29): this game's setters of its own objects (d3d/hooks/pgr3_bindings.h; pgr3_bind_short_way, A/B 3500).
+ namespace p3 = ::renut::gpu::native::p3;
+-P3_QUICK_HOOK(Rr6SetTexture, return P3_BIND_FORM(SetTexture, d, ctx.r4.u32, ctx.r5.u32);)  // (round 3: P3_BIND_FORM, A/B 6301)
+-P3_QUICK_HOOK(Rr6SetStreamSource, return P3_BIND_FORM(SetStreamSource, d, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32, ctx.r7.u32);)
+-P3_QUICK_HOOK(Rr6SetIndices, return P3_BIND_FORM(SetIndices, d, ctx.r4.u32);)
++P3_QUICK_HOOK(Rr6SetTexture, return p3::SetTexture(d, ctx.r4.u32, ctx.r5.u32);)
++P3_QUICK_HOOK(Rr6SetStreamSource, return p3::SetStreamSource(d, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32, ctx.r7.u32);)
++P3_QUICK_HOOK(Rr6SetIndices, return p3::SetIndices(d, ctx.r4.u32);)
+ P3_QUICK_HOOK(Rr6SetVertexDeclaration, return p3::SetVertexDeclaration(d, ctx.r4.u32);)
+ // pgr3-nx round 3, slice 5 (2026-12-30): sub_823D8E08's float constants for the drawing device in the hook (p3::BeginConstantsF4;
+ // pgr3_quick_constants, A/B 6300). Not behind the binds' short way: it needs the drawing device alone. The address goes back in r3 as

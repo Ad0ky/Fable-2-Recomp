@@ -1,0 +1,45 @@
+The lines of tt_constants_marked_if_changed that patches 0002 leaves out (they need this game's natives/effect_marks.h):
+app/src/renut_engine/gpu/backend/render_thread.cpp:43:#include "cpu/hot/natives/effect_marks.h"  // tt_constants_marked_if_changed
+app/src/renut_engine/gpu/backend/render_thread.cpp-44-#include "renut_engine/gpu/ultimate.h"  // port 571: LatchUltimateSwitches
+app/src/renut_engine/gpu/backend/render_thread.cpp-45-#include "renut_engine/display_sync.h"  // sa2-nx (2026-10-28): LateInputGuardUs
+app/src/renut_engine/gpu/backend/render_thread.cpp-46-#include "renut_engine/gpu/host30_ab.h"  // renut-ultimate (2026-12-18): group A/B targets 695-699
+app/src/renut_engine/gpu/backend/render_thread.cpp-47-#include "renut_engine/wake_boost.h"  // port 2045
+app/src/renut_engine/gpu/backend/render_thread.cpp-48-
+app/src/renut_engine/gpu/backend/render_thread.cpp-49-#include <rex/cvar.h>
+--
+app/src/renut_engine/gpu/backend/render_thread.cpp:91:REXCVAR_DEFINE_BOOL(tt_constants_marked_if_changed, true, "Tabletennis",
+app/src/renut_engine/gpu/backend/render_thread.cpp-92-                    "The game's effect pass marks a group of four shader constants for the next draw only when their bytes change (half of those it "
+app/src/renut_engine/gpu/backend/render_thread.cpp-93-                    "sets hold them already). false: every group it sets, as the console's. renut_direct_verify finds a mark that is lacking")
+app/src/renut_engine/gpu/backend/render_thread.cpp-94-    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+app/src/renut_engine/gpu/backend/render_thread.cpp:95:static_assert(tt::native::kDeviceRecordsAt == renut::gpu::d3d::kDeviceOffsetCommandBuffer);
+app/src/renut_engine/gpu/backend/render_thread.cpp-96-// Port 1822: StopOutside, below.
+app/src/renut_engine/gpu/backend/render_thread.cpp-97-REXCVAR_DEFINE_BOOL(renut_direct_safe_suspend, true, "Renut",
+app/src/renut_engine/gpu/backend/render_thread.cpp-98-                    "With renut_direct: a thread of the game that suspends another one waits until that one has given the renderer's "
+app/src/renut_engine/gpu/backend/render_thread.cpp-99-                    "turn and its locks back. false: it is stopped at once, wherever it stands, and with the turn taken every "
+app/src/renut_engine/gpu/backend/render_thread.cpp-100-                    "thread that draws, or waits for the GPU, stops too until it is resumed. With a render thread (port 1876): the "
+app/src/renut_engine/gpu/backend/render_thread.cpp-101-                    "draws' own locks alone")
+--
+app/src/renut_engine/gpu/backend/render_thread.cpp:1446:    ::tt::native::g_marks_changed_only = REXCVAR_GET(tt_constants_marked_if_changed);
+app/src/renut_engine/gpu/backend/render_thread.cpp-1447-    if (DirectOn()) {  // port 1800: no thread, no ring
+app/src/renut_engine/gpu/backend/render_thread.cpp-1448-      StartDirect();
+app/src/renut_engine/gpu/backend/render_thread.cpp-1449-      return;
+app/src/renut_engine/gpu/backend/render_thread.cpp-1450-    }
+app/src/renut_engine/gpu/backend/render_thread.cpp-1451-    if (REXCVAR_GET(renut_direct_safe_suspend))
+app/src/renut_engine/gpu/backend/render_thread.cpp-1452-      rex::system::SetGuestSuspendHook(&StopOutside);  // port 1876
+--
+app/src/renut_engine/gpu/banjo_renut_tuning.cpp:12:#include "cpu/hot/natives/effect_marks.h"  // tt_constants_marked_if_changed
+app/src/renut_engine/gpu/banjo_renut_tuning.cpp-13-#include "renut_engine/display_sync.h"
+app/src/renut_engine/gpu/banjo_renut_tuning.cpp-14-#include "renut_engine/gpu/banjo_renut_tuning.h"
+app/src/renut_engine/gpu/banjo_renut_tuning.cpp-15-#include "renut_engine/gpu/d3d/d3d.h"
+app/src/renut_engine/gpu/banjo_renut_tuning.cpp-16-#include "renut_engine/gpu/d3d/d3d_native.h"  // banjo-nx (2026-10-26): g_touch_compare
+app/src/renut_engine/gpu/banjo_renut_tuning.cpp-17-#include "renut_engine/gpu/d3d/tags_narrow_map.h"  // ssasr-nx (941eac99, N18; port 388)
+app/src/renut_engine/gpu/banjo_renut_tuning.cpp-18-#include "renut_engine/gpu/backend/queued.h"
+--
+app/src/renut_engine/gpu/banjo_renut_tuning.cpp:2261:  static const bool marks_changed_only = ::tt::native::g_marks_changed_only;  // (the key's, or false in a comparing build)
+app/src/renut_engine/gpu/banjo_renut_tuning.cpp:2262:  ::tt::native::g_marks_changed_only = marks_changed_only && TtAbOn(100405);
+app/src/renut_engine/gpu/banjo_renut_tuning.cpp-2263-#if defined(PLUME_DEKO3D)
+app/src/renut_engine/gpu/banjo_renut_tuning.cpp-2264-  {  // Port 1169 (da2-nx through clos2-nx, jetstrike94, 2026-12-26): plume's ablation bits (measurements: A/B 434-449, 452,
+app/src/renut_engine/gpu/banjo_renut_tuning.cpp-2265-     // pgr3_diag_ablate and pgr3_gpu_diag_nofill 2 / 3 while an A/B runs) at every half. draw.cpp sets the same bits, but only
+app/src/renut_engine/gpu/banjo_renut_tuning.cpp-2266-     // in the post hand-over, which a game whose passes it does not prove never enters: there they did nothing.
+app/src/renut_engine/gpu/banjo_renut_tuning.cpp-2267-    static const int nofill = REXCVAR_QUERY(int32_t, pgr3_gpu_diag_nofill);  // by name: draw.cpp's, in its unnamed namespace
+app/src/renut_engine/gpu/banjo_renut_tuning.cpp-2268-    static const uint32_t always = uint32_t(REXCVAR_QUERY(int32_t, pgr3_diag_ablate));
