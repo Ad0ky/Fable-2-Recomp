@@ -43,6 +43,7 @@ usage: early_alpha.py <hlsl folder> [--trials N] [--only NAME]
 (rewrites ps_*.hlsl in place; a file an earlier version processed is stripped back to the translator's output first)
 """
 import glob
+import hashlib
 import math
 import os
 import random
@@ -55,6 +56,18 @@ try:
     import numpy as np
 except ImportError:  # the self-check needs numpy; without it no shader gets a copy
     np = None
+
+CHECKED = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'early_alpha_checked.txt')
+PASSED = {}  # shader file -> the key of its checked copy
+_checked_keys = None
+
+
+def checked_keys():
+    global _checked_keys
+    if _checked_keys is None:
+        _checked_keys = set(open(CHECKED, encoding='utf-8').read().split()) if os.path.isfile(CHECKED) else set()
+    return _checked_keys
+
 
 MARK = 'banjo_gpu_early_alpha'
 BIG = 2.0 ** 40          # the guard on constants a bound relies on
@@ -1352,11 +1365,22 @@ def process(path, trials):
     func_text = re.sub(r'__C(\d+)', lambda m: const_text(int(m.group(1))), func_text)
     # self-check the emitted copy
     copy_body = parse_body(func_text.split('\n'), func.index('{') + 1, len(func) - 1)
+    # fable2-nx (2026-12-31): the shaders image has no numpy, so no shader got a copy there. A copy that passed the self-check
+    # where numpy is (renut_early_alpha.py --record) is known by the hash of what the check read: main() and the copy.
+    # (Line numbers, in a comment and in the names of temporaries, move with the header: not part of it.)
+    order = {}
+    known = re.sub(r'(?<=after line )\d+|(?<=banjoTmp)\d+', lambda m: str(order.setdefault(m.group(0), len(order))),
+                   '\n'.join(lines[start:] + [func_text, f'{point} {trials} {sorted(map(str, ctx.guards))}']))
+    key = hashlib.sha256(known.encode()).hexdigest()
     if np is None:
-        raise Unsupported('numpy missing: no self-check')
-    problem, checked = self_check(body, point, copy_body, params, ctx.guards, trials, os.path.basename(path))
+        if key not in checked_keys():
+            raise Unsupported('numpy missing: no self-check')
+        problem, checked = None, 'recorded'
+    else:
+        problem, checked = self_check(body, point, copy_body, params, ctx.guards, trials, os.path.basename(path))
     if problem:
         return 'differs', dict(problem=problem)
+    PASSED[os.path.basename(path)] = key
     call = f'banjoEarlyAlphaFails({", ".join(params)})'
     insert_at = body[point - 1].end + 1 if point else open_ + 1
     site = ['\t// ' + MARK + ': a 2x2 quad whose pixels all fail the alpha test stops here.',

@@ -273,6 +273,12 @@ REXCVAR_DEFINE_INT32(renut_diag_draw_census_s, 0, "Renut",
                      "with its triangles, shader runs, samples passed and GPU time into logs/draws.csv beside the NRO; 0: never")
     .range(0, 36000)
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// fable2-nx (2026-12-31): the same census again and again, so one run on the console has every place's.
+REXCVAR_DEFINE_INT32(fable2_diag_census_every_s, 0, "Fable2/Diagnostics",
+                     "Diagnostic, deko3d: every so many seconds the draws of a frame and a half (16 command lists) as renut_diag_draw_census_s "
+                     "writes them, into logs/draws_01.csv, draws_02.csv and so on, 24 at most; 0: never")
+    .range(0, 3600)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_STRING(renut_diag_focus_share, "", "Renut",
                       "Diagnostic: \"HASH:SHARP:SOFT\": pixel shader HASH (hex) mixes the texture at fetch slot SHARP with a blurred "
                       "one of the same size at slot SOFT. Every 10 s one such draw's textures and result are read back, and [focus] says "
@@ -12269,6 +12275,14 @@ bool DrawIndexKey(const GuestDevice &device, const DrawCall &call, IndexKey &key
 // banjo-nx (banjo_gpu_tess_grid, package 27): the index list of a tessellation grid, made once per kind and level: the
 // triangles renutVertexRegisters' kinds 1 and 2 place, in their order, with their corners, each corner as its grid
 // vertex's number (kinds 3 and 4 there). Render thread; the buffers live as long as the device.
+// fable2-nx (2026-12-31): a patch's cells in squares of 4 x 4, one after another, not in rows of the whole patch. Maxwell runs the vertex shader for
+// batches of at most 32 vertices and 32 triangles, and what two batches share is run twice: a row of 16 cells is 34 vertices, 576 runs for a
+// patch of 289 points (the console's count: exactly that). A square is 25 vertices and 32 triangles, one whole batch: 400 runs. Fable 2 draws up to
+// 3,400 such patches in a frame.
+REXCVAR_DEFINE_BOOL(fable2_tess_grid_squares, true, "Fable2/GPU",
+                    "The triangles of a tessellated quad patch in squares of 4 x 4 cells: the vertex shader runs about 30 % less often. The same "
+                    "triangles. false: in rows")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 struct TessellationGrid {
   std::unique_ptr<plume::RenderBuffer> buffer;
   u32 index_count = 0;
@@ -12298,8 +12312,15 @@ const TessellationGrid *TessellationGridFor(bool triangles, u32 level) {
     }
   } else {
     auto number = [level](u32 u, u32 v) { return v * (level + 1) + u; };
+    std::vector<u32> cells;
+    const u32 side = REXCVAR_GET(fable2_tess_grid_squares) ? 4u : level;
+    for (u32 v0 = 0; v0 < level; v0 += side)
+      for (u32 u0 = 0; u0 < level; u0 += side)
+        for (u32 v = v0; v < std::min(v0 + side, level); ++v)
+          for (u32 u = u0; u < std::min(u0 + side, level); ++u)
+            cells.push_back(v * level + u);
     for (u32 t = 0; t < 2 * level * level; ++t) {
-      const u32 cell = t / 2, u = cell % level, v = cell / level;
+      const u32 cell = cells[t / 2], u = cell % level, v = cell / level;
       if ((t & 1) == 0)
         indices.insert(indices.end(), {number(u, v), number(u + 1, v), number(u + 1, v + 1)});
       else
@@ -12375,6 +12396,13 @@ REXCVAR_DEFINE_BOOL(fable2_renut_tess_adaptive_max, true, "Banjo/Enhancements",
                     "Fable 2 NX: adaptive tessellated draws use the device's maximum level instead of the edge factors "
                     "read from their index buffer (the coarse terrain then matches the detail terrain: no black "
                     "ground). false: the highest factor read, as before");
+// fable2-nx (2026-12-31): with it nobody reads the factors, and the game goes on having the GPU work them out: one memory export for each patch
+// of ground in the picture (VS AC0C424248A6B1AD, 50 to 115 a frame), each with its seed, barriers, a drain of the GPU and its read-back. On the
+// console the pass they stand in took 9 to 14 ms a frame with them (0.12 ms for each one).
+REXCVAR_DEFINE_BOOL(fable2_tess_factors_skip, true, "Banjo/Enhancements",
+                    "Fable 2 NX: with fable2_renut_tess_adaptive_max the draws that only work out the ground's edge factors (the shaders of "
+                    "fable2_cpu_terrain_vs) are left out: nothing reads them. The same picture. false: the GPU works them out for nobody")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 // fable2-nx (2026-11-26, the console's GPU profile: the 192x192 pass that draws the whole world again for the sun's
 // mask costs ~4 ms a frame, its terrain shader 52FE118F alone 3.1 ms for 47 draws: vertex work, not pixels). Every
 // terrain patch is drawn at the device's maximum level (fable2_renut_tess_adaptive_max), 16x16 segments, whatever the
@@ -20123,7 +20151,9 @@ struct PendingExport {
   u32 header[4] = {};
   uint64_t frame = 0;
   u32 owned = 0;  // fable2-nx (2026-12-31): the bytes that are the buffer's (fable2_export_owner_rule.h)
+  uint64_t vs = 0;  // fable2-nx (2026-12-31): the shader that wrote it, for the [export wait] lines
 };
+static uint64_t g_fable2_export_vs = 0;  // the draw's, before FinishMemExportLocked
 // Whether a read of [base, base + size) (physical) is one of what the window holds. The first ones refused are logged.
 static bool ExportWindowRead(const PendingExport &p, u32 base, u32 size) {
   if (fable2::export_owner::Reads(p.base, p.size, p.owned, base, size))
@@ -20140,6 +20170,7 @@ static bool ExportWindowRead(const PendingExport &p, u32 base, u32 size) {
 static void NoteExportHeader(PendingExport &p) {
   p.frame = TextureFrameLocked();
   p.owned = p.size;
+  p.vs = g_fable2_export_vs;
   const u8 *at = GuestPhysicalPtr<u8>(p.base);
   if (!at || (p.base & 0x1FFFFFFFu) < 0x1000)
     return;
@@ -20412,6 +20443,23 @@ u32 PendingExportSlots(u32 address, u32 size) {
   return slots;
 }
 
+REXCVAR_DEFINE_BOOL(fable2_export_texture_rows, true, "Fable2/GPU",
+                    "A draw does not wait for a memory export that only shares the last 4 KB page of a texture and lies behind the texture's last "
+                    "row. The same picture. false: it waits")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// fable2-nx (2026-12-31): PendingExportSlots for part 'i' (0: the base, 1: the mips) of a texture. A texture's extent is whole 4 KB pages; Fable 2
+// keeps the ground's height maps (68 x 6 texels of 2 bytes, linear) and the ground's exported edge factors (384 bytes, written anew in every
+// frame) in the same pages, so nearly every frame's first ground draw had the CPU submit what there was and wait until the GPU was through
+// (25 to 50 ms on the console, "[export wait]"). What lies behind the last row is not the texture's.
+u32 TextureExportSlots(const TextureFetch &fetch, u32 i, u32 page, u32 size) {
+  static const bool rows = REXCVAR_GET(fable2_export_texture_rows);
+  const u32 slots = PendingExportSlots(page << 12, size);
+  if (!slots || i || !rows)
+    return slots;
+  const u32 end = LinearTextureRowsEnd(fetch);
+  return end && end < size ? PendingExportSlots(page << 12, end) : slots;
+}
+
 // banjo-nx (2026-10-23, batch 5; file scope since batch 6): DrawNeedsExportFlush's answer per texture fetch slot, kept
 // while the slot's six fetch words and the pending exports are the same. DrawStateLocked prefetches a texture's extent
 // only when this will not answer it.
@@ -20676,7 +20724,7 @@ ExportRead DrawNeedsExportFlush(const GuestDevice &device, const DrawCall &call,
       TextureGuestExtent(fetch, pages, sizes);
       for (u32 i = 0; i < 2 && !found_slots; ++i) {
         if (pages[i])
-          found_slots = PendingExportSlots(pages[i] << 12, sizes[i]);
+          found_slots = TextureExportSlots(fetch, i, pages[i], sizes[i]);
       }
       std::memcpy(a.words, fetch.dword, sizeof(a.words));
       a.generation = g_export_generation;
@@ -25565,7 +25613,7 @@ bool FastExportReads(const GuestDevice &device, const DrawCall &call, const Shad
         u32 found = 0;
         for (u32 i = 0; i < 2 && !found; ++i) {
           if (e.pages[i] && e.sizes[i] && ExportGranulesTouched(e.pages[i] << 12, e.sizes[i]))
-            found = PendingExportSlots(e.pages[i] << 12, e.sizes[i]);
+            found = TextureExportSlots(fetches[r], i, e.pages[i], e.sizes[i]);
         }
         if (found)
           return true;
@@ -25580,7 +25628,7 @@ bool FastExportReads(const GuestDevice &device, const DrawCall &call, const Shad
         u32 found = 0;
         for (u32 i = 0; i < 2 && !found; ++i) {
           if (pages[i])
-            found = PendingExportSlots(pages[i] << 12, sizes[i]);
+            found = TextureExportSlots(tf, i, pages[i], sizes[i]);
         }
         std::memcpy(a.words, tf.dword, sizeof(a.words));
         a.generation = g_export_generation;
@@ -38666,6 +38714,49 @@ namespace {
           text += fmt::format(" {} {:08X} + {}, {}", slot, p.base, p.size, p.owned);
     RGPU_WARN("{}; {} in all, this frame's slot {}; converter {}", text, n, State().frame, State().stream_convert_pipeline ? "there" : "missing");
   }
+  for (u32 bits = vs.entry ? vs.entry->vertexFetchMemoryMask : 0; bits; bits &= bits - 1) {  // the fetches by address
+    const u32 fetch_index = 64 + u32(std::countr_zero(bits));
+    const u32 base = PhysicalAddress(device.VertexFetchWord(fetch_index, 0) & ~3u), size = device.VertexFetchWord(fetch_index, 1) & 0x3FFFFFCu;
+    if (!base || !size || !PendingExportSlots(base, size))
+      continue;
+    std::string text = fmt::format("[export wait] VS {:016X} fetches by address, constant {}: {:08X} + {}; windows", vs.hash, fetch_index, base, size);
+    u32 n = 0;
+    for (u32 slot = 0; slot < kFramesInFlight; ++slot)
+      for (const PendingExport &p : g_exports[slot].pending)
+        if (base < p.base + p.size && p.base < base + size && ++n <= 6)
+          text += fmt::format(" [slot {}: {:08X} + {}, {} its own, VS {:016X}]", slot, p.base, p.size, p.owned, p.vs);
+    RGPU_WARN("{}; {} in all, this frame's slot {}", text, n, State().frame);
+  }
+}
+// The textures a draw waits for: which slot, where it lies, what wrote over it, and whether the renderer has it as a resolve's target (then what
+// it holds comes from the GPU's picture, not from this memory).
+[[gnu::cold, gnu::noinline]] void Fable2LogExportWaitTextures(const GuestDevice &device, const ShaderRecord &vs, const ShaderRecord *ps,
+                                                              const TextureFetch *fetches) {
+  static std::vector<u32> told;
+  u32 mask = (vs.entry ? vs.entry->textureFetchMask : 0) | (ps && ps->entry ? ps->entry->textureFetchMask : 0);
+  for (; mask && told.size() < 48; mask &= mask - 1) {
+    const u32 r = u32(std::countr_zero(mask));
+    u32 pages[2], sizes[2];
+    TextureGuestExtent(fetches[r], pages, sizes);
+    for (u32 i = 0; i < 2; ++i) {
+      if (!pages[i] || !TextureExportSlots(fetches[r], i, pages[i], sizes[i]) || std::find(told.begin(), told.end(), pages[i]) != told.end())
+        continue;
+      told.push_back(pages[i]);
+      const u32 base = PhysicalAddress(pages[i] << 12);
+      u32 w = 0, h = 0, d = 0;
+      fetches[r].Size(w, h, d);
+      const u32 va = device.U32(d3d::kDeviceOffsetTextures + r * 4);
+      std::string text = fmt::format("[export wait] VS {:016X} PS {:016X} texture slot {} (header {:08X}{}): {} {:08X} + {}, {}x{}x{} format {} tiled {}; "
+                                     "written over by", vs.hash, ps ? ps->hash : 0, r, va, Fable2ResolvedTexture(va) ? ", a resolve's target" : "",
+                                     i ? "mips" : "base", base, sizes[i], w, h, d, u32(fetches[r].Format()), fetches[r].Tiled());
+      u32 n = 0;
+      for (u32 slot = 0; slot < kFramesInFlight; ++slot)
+        for (const PendingExport &p : g_exports[slot].pending)
+          if (base < p.base + p.size && p.base < base + sizes[i] && ++n <= 4)
+            text += fmt::format(" [slot {}: {:08X} + {}, {} its own, VS {:016X}]", slot, p.base, p.size, p.owned, p.vs);
+      RGPU_WARN("{}; {} in all, this frame's slot {}", text, n, State().frame);
+    }
+  }
 }
 [[gnu::cold, gnu::noinline]] void Fable2CountExportWait(uint64_t vs_hash, bool this_frame, std::chrono::steady_clock::time_point begin) {
   struct Counts {
@@ -39053,6 +39144,15 @@ namespace {
     return true;  // port 2397
   if (export_count && vs->export_only && SasrtExpNoExports()) [[unlikely]]
     return true;  // sasrt-nx (2026-11-08): an EXPERIMENT, not identical (sasrt_gpu_exp_no_exports)
+  static const bool skip_factors = REXCVAR_GET(fable2_tess_factors_skip) && REXCVAR_GET(fable2_renut_tess_adaptive_max) && !fable2_cpu_tess::Mode();
+  // (The game leaves a pixel shader bound; an export-only draw has no position: it is drawn with the rasterizer off below.)
+  if (export_count && skip_factors && fable2_cpu_tess::Listed(vs->hash) && !(ps && DrawSummaryOf(*ps).exports) &&
+      (vs->export_only || SasrtInertDrawLocked(device_state, true))) {
+    static uint64_t left_out = 0;
+    if ((++left_out & (left_out - 1)) == 0 && left_out >= 64)
+      RGPU_INFO("[fable2] {} draws that work out edge factors nobody reads left out (fable2_tess_factors_skip)", left_out);
+    return true;
+  }
   // fable2-nx (2026-11-20): the terrain's tessellation factors on the CPU (fable2_cpu_terrain_tess).
   // Only draws that write nothing but their exports (an export-mode vertex shader, or render state that writes nothing:
   // SasrtInertDrawLocked, as sasrt_gpu_export_raster_discard tells them), so leaving one out (mode 2) leaves out nothing else.
@@ -39119,8 +39219,11 @@ namespace {
     static std::vector<uint64_t> why_logged;  // each vertex shader once
     if (why_logged.size() < 32 && std::find(why_logged.begin(), why_logged.end(), vs->hash) == why_logged.end()) {
       why_logged.push_back(vs->hash);
+      LogDrawExportWait(read, vs->hash, ps ? ps->hash : 0, (slots & (1u << s.frame)) != 0);
       Fable2LogExportWaitWhy(device, call, *vs, shader_strides, *declaration);
     }
+    if (read == ExportRead::Texture)
+      Fable2LogExportWaitTextures(device, *vs, ps, draw_fetches.f);
     const auto wait_begin = std::chrono::steady_clock::now();
     WaitForExportsLocked(slots);
     Fable2CountExportWait(vs->hash, (slots & (1u << s.frame)) != 0, wait_begin);
@@ -40514,6 +40617,8 @@ namespace {
       else
         cmd->drawInstanced(geometry.vertex_count, geometry.instance_count, 0, 0);
     });
+  if (export_count)
+    g_fable2_export_vs = vs->hash;
   if (export_count && FinishMemExportLocked(s, exports, export_count, export_offsets))
     g_bound.framebuffer = nullptr;  // the copies end any render pass
   // banjo-nx (2026-10-21, banjo_renut_smaa): SMAA right after the frame's final composite, before the HUD is drawn over
@@ -50195,6 +50300,10 @@ void ResolveTargetsLocked(const u32 *targets, u32 flags, const ClearRect *source
   if (g_pass_state.pages_read_back.load(std::memory_order_relaxed) &&
       (detail::AliasPageFollowed(d->base_page) || (d->base_page && detail::LutAliasPage(d->base_page)))) [[unlikely]]
     return false;
+  // fable2-nx (2026-12-31, the exposure standing still): nor a texture the game's CPU locks to read (Fable 2's 280x180 luminance). Only the
+  // one texel was left out here, so after the sync its CPU read what the first three or four frames had left, for the whole run.
+  if (detail::SurfaceReadbackDestination(d)) [[unlikely]]
+    return false;
   const uint64_t sig = ResolveSignature(s, ClearRect{0, 0, int32_t(w), int32_t(h)}, 0, 0, 0, 0);
   if (d->resolve_signature == sig) [[unlikely]]  // (the same resolve again: banjo_renut_resolve_skip's)
     return false;
@@ -51416,6 +51525,17 @@ PresentImage FrontBufferImageLocked(u32 texture_va, const i32 scaler[4]) {
   plume::Deko3DDrawCensus(4, path.c_str());
   RGPU_INFO("[renut] draw census (renut_diag_draw_census_s): the next 4 command lists' draws go to {}", path);
 }
+[[gnu::cold, gnu::noinline]] static void Fable2CensusAgain(int seconds) {
+  static auto next = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
+  static int made = 0;
+  const auto now = std::chrono::steady_clock::now();
+  if (now < next || made >= 24)
+    return;
+  next = now + std::chrono::seconds(seconds);
+  const std::string path = (rex::filesystem::GetExecutableFolder() / "logs" / fmt::format("draws_{:02}.csv", ++made)).string();
+  plume::Deko3DDrawCensus(16, path.c_str());
+  RGPU_INFO("[fable2] draw census {} (fable2_diag_census_every_s): {}", made, path);
+}
 #endif
 PresentImage FrontBufferImageLocked(u32 texture_va) {
   NoteScanOut(texture_va);  // ssasr-nx (2026-12-01, ssasr_scanout_rows_handover)
@@ -51423,6 +51543,9 @@ PresentImage FrontBufferImageLocked(u32 texture_va) {
   static bool census_done = REXCVAR_GET(renut_diag_draw_census_s) <= 0 || !IsDeko3DSw();
   if (!census_done) [[unlikely]]
     DrawCensusDue(census_done, REXCVAR_GET(renut_diag_draw_census_s));
+  static const int census_every = IsDeko3DSw() ? REXCVAR_GET(fable2_diag_census_every_s) : 0;
+  if (census_every > 0) [[unlikely]]
+    Fable2CensusAgain(std::max(census_every, 5));
 #endif
   PresentImage image;
   HostTexture *texture = FindHostTextureLocked(texture_va);

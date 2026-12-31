@@ -180,6 +180,8 @@ TextureLevelLayout GetTextureLevelLayout(const TextureFetch &fetch, u32 level);
 
 // Bytes of guest memory the base level (all slices) and the mip levels take.
 void GetTextureDataSizes(const TextureFetch &fetch, u32 &base_bytes, u32 &mip_bytes);
+// fable2-nx: to the end of a linear one-level 2D texture's last row, without the 4 KB rounding; 0: another kind of texture.
+u32 LinearTextureRowsEnd(const TextureFetch &fetch);
 
 // Byte offset of block (x, y) in a tiled 2D surface 'pitch_blocks' wide, and
 // of block (x, y, z) in a tiled volume of 'width_blocks' x 'height_blocks'.

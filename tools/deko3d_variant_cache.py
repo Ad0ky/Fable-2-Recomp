@@ -438,14 +438,23 @@ def stage_spec(prefix, spec, vs_text, ps_text, ps_present=True):
     # pipeline has a pixel shader and no geometry shader.
     if (vs_text is not None and ps_text is not None and not spec.get(FLAG_GS, 0) and
             'SPIRV_CROSS_CONSTANT_ID_914' in vs_text):
-        out[914] = 1
+        out[914] = vs_kill_mode(vs_text)
+    # fable2-nx (2026-12-31): no early alpha test where no colour of the first target is written (render/pipeline.cpp).
+    if prefix == 'ps' and ps_text is not None and 'SPIRV_CROSS_CONSTANT_ID_976' in ps_text and spec.get(901, 0) & 7 == 7:
+        out[976] = 0
     return out
+
+
+def vs_kill_mode(vs_text):
+    """fable2-nx (2026-12-31, fable2_vs_kill_clip): 2, the vertex kill through clip slot 1, for a vertex shader made with it
+    (render/pipeline.cpp: Deko3DShaderKillsByClip); 1, by the pixel shader's discard, for an older package's."""
+    return 2 if 'gl_ClipDistance[1u]' in vs_text else 1
 
 
 def generic_drops(cid):
     """port 253 (rr6-nx, 2026-11-22): the constants plume_deko3d's genericDrops leaves out of a stage's generic
     variant (the bools, 900, 901, 903-906, 909, 920-923, 929): keep the two lists the same."""
-    return 1000 <= cid <= 1255 or cid in (900, 901, 903, 904, 905, 906, 909, 929) or 920 <= cid <= 923
+    return 1000 <= cid <= 1255 or cid in (900, 901, 903, 904, 905, 906, 909, 929, 976) or 920 <= cid <= 923
 
 
 # Port 986 (spacemarine-nx's pull request 4, BanhMi93P; reworked): plume's wider generic variant (genericDropsWideOnly,
@@ -1107,7 +1116,7 @@ def stand_ins(prefix, defaults, base, shipped_only=False):
     if shipped_only:
         specs = specs[:1]
     if any(cid == 914 for cid, _ in defaults):
-        specs += [{**s, 914: 1} for s in specs]
+        specs += [{**s, 914: v} for s in specs for v in ((1, 2) if prefix == 'ps' else (2,))]
     return specs
 
 

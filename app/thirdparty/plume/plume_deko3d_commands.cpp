@@ -1599,6 +1599,9 @@ namespace plume {
         tilePass.StartList();  // port 1229
         if (const int clip = Deko3DGetOptions().userClipEnable; clip >= 0) {  // rr6-nx (2026-11-05): see Deko3DOptions
             ownRegister(this, 0x544u, uint32_t(clip));
+            // fable2-nx (2026-12-31, fable2_vs_kill_clip): SET_USER_CLIP_OP (0x1940, clb197.h): slot 1 culls, a primitive whose every
+            // vertex has a negative distance there is dropped and none is cut (oPts' kill on the 360); the other slots clip.
+            ownRegister(this, 0x650u, 1u << 4);
             boundUserClip = clip;  // sasrt-nx (2026-11-08, sasrt_gpu_clip_spec)
         } else {
             boundUserClip = -1;
@@ -2645,7 +2648,7 @@ namespace plume {
     inline void Deko3DCommandList::noteUserClip() {
         if (boundUserClip < 0)
             return;
-        const int want = graphicsPipeline->noUserClip ? 0 : Deko3DGetOptions().userClipEnable;
+        const int want = graphicsPipeline->clipSlots(Deko3DGetOptions().userClipEnable);
         if (want == boundUserClip || want < 0) [[likely]]
             return;
         writeUserClip(want);
@@ -2943,7 +2946,7 @@ namespace plume {
         if (!settled() || !descriptorsStand())
             return;  // (something else says so)
         const bool depth = framebuffer && framebuffer->depthCompressed && p->writesDepthStencil;
-        const int clip = p->noUserClip ? 0 : Deko3DGetOptions().userClipEnable;
+        const int clip = p->clipSlots(Deko3DGetOptions().userClipEnable);
         const bool textures = p->boundTextures && !(texLinesWritten & p->texLines) &&
                               !(sharedWords && p == texPipeline && texEpoch == descriptorEpoch && texImageSet == boundImageSetObj &&
                                 (graphicsUbo.valid & (1u << SharedUboSlot)) && texSharedAddr == graphicsUbo.at[SharedUboSlot].addr);

@@ -242,6 +242,20 @@ void GetTextureDataSizes(const TextureFetch &fetch, u32 &base_bytes, u32 &mip_by
   }
 }
 
+// fable2-nx (2026-12-31): the bytes from the base address to the end of the last row that is read, of a linear 2D texture with one level (rows a
+// multiple of 256 bytes apart, the GPU's rule); 0 for any other texture. GetTextureDataSizes rounds up to whole 4 KB pages.
+u32 LinearTextureRowsEnd(const TextureFetch &fetch) {
+  if (fetch.Tiled() || fetch.Stacked() || fetch.Border() || fetch.MaxMipLevel() || fetch.Dimension() != TextureDimension::Tex2D)
+    return 0;
+  u32 width, height, depth, block_width, block_height;
+  fetch.Size(width, height, depth);
+  FormatBlockSize(fetch.Format(), block_width, block_height);
+  const TextureLevelLayout base = GetTextureLevelLayout(fetch, 0);
+  const u32 texels = std::max(base.pitch_texels, AlignMask(width, block_width) + base.tail_x_blocks * block_width);
+  const u32 row_bytes = AlignMask((texels * block_height * FormatBitsPerPixel(fetch.Format())) >> 3, 256);
+  return row_bytes * (base.tail_y_blocks + AlignMask(height, block_height) / block_height);
+}
+
 // XGRAPHICS::UntileSurface (0x827E4CE8): tiles of 32 x 32 blocks, 'pitch'
 // rounded up to whole tiles, the blocks inside a tile interleaved.
 u32 TiledOffset2D(u32 x, u32 y, u32 pitch_blocks, u32 log2_block_bytes) {

@@ -1111,6 +1111,8 @@ float renutRoundMantissa(float value)
 // (a multiply-add fused in one place and not the other, a flushed denormal): banjo-nx's banjoAlphaFailsEarly, with the
 // draw's function and reference given at run time (Renut's renderer does not specialise them). Functions as the alpha
 // test's (0 never ... 7 always); not-equal and always never fail early; NaN never does.
+// fable2-nx (2026-12-31): 'greater' with a reference of 0 (Fable 2's leaves) fails an alpha of 0 or less without the margin,
+// which no such alpha would pass: a texel of 0 is 0 in the copy and in the main body alike.
 bool banjoAlphaFailsEarlyRt(float alpha, uint func, float reference)
 {
     const float d = (abs(alpha) + abs(reference)) * (1.0 / 4096.0) + 1.0e-30;
@@ -1118,7 +1120,7 @@ bool banjoAlphaFailsEarlyRt(float alpha, uint func, float reference)
            select(func == 1u, alpha - d >= reference,
            select(func == 2u, abs(alpha - reference) > d,
            select(func == 3u, alpha - d > reference,
-           select(func == 4u, alpha + d <= reference,
+           select(func == 4u, or(alpha + d <= reference, and(alpha <= 0.0, reference >= 0.0)),
            select(func == 6u, alpha + d < reference, false))))));
 }
 

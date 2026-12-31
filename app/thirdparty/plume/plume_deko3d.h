@@ -422,6 +422,8 @@ namespace plume {
         std::vector<uint32_t> preProgram2;
         // vivapinata-nx (2026-11-03): a vertex shader that has the kill's constant 914 (tools/deko3d_glsl_opt.py vskill).
         bool writesVertexKill = false;
+        // fable2-nx (2026-12-31): and can give it as a distance of clip slot 1 (constant 914 = 2, pass vskill).
+        bool vertexKillClip = false;
         // Port 1212 (fh1-nx): what a pixel shader's alpha test compares, when it is a float constant or a number.
         Deko3DAlphaSource alphaSource;
         // banjo-nx (2026-12-30, tools/deko3d_glsl_opt.py alphatexel): a pixel shader whose left-out alpha (constant 901) is that of the texel it
@@ -619,6 +621,10 @@ namespace plume {
         // sasrt-nx (2026-11-08, sasrt_gpu_clip_spec): its vertex shader has constant 929 = 0 (no user clip distance): the
         // draws set the clip slot off (SET_USER_CLIP_ENABLE 0) while it is bound.
         bool noUserClip = false;
+        // fable2-nx (2026-12-31, fable2_vs_kill_clip): its vertex shader's kill is clip slot 1's distance (constant 914 = 2).
+        bool killClip = false;
+        // SET_USER_CLIP_ENABLE while it is bound: slot 0 as 'user' (Deko3DOptions::userClipEnable), slot 1 for the kill.
+        int clipSlots(int user) const { return user < 0 ? user : (noUserClip ? 0 : user) | (killClip ? 2 : 0); }
         bool dynamicStencilReference = false;
         bool dynamicDepthBias = false;
         mutable bool takesCover = false;  // port 2283 (Deko3DTakesCover): one of the game's draws
@@ -2045,6 +2051,9 @@ namespace plume {
     bool Deko3DShaderReadsVertexId(const RenderShader *shader);
     // vivapinata-nx (2026-11-03): whether a vertex shader has the kill's constant 914 (Deko3DShaderUsage::writesVertexKill).
     bool Deko3DShaderWritesVertexKill(const RenderShader *shader);
+    // fable2-nx (2026-12-31): whether it can give the kill through clip slot 1 (Deko3DShaderUsage::vertexKillClip), and the
+    // clip slots are plume's to enable (Deko3DOptions::userClipEnable not -1).
+    bool Deko3DShaderKillsByClip(const RenderShader *shader);
     // fable2-nx (2026-11-17, fable2_point_native): whether a shader declares a specialization constant (1600: the point
     // sprites without the geometry shader, tools/deko3d_glsl_opt.py pointnative); and whether it reads input location loc.
     bool Deko3DShaderHasSpec(const RenderShader *shader, uint32_t id);
@@ -2427,6 +2436,9 @@ namespace plume {
         // console every clip slot acts as enabled and a vertex shader that writes gl_ClipDistance[0] alone has slots 1-7
         // clipping on whatever its unwritten outputs hold. Bit i: slot i. -1 leaves the register alone.
         int userClipEnable = 1;
+        // fable2-nx (2026-12-31), diagnostic (fable2_diag_vs_kill_late): the pixel shader of a pipeline that kills through clip slot 1
+        // keeps its discard as well (constant 914 = 1 for it alone), so depth is tested after it, as without the slot.
+        bool killClipLate = false;
         // sasrt-nx (2026-10-21, ported into renut-ultimate): with depthCompression, a depth target is decompressed
         // (dkCmdBufResolveDepthValues, Maxwell's DECOMPRESS_ZETA_SURFACE, as NVN's nvnCommandBufferResolveDepthBuffer)
         // before it is read: when it moves to a read layout while bound, when another depth target (or none) is bound,

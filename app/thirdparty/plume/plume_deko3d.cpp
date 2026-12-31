@@ -3167,6 +3167,7 @@ namespace plume {
         shader->usage.readsFragCoord = shader->stage != DkStage_Fragment || text.find("gl_FragCoord") != std::string::npos;
         // vivapinata-nx (2026-11-03, tools/deko3d_glsl_opt.py vskill): a vertex shader with the kill's constant 914.
         shader->usage.writesVertexKill = shader->stage == DkStage_Vertex && text.find("SPIRV_CROSS_CONSTANT_ID_914") != std::string::npos;
+        shader->usage.vertexKillClip = shader->usage.writesVertexKill && text.find("gl_ClipDistance[1u]") != std::string::npos;  // fable2-nx
         if (shader->stage == DkStage_Fragment)
             shader->usage.alphaSource = ParseDeko3DAlphaSource(text);  // port 1212
         if (const size_t at = shader->stage == DkStage_Fragment ? text.find("// dk-alphatexel ") : std::string::npos; at != std::string::npos)
@@ -3866,6 +3867,9 @@ namespace plume {
     bool Deko3DShaderWritesVertexKill(const RenderShader *shader) {
         return shader != nullptr && static_cast<const Deko3DShader *>(shader)->usage.writesVertexKill;
     }
+    bool Deko3DShaderKillsByClip(const RenderShader *shader) {
+        return shader != nullptr && Deko3DGetOptions().userClipEnable >= 0 && static_cast<const Deko3DShader *>(shader)->usage.vertexKillClip;
+    }
 
     bool Deko3DShaderHasSpec(const RenderShader *shader, uint32_t id) {  // fable2-nx (2026-11-17)
         if (shader == nullptr)
@@ -4180,7 +4184,7 @@ namespace plume {
         // sasrt-nx (2026-11-08, sasrt_gpu_clip_spec): 929, the user clip distance (written by default; the draws that set
         // the clip slot off ignore it).
         return (id >= 1000 && id <= 1255) || id == 900 || id == 901 || id == 903 || id == 904 || id == 905 || id == 906 ||
-               id == 909 || (id >= 920 && id <= 923) || id == 929;
+               id == 909 || (id >= 920 && id <= 923) || id == 929 || id == 976;  // (976: fable2-nx, the depth passes' early alpha test)
     }
 
     // Port 986: the constants the wider generic variant drops as well (Deko3DOptions::genericDropsWide). Each one's default
@@ -4733,6 +4737,8 @@ namespace plume {
             if (desc.specConstants[i].index == 929 && desc.specConstants[i].value == 0 && vs &&
                 std::find(vs->specIds.begin(), vs->specIds.end(), 929u) != vs->specIds.end())
                 p->noUserClip = true;
+            if (desc.specConstants[i].index == 914 && desc.specConstants[i].value == 2 && vs && vs->usage.vertexKillClip)
+                p->killClip = true;  // fable2-nx (2026-12-31, fable2_vs_kill_clip)
         }
         // blur-nx (2026-11-12, Blur's black band on the console; the user: "it's probably some clipping issue / seems
         // like deko3d only"): the clip slot off as well when the last stage before the rasterizer (the geometry shader,
@@ -4792,6 +4798,13 @@ namespace plume {
             if (zero) {
                 psSpec = specConstantsWith(desc, 906, zero);
             }
+        }
+        if (g_deko3dOptions.killClipLate && p->killClip && stages[2]) [[unlikely]] {  // fable2-nx (diagnostic)
+            if (psSpec.empty())
+                psSpec.assign(desc.specConstants, desc.specConstants + desc.specConstantsCount);
+            for (RenderSpecConstant &c : psSpec)
+                if (c.index == 914)
+                    c.value = 1;
         }
         PLUME_FEW_TURNS
         for (int i = 0; i < 5; i++) {  // fable2-nx (2026-11-27): 3, 4 the tessellation stages

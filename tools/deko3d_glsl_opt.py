@@ -3801,6 +3801,7 @@ def pass_plainfetch(text):
 # pass: vskill — a vertex kill as the GPU does it: only a primitive whose vertices are all killed goes (constant 914)
 # vivapinata-nx (2026-11-03, 6eecb25a), ported into renut-ultimate.
 
+VSKILL_CLIP_OUT = '\nout float gl_ClipDistance[1];\n'  # (every vertex shader's: slot 0, the user clip plane)
 VSKILL_DECL = ('#ifndef SPIRV_CROSS_CONSTANT_ID_914\n#define SPIRV_CROSS_CONSTANT_ID_914 0u\n#endif\n'
                'const uint g_banjoVsKillAnd = SPIRV_CROSS_CONSTANT_ID_914;\n')
 VSKILL_NAN_RE = re.compile(r'^(\s*)gl_Position = (mix\((\w+), vec4\(uintBitsToFloat\(0x7fc00000u /\* nan \*/\)\), '
@@ -3993,7 +3994,15 @@ def pass_vskill(text, stage=None):
     only inside a primitive with all three killed. render/pipeline.cpp gives both stages 914 when the vertex shader
     declares it and the pipeline has a pixel shader; otherwise (0, depth-only draws) the NaN as before. The location's
     line has a leading space: it is not one of the varyings that constants 905 and 906 cover. This pass comes last:
-    the earlier ones' discard tests must not see this one's."""
+    the earlier ones' discard tests must not see this one's.
+    fable2-nx (2026-12-31, fable2_vs_kill_clip): constant 914 = 2, the kill through clip slot 1 instead. A pixel shader with a
+    discard in a draw that writes depth has its depth test after it, so every hidden or killed pixel of Fable 2's ground,
+    cliff, road and water layers was shaded first (the console's census: 5.07 million pixels shaded a frame, 0.82 million
+    kept, 19 ms). The slot's distance is -1 at a killed vertex and 1e18 at the others: a primitive with every vertex killed
+    is outside and dropped; one with some is cut 1e-18 of the edge from the killed vertex, which is that vertex in a float.
+    (Not -1e-30 and 1: with those, primitives with every vertex killed were drawn, seen in Ryujinx as a layer's tint on a
+    ground cell with straight edges.) On the GPU the slot is set to cull (SET_USER_CLIP_OP), which cuts nothing.
+    The pixel shader then has no discard of its own. plume enables the slot for the pipelines with 914 = 2."""
     span = main_span(text)
     if not span:
         return text
@@ -4007,14 +4016,24 @@ def pass_vskill(text, stage=None):
         def write(m):
             i = m.group(1)
             return (f'{i}if (g_banjoVsKillAnd != 0u)\n{i}{{\n{i}    gl_Position = {m.group(3)};\n'
-                    f'{i}    dk_kill_v = {m.group(4)} ? 1.0 : 0.0;\n{i}}}\n{i}else\n{i}{{\n'
+                    f'{i}    dk_kill_v = {m.group(4)} ? 1.0 : 0.0;\n' + (
+                        f'#if SPIRV_CROSS_CONSTANT_ID_914 == 2u\n'
+                        f'{i}    gl_ClipDistance[0u] = 1.0;  // (uam declares the four of a vector; the user clip plane below writes its own)\n'
+                        f'{i}    gl_ClipDistance[1u] = {m.group(4)} ? -1.0 : 1.0e18;\n#endif\n' if clip else '') +
+                    f'{i}}}\n{i}else\n{i}{{\n'
                     f'{i}    gl_Position = {m.group(2)};\n{i}}}')
+        clip = text.count(VSKILL_CLIP_OUT) == 1
         text = VSKILL_NAN_RE.sub(write, text)
-        return insert_before_main(text, VSKILL_DECL + ' layout(location = 30) out float dk_kill_v;\n')
+        decl = VSKILL_DECL + ' layout(location = 30) out float dk_kill_v;\n'
+        if clip:
+            text = text.replace(VSKILL_CLIP_OUT, '\n')
+            decl += ('#if SPIRV_CROSS_CONSTANT_ID_914 == 2u\nout float gl_ClipDistance[2];\n#else\n'
+                     'out float gl_ClipDistance[1];\n#endif\n')
+        return insert_before_main(text, decl)
     m = re.search(r'\nvoid main\(\)\n\{\n', text)
     if not m:
         return text
-    text = (text[:m.end()] + '    if (g_banjoVsKillAnd != 0u)\n    {\n        if (dk_kill_v >= 0.9999)\n        {\n'
+    text = (text[:m.end()] + '    if (g_banjoVsKillAnd == 1u)\n    {\n        if (dk_kill_v >= 0.9999)\n        {\n'
             '            discard;\n        }\n    }\n' + text[m.end():])
     return insert_before_main(text, VSKILL_DECL + ' layout(location = 30) in float dk_kill_v;\n')
 
@@ -4144,12 +4163,17 @@ def pass_fetchendian(text):
 _VF_SITE = re.compile(r'uint (_\d+) = 576u \+ \(g_UboShared\.v\[(\d+)u\]\.x \* 4u\);')
 
 
+_VF_ROW = re.compile(r'g_UboShared\.v\[(6[6-9]|7\d|8[01])u\]\.[xyz]\b')
+VF_ROWS = os.environ.get('FABLE2_GLSL_VFETCH_ROWS', '1') != '0'
+
+
 def pass_vfetch(text):
     """Bound fetch k's fetch index, offset and stride, its slot's byte order (constant 1361 + k) and, for k 4-15, its type
     word (1380 + k) as constants of the draw, and the host vertex index's offset when it is 0 (1377 bit 0); 0 reads them
     at run time as before. Vertex shaders only."""
     if 'g_ssasrBF' in text or 'g_ssasrVsFlags' in text or (
-            '576u + (g_UboShared.v[' not in text and 'uint(gl_VertexID) + g_UboShared.v[65u].w' not in text):
+            '576u + (g_UboShared.v[' not in text and 'uint(gl_VertexID) + g_UboShared.v[65u].w' not in text and
+            not _VF_ROW.search(text)):
         return text
     span = main_span(text)
     if not span:
@@ -4157,6 +4181,12 @@ def pass_vfetch(text):
     a, b = span
     body = text[a:b]
     used, types = set(), set()
+    # fable2-nx (2026-12-31): the translator reads a fetch's index through its type word now (`(type >> 30) & 1 ? 64 + ... : v[66 + k].x`), a
+    # form _VF_SITE does not know, so this pass left such a shader alone: its offset and stride, and the types of fetches 9 to 15, which pass
+    # fetchspec does not have, stayed read at run time. Fable 2's leaves and people (VS 287ACD55) fetch four bones of three rows, and the third
+    # row is fetch 9: four whole decoders of fifteen formats in every vertex. The rows 66 to 81 are the bound fetches' alone.
+    if VF_ROWS:
+        used.update(int(m.group(1)) - 66 for m in _VF_ROW.finditer(body))
     selk = False
     for m in list(_VF_SITE.finditer(body)):
         k = int(m.group(2)) - 66

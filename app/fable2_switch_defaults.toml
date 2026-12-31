@@ -242,3 +242,11 @@ fable2_save_journal = false
 # 86,327 draws on entering the world), and the predication turned the marked compare off for the rest of the run. Listed:
 # 0 of over 10 million draws differ, no other such chunk found, and the draws' short way stays on (301 of 301 frames; was 0).
 fable2_ssasr_renut_host50_always_compare = "0x2E00,0x3180"
+# fable2-nx (2026-12-31): how much of a core the shader compiler may take while draws use a slow stand-in. The base's 20 % (one compile
+# of 1.2 s, then 5 s of rest) left stand-ins on the screen for minutes on the console, the GPU at 100 to 160 ms a frame instead of 60 to
+# 85, while a third to two thirds of the cores stood idle. The compiles no draw waits for keep the base's 20 %.
+renut_deko3d_draw_compiles_share = 60
+# fable2-nx (2026-12-31): the renderer on its own thread again. The base's default (true, port 1800) puts its work on the game's drawing
+# thread, "for a game whose drawing thread is the limit" it says false. This is one: in the console's heavy scenes that thread needed 122 of
+# a frame's 143 ms (67 of them the renderer's) with the GPU at 85.
+renut_direct = false

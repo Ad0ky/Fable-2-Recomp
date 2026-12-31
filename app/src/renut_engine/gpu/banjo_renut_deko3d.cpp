@@ -46,6 +46,10 @@ extern "C" uint32_t __nx_nv_transfermem_size;  // libnx, weak: read at nvInitial
 // Port 558 (watchdogs-nx, itsv1eds/watchdogs-nx at 8b9573a9, 2026-12-03): plume's Deko3DOptions::discardClears,
 // warpScratchKB and uamMaxGlslKB (plume_deko3d.h says what each does).
 // Port 591 (Theft4-NX U45, ffaa3ac; plume's Deko3DOptions::compileLendDrawOnly says why).
+REXCVAR_DEFINE_BOOL(fable2_diag_vs_kill_late, false, "Fable2/Diagnostics",
+                    "Diagnostic, with fable2_vs_kill_clip: the pixel shaders keep their discard as well, so depth is tested after them as "
+                    "without it (which of the two changes a picture)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(banjo_deko3d_compile_lend_draw_only, true, "Banjo/Renut",
                     "deko3d: a blocking shader compile raises the uam thread to the waiting thread's priority only when "
                     "that thread draws (the game stops for it); a background waiter (the pipeline prebuild worker) "
@@ -1761,6 +1765,7 @@ auto OnlyWhatEnds(Lookup lookup) {
   options.uamMaxGlslKB = uint32_t(std::max<int32_t>(REXCVAR_GET(banjo_deko3d_uam_max_glsl_kb), 0));
   options.asyncCacheReads = Deko3DAsyncCacheReadsOn();     // 2026-10-23
   options.vtxSlotBound = REXCVAR_GET(asura_deko3d_vtx_slot_bound);  // asura-nx
+  options.killClipLate = REXCVAR_GET(fable2_diag_vs_kill_late);
   options.userClipEnable = Deko3DUserClipEnable();  // renut-ultimate, from rr6-nx (2026-11-05)
   options.depthResolve = Deko3DDepthResolveOn();  // sasrt-nx (2026-10-21)
   options.depthResolveLazy = Deko3DDepthResolveLazyOn();  // renut-ultimate (2026-11-08)

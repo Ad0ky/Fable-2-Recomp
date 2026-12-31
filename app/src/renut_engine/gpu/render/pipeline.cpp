@@ -50,6 +50,11 @@ int PointNativeMode() {
 // the same texels read 2x2 at a time with textureGather, 9 reads (tools/deko3d_glsl_opt.py pcfgather, constant 1601).
 // Off: the console measured no gain (C472 8.3 ms either way; it is ALU-bound, not read-bound), and its variants were
 // not in the prebuilt cache, so turning it on compiled them at run time (a 7.5 s stall).
+REXCVAR_DEFINE_BOOL(fable2_vs_kill_clip, true, "Fable2",
+                    "deko3d, with banjo_deko3d_vs_kill_and: a primitive whose vertices are all killed is dropped by the GPU's clipper (constant 914 = 2, "
+                    "clip slot 1) instead of by a discard in the pixel shader. That discard made the GPU test depth and stencil after the shader "
+                    "in every ground, cliff, road and water layer, so their hidden pixels were shaded too. The same pixels. false: the discard")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(fable2_pcf_gather, false, "Fable2",
                     "Shadow filters' 5x5 texel reads done as 9 gathers of 2x2 texels (false: 25 reads as before)");
 
@@ -940,7 +945,9 @@ std::unique_ptr<plume::RenderPipeline> Build(const PipelineKey &key, const Pipel
     spec[spec_count++] = plume::RenderSpecConstant(975, 0);
   // vivapinata-nx (2026-11-12, A/B 151): the early alpha test skipped (constant 976, 1 by default in the GLSL; render/draw.cpp
   // SasrtSpecWordsOf sets [7] bit 9 when vivapinata_shader_noearly is on, but in its off half).
-  if (key.pixel_shader && (key.sasrt_words[7] & 0x200u))
+  // fable2-nx (2026-12-31): and where no colour of the first target is written (the depth passes of leaves and grass): the alpha
+  // is all the shader computes there, and the early test only does it twice (48 instructions against 78).
+  if (key.pixel_shader && ((key.sasrt_words[7] & 0x200u) || (key.output_trim & 7u) == 7u))
     spec[spec_count++] = plume::RenderSpecConstant(976, 0);
   // vivapinata-nx (2026-11-12, A/B 152): the alpha test moved up (constant 977, 0 by default in the GLSL; render/draw.cpp
   // SasrtSpecWordsOf sets [7] bit 10 when vivapinata_shader_earlykill is on, but in its off half).
@@ -974,7 +981,12 @@ std::unique_ptr<plume::RenderPipeline> Build(const PipelineKey &key, const Pipel
   // tools/deko3d_glsl_opt.py vskill). Without a pixel shader to discard, or under a geometry shader, the NaN position as before.
   if (banjo::renut_gpu::VsKillAndOn() && key.pixel_shader && !key.rectangle_list && !key.point_sprite &&
       plume::Deko3DShaderWritesVertexKill(inputs.vertex_shader))
-    spec[spec_count++] = plume::RenderSpecConstant(914, 1);
+  {
+    // fable2-nx (2026-12-31): 2, the kill as a distance of clip slot 1: the pixel shader has no discard for it, so depth and
+    // stencil are tested before it.
+    static const bool clip = REXCVAR_GET(fable2_vs_kill_clip);
+    spec[spec_count++] = plume::RenderSpecConstant(914, clip && plume::Deko3DShaderKillsByClip(inputs.vertex_shader) ? 2 : 1);
+  }
 #endif
 #if defined(PLUME_DEKO3D)
   if (key.pixel_shader && REXCVAR_GET(fable2_pcf_gather) && plume::Deko3DShaderHasSpec(inputs.pixel_shader, 1601)) {
@@ -1651,6 +1663,11 @@ void AddReleaseList(std::vector<std::unique_ptr<Job>> &jobs) {
 // level ever played, and the driver keeps each built pipeline's shaders and
 // code in host memory. What is built stays built.
 
+REXCVAR_DEFINE_BOOL(fable2_prebuild_goes_on, true, "Fable2/GPU",
+                    "The thread that builds pipelines ahead does not stand still for a shader the cache lacks: it queues the compile and goes "
+                    "on to the pipelines whose shaders are there (needs renut_deko3d_draw_compiles_turn). The same pixels. false: it waits")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
 struct Prebuild {
   std::mutex mutex;
   std::condition_variable work;  // a job queued, or stopping
@@ -1722,7 +1739,13 @@ void PrebuildWorker() {
 #endif
     static const bool round_urgent_on = REXCVAR_GET(ssasr_gpu_round_urgent) && !draws_turn;  // ssasr-nx (2026-11-25)
     const bool round_urgent = !fetch_urgent && round_urgent_on && job.for_draw && RoundSpecialised(job.key);
-    const bool urgent = fetch_urgent || round_urgent;
+    // fable2-nx (2026-12-31, fable2_prebuild_goes_on): and the fetch-specialised ones with it. They still waited here for each compile, a
+    // listed one no draw had asked for as well, and with one worker everything behind them waited too: on the console one from the list stood
+    // here for 84 s (its compile among the others' rests), and some hundred pipelines whose shaders were in the cache drew with their
+    // slow stand-ins until then (the GPU at 130 ms a frame, 65 behind it). Built without the wait, each stage whose variant is there
+    // is bound at once, and the missing one's stand-in goes when it is compiled.
+    static const bool goes_on = draws_turn && REXCVAR_GET(fable2_prebuild_goes_on);
+    const bool urgent = (fetch_urgent && !goes_on) || round_urgent;
     if (round_urgent)
       g_round_urgent_builds.fetch_add(1, std::memory_order_relaxed);
     const auto build_start = std::chrono::steady_clock::now();

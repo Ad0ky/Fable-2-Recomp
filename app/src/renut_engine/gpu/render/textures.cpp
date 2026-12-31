@@ -5765,6 +5765,11 @@ void TextureGuestExtent(const TextureFetch &fetch, uint32_t pages[2], uint32_t s
   entry.valid = true;
 }
 
+bool Fable2ResolvedTexture(u32 texture_va) {
+  const auto it = g_textures.find(texture_va);
+  return it != g_textures.end() && it->second && it->second->render_target;
+}
+
 HostTexture *GetResolveTextureLocked(u32 texture_va, plume::RenderFormat format, RenderScale scale,
                                      const d3d::TextureFetchConstant *header_format, uint32_t cover_pixels) {
   return ResolveTarget(texture_va, format, scale, header_format, cover_pixels, false, nullptr);  // port 76 (212)

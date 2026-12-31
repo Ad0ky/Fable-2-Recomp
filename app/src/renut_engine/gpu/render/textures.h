@@ -510,6 +510,7 @@ void CascadeLayersForgetTextureLocked(const HostTexture &dest);
 // pages[1]/sizes[1] its mip chain (a page is 4 KiB of physical memory; a zero
 // page or size is absent).
 void TextureGuestExtent(const TextureFetch &fetch, uint32_t pages[2], uint32_t sizes[2]);
+bool Fable2ResolvedTexture(uint32_t texture_va);  // fable2-nx: the texture of this header is a resolve's target (g_textures; under the lock)
 // banjo-nx (2026-10-23, render-thread round): the memo line TextureGuestExtent will read for this fetch constant.
 void PrefetchTextureGuestExtent(const TextureFetch &fetch);
 

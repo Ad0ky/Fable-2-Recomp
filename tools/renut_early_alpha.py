@@ -74,6 +74,39 @@ def primary(self):
 
 ea.Parser.primary = primary
 
+# fable2-nx (2026-12-31): a shader with a constant table (every Fable 2 shader) has its constants, bools and samplers by name:
+# `#define g_TileOffsetSize g_C(0)`, `#define g_AtmosphericParameters(INDEX) g_C(64 + (INDEX))`, `#define g_DoSpotShadows
+# BANJO_BOOL_135`, g_CliffSampler_Texture2DDescriptorIndex. The tool knew registers only and refused 446 of the game's 451
+# pixel shaders ("variable g_TileOffsetSize"). It now reads the registers behind the names; a sampler's names stay (they are
+# only the arguments of a fetch), and so do the shader's own lines: only the copy is written with registers.
+NAMED_RE = re.compile(r'^#define (g_\w+) (g_C\(\d+\)|BANJO_BOOL_\d+)\s*$')
+NAMED_ARRAY_RE = re.compile(r'^#define (g_\w+)\(INDEX\) g_C\((\d+) \+ \(INDEX\)\)\s*$')
+SAMPLER_NAME_RE = re.compile(r'g_\w+_(?:Texture2D|Texture3D|TextureCube|Sampler)DescriptorIndex')
+_is_uniform_name = ea.is_uniform_name
+ea.is_uniform_name = lambda name: _is_uniform_name(name) or SAMPLER_NAME_RE.fullmatch(name) is not None
+
+
+def registers_for_names(lines):
+    """The lines with every named constant and bool as its register (an array's element only where its index is a number)."""
+    names, arrays = {}, {}
+    for l in lines:
+        if m := NAMED_RE.match(l):
+            names[m.group(1)] = m.group(2)
+        elif m := NAMED_ARRAY_RE.match(l):
+            arrays[m.group(1)] = int(m.group(2))
+    if not names and not arrays:
+        return lines
+    token = re.compile(r'\b(g_\w+)\b(?:\((\d+)\))?')
+
+    def one(m):
+        name, index = m.group(1), m.group(2)
+        if index is None:
+            return names.get(name, name)
+        return f'g_C({arrays[name] + int(index)})' if name in arrays else m.group(0)
+
+    return [l if l.startswith('#') else token.sub(one, l) for l in lines]
+
+
 ALPHA_TEST = 'alphaTest(oC0.w, g_AlphaTestFunc, g_AlphaThreshold);'
 BLEND_SKIP = 'banjoBlendSkip(oC0);'
 TRIM_RE = re.compile(r'oC([0-3]) = banjoTrim\(oC\1, \1u\);')  # banjo_gpu_output_trim (package 28)
@@ -83,7 +116,7 @@ CAST_RE = re.compile(r'\((float[234]?|bool)\)\(')
 def to_tool(lines):
     """The tool's forms, and for each of its lines the index of the shader's own line it came from."""
     out, origin = [], []
-    for i, l in enumerate(lines):
+    for i, l in enumerate(registers_for_names(lines)):
         s = l.strip()
         indent = l[:len(l) - len(l.lstrip())]
         if s == ALPHA_TEST:
@@ -154,7 +187,7 @@ def process(path, trials):
             own_insert += 1
         out = lines[:start] + func.split('\n') + [''] + lines[start:own_insert] + site.split('\n') + lines[own_insert:]
         open(path, 'w', encoding='utf-8', newline='\n').write('\n'.join(out))
-        return outcome, info
+        return outcome, dict(info, key=ea.PASSED[os.path.basename(path)])
     except Exception:
         open(path, 'w', encoding='utf-8', newline='\n').write(own)
         raise
@@ -184,6 +217,9 @@ def main():
             results = pool.map(one, [(p, trials) for p in paths], chunksize=16)
     else:
         results = [one((p, trials)) for p in paths]
+    if '--record' in args:  # fable2-nx (2026-12-31): the copies the self-check passed, for a machine without numpy
+        with open(ea.CHECKED, 'w', encoding='utf-8', newline='\n') as f:
+            f.write('\n'.join(sorted(info['key'] for _, outcome, info in results if outcome == 'copied')) + '\n')
     counts, report = {}, []
     for name, outcome, info in results:
         counts[outcome] = counts.get(outcome, 0) + 1
