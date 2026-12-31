@@ -45,6 +45,7 @@
 #include "renut_engine/gpu/render/cpu_read_watch.h"  // port 2453
 #include "renut_engine/gpu/render/surfaces.h"
 #include "renut_engine/gpu/render/textures.h"  // port 618: NoteResolvedTextureVa
+#include "renut_engine/gpu/shaders/shader_cache.h"
 #include "renut_engine/gpu/render/tile_rules.h"  // port 2273
 #include "renut_engine/gpu/backend/video.h"
 #include "profiler/profiler.h"  // katamari-nx: the frame boundary at Present
@@ -81,6 +82,12 @@ REXCVAR_DEFINE_BOOL(renut_diag_cpu_reads, false, "Renut/Diagnostics",
                     "game reads old bytes (a white or black scene from an auto exposure, noise in a save's picture): the lines say what to give "
                     "sasrt_renut_resolve_readback, nier_resolve_level_readback or renut_resolve_lock_by_memory. The memory is closed until its "
                     "first access: slow, and a file read straight into it fails. From fc4-nx (port 2453)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
+REXCVAR_DEFINE_BOOL(fable2_scene_depth_first, true, "Fable2/GPU",
+                    "The scene's depth is drawn before the screen's shadow mask is made from it, as on the console: the shadows fit what moves. The "
+                    "opaque things that read the mask are drawn twice, first without colours. false: the mask is made from the last frame's depth (a "
+                    "ghost beside whatever moves)")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 using namespace renut::gpu;
@@ -210,10 +217,91 @@ bool ReadVector4(u32 va, float out[4]) {
     native::NoteOcclusionDraw(device, call, false);
 }
 
+// fable2-nx (2026-12-31, fable2_scene_depth_first): Fable II draws its scene between BeginTiling and EndTiling with a one-pass Z pass (flags 6):
+// the console runs the list of the opaque things twice, first for their depth (predication bits 0x55555555), which is copied into a texture
+// at that pass's end (sub_82A6CAD8: predication 1), then for the picture (0xAAAAAAAA), whose first part is the screen's shadow mask, made from
+// that depth (sub_821CCF58: predication 2). Run once in the order it is recorded, the mask is made before the depth: from the last frame's, and
+// a shadow's outline stays behind whatever moves. So the mask's function has the list of the opaque things drawn for its depth first, then
+// the game's own copy of the depth made (sub_821CCF58's hook below), and the game's call of the list draws the picture. What does not read the
+// mask (texture 8) is drawn whole the first time and left out the second: the ground, and the far trees, small pictures of them made at the
+// frame's start, which the game's list gives only once. In the first the others draw no colour (the renderer leaves their pixel shader out
+// where it discards nothing) and lie a hair behind their place, so that the second draws each pixel it drew before.
+enum class ScenePass : u8 { kNone, kDepth, kPicture };
+ScenePass g_scene_pass = ScenePass::kNone;  // (the thread that draws the scene: only it is inside)
+bool g_scene_colours_off = false;           // kDepth: the device has no colour writes and the bias now
+float g_scene_bias = 0.0f, g_scene_bias_game = 0.0f;
+struct SceneDepthCounts {
+  u32 frames = 0, depth_draws = 0, whole_draws = 0, picture_draws = 0, left_out = 0, unknown = 0;
+};
+SceneDepthCounts g_scene_counts;
+
+void SceneColours(u32 device, bool on) {
+  FlushDeferredVertices(device);
+  native::Device d = native::DeviceAt(device);
+  if (!d)
+    return;
+  u32 mask = 0;
+  for (u32 i = 0; on && i < 4; ++i) {
+    if (d.W(native::off::RenderTargets + i * 4))
+      mask |= (d.W(native::setters::kColorWriteEnable + i * 4) & 0xF) << (i * 4);
+  }
+  if ((d.W(native::off::ColorMask) & 0xFFFF) != mask) {
+    d.SetW(native::off::ColorMask, native::Insert(d.W(native::off::ColorMask), mask, 0, 16));
+    d.Dirty(native::setters::kPendingStates, u64(1) << 37);
+  }
+  const float bias = d.F(0x2A54);  // RsDepthBias's
+  if (!on) {
+    if (!g_scene_colours_off || bias != g_scene_bias) {
+      g_scene_bias_game = bias;
+      const u32 test = (d.W(native::off::DepthControl) >> 4) & 7;
+      const float behind = 0x1p-20f;  // two steps of the 24-bit float depth
+      g_scene_bias = bias + (test == 4 || test == 6 ? -behind : behind);  // (the scene's far plane is at 0)
+      native::setters::RsDepthBias(d, std::bit_cast<u32>(g_scene_bias));
+    }
+  } else if (g_scene_colours_off && bias == g_scene_bias) {
+    native::setters::RsDepthBias(d, std::bit_cast<u32>(g_scene_bias_game));
+  }
+  g_scene_colours_off = !on;
+}
+// Before a draw of the scene's opaque things. false: it is not for this pass.
+[[gnu::noinline]] bool SceneDrawNow(u32 device) {
+  native::Device d = native::DeviceAt(device);
+  if (!d)
+    return true;
+  constexpr u32 kShadowMaskTexture = 8;
+  bool reads_mask = false;
+  if (const u32 shader = d.W(native::setters::kPixelShader)) {
+    const ShaderCacheEntry *entry = nullptr;
+    if (const ShaderRecord *const record = ShaderRecordAt(shader, RecordKind::PixelShader))
+      entry = record->entry;
+    else if (!InPlaceShaderEntry(shader, RecordKind::PixelShader, &entry))  // (Fable II's lie in its own memory)
+      entry = nullptr;
+    g_scene_counts.unknown += !entry;
+    reads_mask = !entry || (entry->textureFetchMask >> kShadowMaskTexture & 1);  // (not known: drawn twice)
+  }
+  if (g_scene_pass == ScenePass::kPicture) {
+    ++(reads_mask ? g_scene_counts.picture_draws : g_scene_counts.left_out);
+    return reads_mask;
+  }
+  ++(reads_mask ? g_scene_counts.depth_draws : g_scene_counts.whole_draws);
+  if (!reads_mask) {
+    if (g_scene_colours_off)
+      SceneColours(device, true);
+  } else {
+    SceneColours(device, false);  // (each time: the game may have set them since)
+  }
+  return true;
+}
+[[gnu::always_inline]] inline bool SceneDraw(u32 device) {
+  return g_scene_pass == ScenePass::kNone || SceneDrawNow(device);
+}
+
 // void D3DDevice_DrawVertices(D3DDevice*, D3DPRIMITIVETYPE, UINT StartVertex,
 //                             UINT VertexCount) [0x821FB880]
 // Port 1419: with DrawIndexedVertices below: the usual draw queued from its words (QueuePlainDraw), any other DrawPlainOther's.
 void D3DDevice_DrawVertices_hook(u32 device, u32 primitive, u32 start_vertex, u32 vertex_count) {
+  if (!SceneDraw(device)) [[unlikely]]
+    return;
   QueuePlainDraw(device, primitive, start_vertex, vertex_count, 0, false);
 }
 
@@ -265,6 +353,8 @@ namespace {
 //                                    UINT StartIndex, UINT IndexCount) [0x8263F358]
 void D3DDevice_DrawIndexedVertices_hook(u32 device, u32 primitive, u32 base_vertex,
                                         u32 start_index, u32 index_count) {
+  if (!SceneDraw(device)) [[unlikely]]
+    return;
   QueuePlainDraw(device, primitive, start_index, index_count, base_vertex, true);
 }
 
@@ -277,6 +367,8 @@ void D3DDevice_DrawIndexedVertices_hook(u32 device, u32 primitive, u32 base_vert
 void D3DDevice_DrawIndexedTessellatedVertices_hook(u32 device, u32 primitive, u32 base_vertex,
                                                    u32 start_index, u32 index_count) {
   if (!Active(device))
+    return;
+  if (!SceneDraw(device)) [[unlikely]]
     return;
   DrawCall call;
   call.primitive = primitive;
@@ -302,6 +394,8 @@ void D3DDevice_DrawIndexedTessellatedVertices_hook(u32 device, u32 primitive, u3
 // for the renderer the same draw as the indexed one's, the patches counted from StartVertex.
 void D3DDevice_DrawTessellatedVertices_hook(u32 device, u32 primitive, u32 start_vertex, u32 patch_count) {
   if (!Active(device))
+    return;
+  if (!SceneDraw(device)) [[unlikely]]
     return;
   DrawCall call;
   call.primitive = primitive;
@@ -334,6 +428,8 @@ void D3DDevice_DrawVerticesUP_hook(u32 device, u32 primitive, u32 vertex_count, 
                                    u32 stride) {
   if (!Active(device) || !data)
     return;
+  if (!SceneDraw(device)) [[unlikely]]
+    return;
   if (!UpDrawFits(vertex_count, stride, 0, 0)) [[unlikely]]
     return SayNoSuchUpDraw(primitive, vertex_count, stride, 0);  // port 2327
   DrawCall call;
@@ -357,6 +453,8 @@ void D3DDevice_DrawIndexedVerticesUP_hook(u32 device, u32 primitive, u32 min_ver
                                           u32 num_vertices, u32 index_count, u32 index_data,
                                           u32 index_format, u32 vertex_data, u32 stride) {
   if (!Active(device) || !index_data || !vertex_data)
+    return;
+  if (!SceneDraw(device)) [[unlikely]]
     return;
   // deadpool-nx (deadpool_up_min_vertex): the vertices the indices can name only (D3D: MinVertexIndex <= every index <
   // MinVertexIndex + NumVertices); BindStreams reads from base vertex + the lowest index, the same vertex as before.
@@ -435,6 +533,7 @@ void D3DDevice_DrawIndexedVerticesUP_hook(u32 device, u32 primitive, u32 min_ver
   return scratch;
 }
 u32 D3DDevice_BeginVertices_hook(u32 device, u32 primitive, u32 vertex_count, u32 stride) {
+  SceneDraw(device);
   if (const u32 scratch = QueueBeginUsual(device, primitive, vertex_count, stride)) [[likely]]
     return scratch;
   return BeginVerticesOther(device, primitive, vertex_count, stride);
@@ -1109,6 +1208,99 @@ BANJO_RENUT_HOOK_RAW(ProcessAndProcessAndProcess1500_822A5F80) {
 BANJO_RENUT_HOOK_RAW(ProcessAndProcessAndProcess1482_8227F0B0) {
   ctx.r3.u64 = EndTilingImpl(ctx.r3.u32, true, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32, ctx.r7.u32, float(ctx.f1.f64),
                              ctx.r9.u32, ctx.r10.u32);
+}
+// fable2-nx (2026-12-31, fable2_scene_depth_first; ScenePass above). sub_82236EE8(layers, view, r5) draws the scene: its preparation with the
+// shadow mask (sub_821CCF58(view, targets)), the opaque things (sub_82236FD0(layers + 40, view, r5)), the copy of the depth, and what lies over them
+// (sub_82236FD0(layers + 56, ..)). Only the thread that draws comes here.
+REX_EXTERN(__imp__sub_82A6CC18);
+REX_EXTERN(ProcessAndProcessAndProcess1515_82A6CAD8);
+REX_EXTERN(__imp__ProcessAndProcessAndProcess900_82236FD0);
+REX_EXTERN(__imp__ProcessAndProcessAndProcess928_82236EE8);
+REX_EXTERN(__imp__ProcessAndProcessAndProcess1463_821CCF58);
+REX_EXTERN(__imp__ProcessAndProcessAndProcess1161_821A4F60);
+static struct {
+  u32 layers = 0, view = 0, last = 0;
+  bool depth_done = false;
+} g_scene;
+static bool SceneDepthFirstOn() {
+  static const bool on = REXCVAR_GET(fable2_scene_depth_first);
+  return on;
+}
+BANJO_RENUT_HOOK_RAW(ProcessAndProcessAndProcess928_82236EE8) {
+  const auto before = g_scene;
+  g_scene = {ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, false};
+  __imp__ProcessAndProcessAndProcess928_82236EE8(ctx, base);
+  g_scene = before;
+}
+BANJO_RENUT_HOOK_RAW(ProcessAndProcessAndProcess900_82236FD0) {
+  const bool picture = g_scene.depth_done && ctx.r3.u32 == g_scene.layers + 40;
+  if (picture)
+    g_scene_pass = ScenePass::kPicture;
+  __imp__ProcessAndProcessAndProcess900_82236FD0(ctx, base);
+  if (picture) {
+    g_scene_pass = ScenePass::kNone;
+    g_scene.depth_done = false;
+  }
+}
+BANJO_RENUT_HOOK_RAW(ProcessAndProcessAndProcess1463_821CCF58) {
+  const u32 layers = g_scene.layers, view = g_scene.view, device = LoadU32(0x8336019C);
+  // (nothing opaque to draw, or no shadows: dword 0x83496CC8 is what the mask's function asks for first)
+  if (layers && device && ctx.r3.u32 == view && !g_scene.depth_done && g_scene_pass == ScenePass::kNone && SceneDepthFirstOn() &&
+      LoadU32(0x83496CC8) && ((LoadU32(layers + 48) - LoadU32(layers + 44)) & ~3u) && !IsRecordingCommandBuffer(device)) {
+    const u64 r3 = ctx.r3.u64, r4 = ctx.r4.u64, lr = ctx.lr;
+    const auto every_tile = [device] {
+      native::NoteRingPredication(device, 0);
+      native::SetPredication(native::DeviceAt(device), 0);
+    };
+    every_tile();
+    g_scene_pass = ScenePass::kDepth;
+    ctx.r3.u64 = layers + 40;
+    ctx.r4.u64 = view;
+    ctx.r5.u64 = g_scene.last;
+    __imp__ProcessAndProcessAndProcess900_82236FD0(ctx, base);
+    if (g_scene_colours_off)
+      SceneColours(device, true);
+    g_scene_pass = ScenePass::kNone;
+    // The game's copy of the depth, as sub_82236EE8 chooses it.
+    const u32 targets = LoadU32(view + 20);
+    const auto *bytes = GuestPtr<const u8>(targets);
+    ctx.r3.u64 = layers;
+    ctx.r4.u64 = view;
+    if (bytes && !bytes[104] && LoadU32(targets + 20) != 1)
+      __imp__sub_82A6CC18(ctx, base);
+    else
+      ProcessAndProcessAndProcess1515_82A6CAD8(ctx, base);
+    every_tile();
+    g_scene.depth_done = true;
+    SceneDepthCounts &c = g_scene_counts;
+    if (++c.frames == 300) {  // (the picture's draws: of the frames before)
+      static u32 said = 0;
+      if (said++ < 40)
+        RGPU_INFO("[fable2] scene depth first: each frame {} draws for the depth alone, {} whole; then {} for the picture, {} left out ({} with an unknown shader) "
+                  "(fable2_scene_depth_first)", c.depth_draws / c.frames, c.whole_draws / c.frames, c.picture_draws / c.frames,
+                  c.left_out / c.frames, c.unknown / c.frames);
+      c = {};
+    }
+    ctx.r3.u64 = r3;
+    ctx.r4.u64 = r4;
+    ctx.lr = lr;
+  }
+  __imp__ProcessAndProcessAndProcess1463_821CCF58(ctx, base);
+}
+// The water layers (sub_821A4F60) keep a count of their own: each is counted up when the scene is prepared (sub_821C8EB0) and down when it is
+// drawn, and the last one down empties the list of the frame's waters (834A4BA0). One of them is among the opaque things, so the pass for the
+// depth would count it down once more: the count fell by one a frame, the list was never emptied again, and leaving the level left waters in
+// it that were gone (a crash on the way to the main menu, 2026-12-31). So that pass counts it up first; it is then not the last one either.
+BANJO_RENUT_HOOK_RAW(ProcessAndProcessAndProcess1161_821A4F60) {
+  constexpr u32 kWaterLayersLeft = 0x8335F780;
+  if (g_scene_pass == ScenePass::kDepth)
+    StoreU32(kWaterLayersLeft, LoadU32(kWaterLayersLeft) + 1);
+  __imp__ProcessAndProcessAndProcess1161_821A4F60(ctx, base);
+  if (const i32 left = i32(LoadU32(kWaterLayersLeft)); left < 0) [[unlikely]] {
+    static u32 said = 0;
+    if (said++ < 8)
+      RGPU_WARN("[fable2] the count of the scene's water layers fell to {}: the frame's list of waters is not emptied", left);
+  }
 }
 // fable2-nx (2026-12-30): BeginZPass / EndZPass (ports 2008, 2179) not bound at Fable 2's addresses yet: post_codegen's
 // unhooked_d3d_check says whether the game reaches them (Katamari's sub_824F0610 / sub_824F0958 are other functions here).
