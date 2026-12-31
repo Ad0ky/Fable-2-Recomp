@@ -14,6 +14,14 @@ rewrites the call into REX_GUEST_CAS(...), which the generated pch defines as __
 sequentially consistent ordering: the same loop with acquire/release exclusives (ldaxr / stlxr) and no trailing
 barrier. That is still stronger than what the PowerPC code had.
 
+Port 2365 (re_tasm-nx, daitama, 2026-12-08, a crash on its console): not quite so. The 360's cores run in order, so many
+games take a lock with a bare lwarx / stwcx. and give it back with one, without isync or lwsync: nothing that stands behind
+the lock is read before it is held there. The A57 reads ahead, and what a lock protects was read before the lock was held,
+or seen after it was given back. The compare-and-swaps that are left here (compare and exchange, bits set and cleared) and
+the plain exchanges (rex/ppc/interlocked.h) are what locks are made of: they take with acquire and give with release. The
+counting loops, nearly all there are (2,784 of Beautiful Katamari's 2,825), keep the order below: interlocked.py makes
+them, and a reference count orders nothing on the 360 either.
+
   - REX_GUEST_CAS_LEGACY defined: the old builtin (build-time off switch).
   - On AArch64 the byte g_rex_atomic_legacy_barrier (defined by the runtime, sdk/src/core/atomic_posix.cpp; the app
     sets it from its key) puts the `dmb ish` back at run time: the A/B on the console without a second build.
@@ -61,6 +69,16 @@ extern "C" __attribute__((visibility("hidden"))) unsigned char g_rex_guest_cas_s
 // so the exclusive load must give that order itself. (lwsync, sync and eieio are fences of their own: guest_fences.py.)
 #define REX_GUEST_CAS_ORDER @ORDER@
 #endif
+#ifndef REX_GUEST_CAS_LOCK_ORDER
+// Port 2365: a game's own locks (tools/guest_cas.py). REX_GUEST_LOCKS_RELAXED (CMake RENUT_GUEST_LOCKS_ORDERED=OFF): as the counts.
+#if defined(REX_GUEST_LOCKS_RELAXED)
+#define REX_GUEST_CAS_LOCK_ORDER REX_GUEST_CAS_ORDER
+#define REX_GUEST_CAS_LOCK_FAIL __ATOMIC_RELAXED
+#else
+#define REX_GUEST_CAS_LOCK_ORDER __ATOMIC_ACQ_REL
+#define REX_GUEST_CAS_LOCK_FAIL __ATOMIC_ACQUIRE
+#endif
+#endif
 template <typename T, typename E, typename D>
 [[gnu::always_inline]] static inline bool RexGuestCas(T* p, E e, D d) noexcept {
 #if defined(REX_NX_CENSUS_ON)
@@ -72,15 +90,16 @@ template <typename T, typename E, typename D>
   // lwsync / sync / eieio (REX_GUEST_LWSYNC and kin, tools/guest_fences.py; Blur has no isync), so the exclusives
   // need no acquire or release of their own: ldxr / stxr. Exact with respect to the 360's memory model.
   // renut-ultimate (2026-11-17): REX_GUEST_CAS_ORDER, acquire in a game with isync (above).
+  // Port 2365: exact by the letter of that model, not by what the 360's in-order cores do: REX_GUEST_CAS_LOCK_ORDER.
   // renut-ultimate (2026-12-09, game-code idea 78; docs/game-code-ideas.md): the relaxed form without the run-time
   // switch (blur_guest_cas_relaxed, on by default): no load and branch of g_rex_guest_cas_seq_cst at every guest
   // compare-and-swap (the PGO run's busiest copy makes two per call). The key is not read in such a build.
   // REX_GUEST_CAS_RUNTIME_SWITCH (CMake RENUT_GUEST_CAS_FIXED=OFF): the key's switch back.
 #if !defined(REX_GUEST_CAS_RUNTIME_SWITCH)
-  return __atomic_compare_exchange_n(p, &expected, static_cast<T>(d), false, REX_GUEST_CAS_ORDER, __ATOMIC_RELAXED);
+  return __atomic_compare_exchange_n(p, &expected, static_cast<T>(d), false, REX_GUEST_CAS_LOCK_ORDER, REX_GUEST_CAS_LOCK_FAIL);
 #else
   if (!g_rex_guest_cas_seq_cst) [[likely]]
-    return __atomic_compare_exchange_n(p, &expected, static_cast<T>(d), false, REX_GUEST_CAS_ORDER, __ATOMIC_RELAXED);
+    return __atomic_compare_exchange_n(p, &expected, static_cast<T>(d), false, REX_GUEST_CAS_LOCK_ORDER, REX_GUEST_CAS_LOCK_FAIL);
 #endif
 #endif
   const bool swapped = __atomic_compare_exchange_n(p, &expected, static_cast<T>(d), false, __ATOMIC_SEQ_CST,
@@ -140,8 +159,8 @@ def main():
             new_text = text.replace(anchor, block + anchor, 1)
         if not a.check:
             open(pch, 'w', encoding='utf-8', newline='\n').write(new_text)
-    print('guest_cas%s: %d compare-and-swap sites %s in %d files (%d already in that form); %d isync: the relaxed '
-          'form is %s' % (' (check only)' if a.check else '', sites, 'restored' if a.undo else 'rewritten', changed,
+    print('guest_cas%s: %d compare-and-swap sites %s in %d files (%d already in that form); %d isync: the counts are %s, the '
+          'locks acquire and release (port 2365)' % (' (check only)' if a.check else '', sites, 'restored' if a.undo else 'rewritten', changed,
                           present, isyncs, 'acquire (ldaxr / stxr)' if isyncs else 'relaxed (ldxr / stxr)'))
 
 

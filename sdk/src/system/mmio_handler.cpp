@@ -64,7 +64,8 @@ rex::system::display_registers::File g_display_registers;
   return g_display_registers.Read(address, [] {
     system::X_VIDEO_MODE mode;
     kernel::xboxkrnl::VdQueryVideoMode(&mode);
-    return rex::system::display_registers::Mode{uint32_t(mode.display_width), uint32_t(mode.display_height)};
+    return rex::system::display_registers::Mode{uint32_t(mode.display_width), uint32_t(mode.display_height),
+                                                kernel::xboxkrnl::VdDisplayLine(mode)};  // port 2390
   });
 }
 }  // namespace

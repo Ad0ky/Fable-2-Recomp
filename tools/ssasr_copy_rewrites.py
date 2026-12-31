@@ -70,7 +70,7 @@ def loose_forward(out):
                 prev = next((out[k] for k in range(j - 1, i, -1) if gen.EA.match(out[k])), '')
                 if 'r1' in prev:
                     break
-            if re.match(r'^\s*(?:' + re.escape(src) + r'|' + reg_r1 + r')\.\w+ = ', l):
+            if gen.writes_scalar(l, src) or gen.writes_scalar(l, reg_r1):  # port 2436
                 break
     return out, count
 
@@ -78,6 +78,32 @@ def loose_forward(out):
 HEAD = re.compile(r'^(\[\[[\w:, ]+\]\] |BANJO_HOT_ROOT_SPEC )?static (?:inline )?void f_sub_([0-9A-F]{8})\(PPCContext& __restrict ctx, uint8_t\* base, '
                   r'\[\[maybe_unused\]\] S& s(?:, [^()]*)?\) \{$')  # renut-ultimate 2026-12-13, idea 163: the roots and the members by reference too
 DECL = '\t[[maybe_unused]] simde__m128i {};  /*raw decl*/'
+# Port 2436 (F3NX 1.0.3): a copy that is not made afresh kept the raw pairs of the rule it was made with, wrong ones too (port 974's note).
+# They are taken back first and made again under today's rule. RENUT_RAW_REMAKE=0 in the environment: left as they are.
+REMAKE = os.environ.get('RENUT_RAW_REMAKE', '1') != '0'
+RAW_LOAD = re.compile(r'^(\s*)/\*raw\*/ rraw_(\w+) = (simde_mm_load_si128\(\(simde__m128i\*\)REX_RAW_ADDR\(ea\)\)); '
+                      r'simde_mm_store_si128\(\(simde__m128i\*\)(\w+)\.u8, REX_BSWAP128\(rraw_\2\)\);$')
+RAW_STORE = re.compile(r'^(\s*if \(s\.Note\(\(u32\)\(ea\), 16\)\) (?:REX_CARD\(ea\), )?simde_mm_store_si128\(\(simde__m128i\*\)'
+                       r'REX_RAW_ADDR\(ea\), )rraw_(\w+)\);$')
+RAW_DECL = re.compile(r'^\s*\[\[maybe_unused\]\] simde__m128i rraw_\w+;  /\*raw decl\*/$')
+
+
+def unraw(body):
+    """The body as it was before the raw pairs; unchanged when one of them has a form this does not know (another tool's work)."""
+    out = []
+    for l in body:
+        if RAW_DECL.match(l):
+            continue
+        m = RAW_LOAD.match(l)
+        if m and m.group(2) == m.group(4):
+            l = f'{m.group(1)}simde_mm_store_si128((simde__m128i*){m.group(4)}.u8, REX_BSWAP128({m.group(3)}));'
+        m = RAW_STORE.match(l)
+        if m:
+            l = f'{m.group(1)}REX_BSWAP128(simde_mm_load_si128((simde__m128i*){m.group(2)}.u8)));'
+        if 'rraw_' in l:
+            return body
+        out.append(l)
+    return out
 
 
 def patch(path, check):
@@ -94,16 +120,18 @@ def patch(path, check):
         if end is None:
             break
         body = lines[k + 1:end]
+        was, body = body, unraw(body) if REMAKE else body  # port 2436
         declared = {re.search(r'simde__m128i (\w+);', l).group(1) for l in body if l.endswith('/*raw decl*/')}
         new, counts, raws = gen.rewrite(body)
         new, totals_l = loose_forward(new)
         totals['lfwd'] += totals_l
         add = [DECL.format(r) for r in raws if r not in declared]
-        if new != body or add:
+        if new != body or add or body is not was:
             new = add + new
-            lines[k + 1:end] = new
-            changed = True
-            end = k + 1 + len(new)
+            if new != was:
+                lines[k + 1:end] = new
+                changed = True
+                end = k + 1 + len(new)
         totals['raw'] += counts['raw']
         totals['fwd'] += counts['fwd']
         k = end + 1

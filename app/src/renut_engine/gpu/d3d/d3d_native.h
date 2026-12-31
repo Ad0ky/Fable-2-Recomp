@@ -37,6 +37,9 @@
 #include "renut_engine/gpu/guest/guest_memory.h"
 #include "renut_engine/gpu/occlusion_count_rule.h"  // port 2021: QueryForm
 
+namespace renut::gpu {
+struct DrawCall;  // render/draw.h (port 2474)
+}
 namespace renut::gpu::native {
 
 // banjo-nx (2026-10-26, banjo_renut_tags): the device chunks the native layer writes, per recording device. A recorded
@@ -776,6 +779,13 @@ bool AnswerOcclusionQuery(u32 query, QueryForm form = QueryForm::kBitAt20);  // 
 void AnswerOcclusionQueryBatch(u32 batch);
 // Port 395 (Gears-NX, renut_occlusion_real): a port's D3DQuery_Issue hook (d3d/hooks/state.cpp RENUT_D3DQUERY_ISSUE_HOOK).
 void NoteOcclusionIssue(u32 query, u32 flags);
+// Port 2474 (remember-me-nx, renut_occlusion_box_history; d3d/hooks/state.cpp): whether the draws of the device are those of an open query whose
+// boxes are kept; and one of them, before it is queued. 'written_later': its vertices (Begin*Vertices).
+extern std::atomic<u32> g_occlusion_boxes_device;
+[[gnu::always_inline]] inline bool OcclusionBoxesOpen(u32 device) {
+  return device && g_occlusion_boxes_device.load(std::memory_order_relaxed) == device;
+}
+void NoteOcclusionDraw(u32 device, const DrawCall &call, bool written_later);
 // pgr3-nx (2026-12-01): the newest of a query's pairs the GPU has written, in guest samples (d3d/hooks/state.cpp).
 enum OcclusionAnswer : int {
   kOcclusionOff = -3,      // real queries off: answer as before

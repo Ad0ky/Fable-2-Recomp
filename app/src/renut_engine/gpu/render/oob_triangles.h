@@ -28,6 +28,12 @@ constexpr bool TrianglePast(uint32_t a, uint32_t b, uint32_t c, int64_t base, ui
   return base + int64_t(low) < 0 || (base + int64_t(high) + 1) * int64_t(stride) > int64_t(size);
 }
 
+// Port 2473 (majistic-nx, kelvynzucco, 2026-12-08): whether a draw's indices are its vertices' numbers at all. A shader with a fetch by a number
+// of its own (vfetch in its code: Renut's bound fetches and its fetches by address) takes the index apart: Majin and the Forsaken Kingdom
+// draws a wall's pieces as one list whose indices go on past the buffer, vertex = index % vertices, piece = index / vertices. The 360 reads
+// nothing past the range there, and every piece but the first was cut away (pillars, walls and roofs missing).
+constexpr bool IndexIsVertex(bool bound_fetches, uint32_t memory_fetches) { return !bound_fetches && memory_fetches == 0; }
+
 // 'index(i)': the list's i-th index (byte-swapped already); 'base': the draw's base vertex; 'limit': stream 0's vertex
 // count by its fetch constant. Returns the triangles to draw.
 template <class IndexFn>

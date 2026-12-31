@@ -30,4 +30,21 @@ constexpr bool SelectOfNothing(uint32_t readable, uint32_t writable, uint32_t fa
   return (readable | writable | failed) == 0;
 }
 
+// Port 2313 (DI-nx, ramonDias07, 2026-12-30; net_select_empty_wait): how long such a select sleeps before its answer, in
+// microseconds: the time the game gave, 100 ms at most; none for ever or for a time below 0.
+constexpr uint32_t SelectOfNothingNap(bool timed, int32_t seconds, int32_t microseconds) {
+  constexpr int64_t kMost = 100'000;
+  const int64_t asked = timed ? int64_t(seconds) * 1'000'000 + microseconds : 0;
+  return uint32_t(asked < 0 ? 0 : asked < kMost ? asked : kMost);
+}
+
+// Port 2440 (farcry3-nx, markaurel13, 2026-11-24): a select whose sockets have no descriptor of the host (offline ones), with a
+// time given: nothing can come in, so it is that time's sleep and 0, as on a console without a network. Asked of the Switch's
+// service it took one of its few sessions for nothing, and that port saw it stand still there even with a time of 0.
+// Microseconds to sleep; -1: the host is asked (a socket of the host's, or no time given: it waits, as the console does).
+constexpr int64_t SelectOnlySleeps(int host_descriptors, bool timed, int64_t seconds, int64_t microseconds) {
+  if (host_descriptors > 0 || !timed || seconds < 0 || microseconds < 0) return -1;
+  return seconds * 1000000 + microseconds;
+}
+
 }  // namespace rex::kernel::xam

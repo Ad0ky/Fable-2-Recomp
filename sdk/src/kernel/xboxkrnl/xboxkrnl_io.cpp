@@ -32,6 +32,7 @@
 #include <rex/filesystem/guest_path_rules.h>  // port 566
 #include <rex/filesystem/repeat_log.h>  // port 804
 #include <rex/filesystem/utility_device_rules.h>  // port 897
+#include <rex/filesystem/write_behind.h>  // port 2592
 #include <rex/runtime.h>  // port 897: StfsCreateDevice (user_data_root)
 #include <filesystem>  // port 897
 #include <system_error>  // port 897
@@ -80,7 +81,7 @@ extern "C" void RexBootMark(const char* stage);  // prototype-nx: ui/windowed_ap
  * A monotonic clock read per call is a few nanoseconds next to a trip to the SD. It is on.
  */
 REXCVAR_DEFINE_INT32(masseffect_io_warning_ms, 8, "Filesystem",
-                     "Logs a warning for every open or read that takes more than this many ms (0 = never).");
+                     "Logs a warning for every open, read or write that takes more than this many ms (0 = never).");
 REXCVAR_DEFINE_INT32(masseffect_io_us_per_kb, 0, "Filesystem",
                      "Diagnostic (Mac): every NtReadFile sleeps this many microseconds per KiB read after the read, to "
                      "emulate the Switch SD card (~100 = 13 ms per 128 KiB); 0 = off.");
@@ -421,10 +422,10 @@ void WriteSummaryIo(int32_t period_s) {
   const auto ranges = rex::filesystem::ReadStatsRanges();
   const uint64_t ranges_total = ranges.hits + ranges.failures;
   REXKRNL_INFO(
-      "[io] range-cache: {} hits / {} misses ({:.0f} %), {:.1f} MB from RAM against {:.1f} MB "
+      "[io] range-cache: {} hits ({} inside a larger read) / {} misses ({:.0f} %), {:.1f} MB from RAM against {:.1f} MB "
       "from the SD; {} live entries ({:.1f} MB of {} cap), {} evictions; not cached: {} below the "
       "floor of {} KB, {} above the ceiling, {} from the load sweep ({:.1f} MB){}",
-      ranges.hits, ranges.failures,
+      ranges.hits, ranges.inside, ranges.failures,
       ranges_total ? 100.0 * double(ranges.hits) / double(ranges_total) : 0.0,
       ranges.bytes_ram / (1024.0 * 1024.0), ranges.bytes_disk / (1024.0 * 1024.0), ranges.inputs,
       ranges.bytes_live / (1024.0 * 1024.0), ranges.cap_mb, ranges.cap_drops, ranges.low_floor,
@@ -469,6 +470,16 @@ void WriteSummaryIo(int32_t period_s) {
     REXKRNL_WARN("[io] SLOW: read {} bytes of '{}' at {} took {:.1f} ms{}", bytes, path,
                  displacement, us / 1000.0, reread ? " (REREAD)" : "");
   }
+}
+
+// Port 2593 (brazuca-nx, xsaja, 2026-12-28): the slow writes too: a game that a card stopped while it wrote left no line. At most 100, of
+// their own: a save's many small writes do not take the lines of the reads.
+[[gnu::noinline]] static void NoteWrite(uint64_t us, uint32_t bytes, const std::string_view path) {
+  const int32_t warning_ms = REXCVAR_GET(masseffect_io_warning_ms);
+  if (warning_ms <= 0 || us < static_cast<uint64_t>(warning_ms) * 1000ull) return;
+  static std::atomic<uint32_t> told{0};
+  if (told.fetch_add(1, std::memory_order_relaxed) < 100)
+    REXKRNL_WARN("[io] SLOW: write of {} bytes to '{}' took {:.1f} ms", bytes, path, us / 1000.0);
 }
 
 /*
@@ -581,6 +592,17 @@ AsyncReads& Async() {
   return a;
 }
 
+// Port 2434 (fc4-nx, Steammaker212, 2026-12-30): a read of a game file that fails is said, by the path's 1st, 2nd, 4th... failure: a damaged
+// file or card showed as a level that never loads, or as the disc error's box, with nothing about which file. The file's end is no failure.
+constexpr bool ReadFailed(X_STATUS status) {
+  return XFAILED(status) && status != X_STATUS_END_OF_FILE;
+}
+[[gnu::cold, gnu::noinline]] void NoteReadFailure(XFile& file, X_STATUS status, uint64_t offset, uint32_t length, uint32_t got) {
+  if (rex::filesystem::RepeatedFailureLogged(file.path()))
+    REXKRNL_ERROR("[io] a read FAILED: '{}' at {}, {} bytes asked for, {} read, status {:08X}", file.path(), offset, length, got,
+                  uint32_t(status));
+}
+
 void AsyncReadMain() {
   AsyncReads& a = Async();
   for (;;) {
@@ -596,6 +618,8 @@ void AsyncReadMain() {
     const X_STATUS result = r.file->Read(r.buffer, r.length, r.offset, &bytes_read, r.apc_context);
     ReleasePendingRange(r.pending_slot);  // pgr3-nx (2026-12-03): its bytes written, their pages marked
     const uint64_t t1 = NowUs();
+    if (ReadFailed(result)) [[unlikely]]
+      NoteReadFailure(*r.file, result, r.offset, r.length, bytes_read);  // port 2434
     NoteRead(t1 - t0, bytes_read, r.file->path(), r.offset);
     MaybeSummaryIo(t1);
     if (r.iosb) {
@@ -1190,6 +1214,8 @@ u32 NtReadFile_entry(u32 file_handle, u32 event_handle, mapped_void apc_routine_
       }
       const uint64_t io_us_end = NowUs();
       NoteRead(io_us_end - io_us_start, bytes_read, file->path(), displacement);
+      if (ReadFailed(result)) [[unlikely]]
+        NoteReadFailure(*file, result, displacement, buffer_length, bytes_read);  // port 2434
       if (rex::system::waitreg::WaitTraceOpen()) [[unlikely]]  // port 1315
         rex::system::waitreg::WaitTraceMark("file read", rex::system::waitreg::NowNs() - (io_us_end - io_us_start) * 1000);
       MaybeSummaryIo(io_us_end);
@@ -1309,12 +1335,15 @@ u32 NtReadFileScatter_entry(u32 file_handle, u32 event_handle, mapped_void apc_r
       uint32_t bytes_read = 0;
       const bool profile = load_profile::ReadsTracked();
       const uint64_t profile_start = profile ? load_profile::NowUs() : 0;
+      const uint64_t from = byte_offset_ptr ? static_cast<uint64_t>(*byte_offset_ptr) : file->position();  // port 2434
       result = file->ReadScatter(segment_array.guest_address(), length,
                                  byte_offset_ptr ? static_cast<uint64_t>(*byte_offset_ptr) : -1,
                                  &bytes_read, apc_context.guest_address());
       if (profile) {
         load_profile::AddRead(bytes_read, load_profile::NowUs() - profile_start);
       }
+      if (ReadFailed(result)) [[unlikely]]
+        NoteReadFailure(*file, result, from, length, bytes_read);
       StoreIoStatus(IosbHost(io_status_block), result, bytes_read, IosbStatusLast());  // port 1012
 
       // Queue the APC callback. It must be delivered via the APC mechanism even
@@ -1395,9 +1424,11 @@ u32 NtWriteFile_entry(u32 file_handle, u32 event_handle, u32 apc_routine, mapped
     if (true || file->is_synchronous()) {
       // Synchronous request.
       uint32_t bytes_written = 0;
+      const uint64_t io_us_start = NowUs();
       result = file->Write(buffer.guest_address(), buffer_length,
                            byte_offset_ptr ? static_cast<uint64_t>(*byte_offset_ptr) : -1,
                            &bytes_written, apc_context.guest_address());
+      NoteWrite(NowUs() - io_us_start, buffer_length, file->path());  // port 2593
 
       StoreIoStatus(IosbHost(io_status_block), result, bytes_written, IosbStatusLast());  // port 1012
 
@@ -1858,6 +1889,8 @@ u32 StfsCreateDevice_entry(mapped_void device_object, u32 flags, mapped_u32 out_
   auto device = std::make_unique<rex::filesystem::HostPathDevice>(mount_path, host_path, /*read_only=*/false,
                                                                   /*allow_share_delete=*/true);
   device->AskPlainNamesOnly();  // port 1271
+  if (rex::filesystem::WriteBehindOn())
+    device->WritesFromMemory();  // port 2592 (cache_write_behind_mb): a card that stops answering does not stop the game
   const bool mounted = device->Initialize();
   const rex::filesystem::Entry* const root = mounted ? device->ResolvePath("") : nullptr;
   const uint64_t held = root ? FilesBytes(*root) : 0;  // port 1952

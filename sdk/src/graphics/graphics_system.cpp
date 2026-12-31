@@ -278,6 +278,9 @@ uint32_t GraphicsSystem::ReadRegister(uint32_t addr) {
     case 0x194C: {  // R500_D1MODE_V_COUNTER
       system::X_VIDEO_MODE video_mode;
       kernel::xboxkrnl::VdQueryVideoMode(&video_mode);
+      if (const int32_t line = kernel::xboxkrnl::VdDisplayLine(video_mode); line >= 0) {  // port 2390
+        return uint32_t(line);
+      }
       return std::min(uint32_t(video_mode.display_height), uint32_t(0x0FFF));
     }
     case 0x1951:    // interrupt status
@@ -366,6 +369,7 @@ void GraphicsSystem::MarkVblank() {
   // TODO(benvanik): we shouldn't need to do the dispatch here, but there's
   //     something wrong and the CP will block waiting for code that
   //     needs to be run in the interrupt.
+  kernel::xboxkrnl::VdNoteBlank();  // port 2390
   DispatchInterruptCallback(0, 2);
 }
 

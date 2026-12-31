@@ -2,6 +2,7 @@
  * @file        rex/system/display_registers.h
  * @brief       Port 2070 (tf2rotf-nx, mzy1996, 2026-12-28): what the GPU's registers answer the game's own code when there
  *              is no emulated GPU to ask (Renut draws). The values are GraphicsSystem::ReadRegister's.
+ *              Port 2390 (familyguy-nx, 16bryxn, 2026-12-25): the display's line counter moves.
  *
  * No other header of the SDK needed (tools/tests/display_registers_test.cpp).
  */
@@ -10,6 +11,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 
 namespace rex::system::display_registers {
@@ -20,9 +22,11 @@ constexpr uint32_t kMask = 0xFFFF0000;
 constexpr bool Inside(uint32_t address) { return (address & kMask) == kBase; }
 constexpr uint32_t RegisterOf(uint32_t address) { return (address & 0xFFFF) / 4; }
 
+// (line: the display's line now, port 2390; negative: not asked for, the counter stands in the blank)
 struct Mode {
   uint32_t width;
   uint32_t height;
+  int32_t line = -1;
 };
 
 // The registers with an answer of their own.
@@ -36,7 +40,8 @@ constexpr uint32_t Fixed(uint32_t r, Mode mode) {
   switch (r) {
     case 0x0F00: return 0x08100748;                // RB_EDRAM_TIMING
     case 0x0F01: return 0x0000200E;                // RB_BC_CONTROL
-    case 0x194C: return height;                    // D1MODE_V_COUNTER: in the vertical blank
+    case 0x194C:                                   // D1MODE_V_COUNTER: port 2390; before it, always in the vertical blank
+      return mode.line < 0 ? height : std::min(uint32_t(mode.line), uint32_t(0x0FFF));
     case 0x1951: return 1;                         // the interrupt status: a vertical blank (Direct3D's handler asks for it)
     case 0x1961: return (width << 16) | height;    // D1MODE_VIEWPORT_SIZE
     default: return 0;
@@ -75,6 +80,33 @@ class File {
 constexpr int64_t PeriodNs(double hz) { return int64_t(1e9 / (hz >= 24.0 && hz <= 240.0 ? hz : 60.0)); }
 constexpr int64_t NextDue(int64_t due, int64_t now, int64_t period) {
   return now - due > period * 4 ? now + period : due + period;
+}
+
+// Port 2390 (familyguy-nx, 16bryxn, 2026-12-25): the line the display is at. Direct3D's GetRasterStatus reads the counter and
+// calls everything from the picture's height on the vertical blank; it stood at the height, so a game that waits for the
+// blank's end, or for the next blank, never got out (Family Guy before its movies). It sweeps the picture and then the blank
+// (height / 24 lines: 750 in all at 720, the display standard's) in one period of the display. The blank begins where the
+// last vertical blank was given to the game; with none given yet, or a clock that went back, at the clock's own grid.
+constexpr uint32_t LinesOf(uint32_t height) { return height + std::max(height / 24, uint32_t(1)); }
+constexpr int32_t LineAt(int64_t now, int64_t last_blank, int64_t period, uint32_t height) {
+  height = std::clamp(height, uint32_t(1), uint32_t(0x0F00));  // (with its blank inside the counter's 12 bits)
+  period = std::max(period, int64_t(1));
+  int64_t since = last_blank > 0 && now >= last_blank ? now - last_blank : now;
+  since = ((since % period) + period) % period;
+  const uint32_t lines = LinesOf(height);
+  return int32_t((height + uint32_t(uint64_t(since) * lines / uint64_t(period))) % lines);
+}
+
+// When a vertical blank was last given to the game (steady clock, ns; 0: none yet).
+inline std::atomic<int64_t> g_last_blank_ns{0};
+inline int64_t SteadyNs() {
+  return int64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
+                     .count());
+}
+inline void NoteBlank() { g_last_blank_ns.store(SteadyNs(), std::memory_order_relaxed); }
+inline int32_t LineNow(double hz, uint32_t height) {
+  const int64_t blank = g_last_blank_ns.load(std::memory_order_relaxed);
+  return LineAt(SteadyNs(), blank, PeriodNs(hz), height);
 }
 
 }  // namespace rex::system::display_registers

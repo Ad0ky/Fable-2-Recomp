@@ -35,6 +35,12 @@ REXCVAR_DEFINE_DOUBLE(renut_mako_sharpness, 0.8, "T", "");
 REXCVAR_DEFINE_STRING(input_p1_a, "", "T", "");
 REXCVAR_DEFINE_STRING(input_p2_a, "", "T", "");
 REXCVAR_DEFINE_INT32(renut_lsfg_max_height, 720, "T", "");
+REXCVAR_DEFINE_STRING(renut_aa_handheld, "", "T", "");  // port 2597: never set, SMAA's keys decide
+REXCVAR_DEFINE_STRING(renut_aa_docked, "", "T", "");
+REXCVAR_DEFINE_BOOL(banjo_renut_smaa_handheld, true, "T", "");
+REXCVAR_DEFINE_BOOL(banjo_renut_smaa_docked, false, "T", "");
+namespace banjo::renut_gpu { static bool SmaaPerMode() { return true; } }
+#include "game_menu_steps.h"
 REXCVAR_DEFINE_INT32(renut_lsfg_height_docked, 0, "T", "");
 static const char kBuiltIn[] = "row_built_in_off = false\ninput_left_stick_deadzone = 0.06\nunknown_key = 5\n[input_p2]\na = \"B\"\n";
 static int BlurFrameCapNow() { return 60; }
@@ -60,10 +66,12 @@ int main(int, char** v) {
                                {"input_left_stick_deadzone", zone},
                                {"input_right_stick_deadzone", zone},
                                {"renut_mako_sharpness", {{"0.8", "0.8"}, {"0.9", "0.9"}}},
+                               {"renut_aa_handheld", {{"SMAA", "SMAA"}, {"Off", "Off"}}},
+                               {"renut_aa_docked", {{"SMAA", "SMAA"}, {"Off", "Off"}}},
                                {"input_p1_a", button},
                                {"input_p2_a", button},
                                {"renut_lsfg_height_docked", {{"720", "720"}, {"1080", "1080"}}}};
-  const std::string needed = "row_built_in_off row_key_off input_left_stick_deadzone input_p2_a ";  // a line though at the row's default
+  const std::string needed = "row_built_in_off row_key_off input_left_stick_deadzone renut_aa_docked input_p2_a ";  // a line though at the row's default
   std::string got;
   int wrong = 0;
   for (Setting& s : rows)
@@ -98,7 +106,7 @@ def main():
         (t / 'rex/logging.h').write_text(LOGGING)
         (t / 't.cpp').write_text(MAIN.replace('@STICK@', stick).replace('@BODY@', body).replace('@SAVE@', save), encoding='utf-8')
         third = ROOT / 'sdk/thirdparty'
-        r = subprocess.run([shutil.which('clang++', path=env['PATH']) or 'clang++', '-std=c++23', '-O0', '-static', '-fno-char8_t', '-I', str(t), '-I', str(ROOT / 'sdk/include'), '-I', str(third / 'tomlplusplus/include'),
+        r = subprocess.run([shutil.which('clang++', path=env['PATH']) or 'clang++', '-std=c++23', '-O0', '-static', '-fno-char8_t', '-I', str(t), '-I', str(ROOT / 'sdk/include'), '-I', str(ROOT / 'app/src'), '-I', str(third / 'tomlplusplus/include'),
                             '-I', str(third / 'cli11/include'), '-I', str(third / 'CLI11/include'), '-I', str(third / 'fmt/include'), '-DFMT_HEADER_ONLY',
                             str(t / 't.cpp'), str(ROOT / 'sdk/src/core/cvar.cpp'), str(ROOT / 'sdk/src/core/cold_sort.cpp'), '-o', str(t / 't.exe')],
                            env=env, capture_output=True, text=True)

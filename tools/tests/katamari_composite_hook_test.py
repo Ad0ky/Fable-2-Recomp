@@ -49,7 +49,7 @@ class TestDraw(unittest.TestCase):
         self.assertEqual(n, 1)
         # (port 1605: the fast draw asks one byte of the summary, which names all three, and runs the hooks behind its own draw)
         self.assertIn('(g.composite || g.composite_earlier || g.ui_follow ? kCaseHooked : 0)', self.s)
-        self.assertRegex(self.s, r'if \(hooked && ps\)[^;]*HookedDrawnLocked\(\*ps, f\.targets\);')
+        self.assertRegex(self.s, r'if \(hooked && ps\)[^;]*HookedDrawnLocked\(\*ps, f\.targets, replay \? nullptr : device_state\);')
         self.assertNotIn('!(device_ps && DrawSummaryOf(*device_ps).composite) &&', self.s)
         self.assertNotIn('&& !(ps && DrawSummaryOf(*ps).composite);', self.s)
 

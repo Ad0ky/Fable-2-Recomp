@@ -317,6 +317,7 @@ def main():
     run(tool('hot_layout.py'), '--gen', gen, '--restore')
     # sasrt-nx (2026-11-12, its idea 2; port 121): the forwarded stack-slot vector loads out too (put back below).
     run(tool('stack_forward.py'), '--gen', gen, '--restore')
+    run(tool('denormal_loads.py'), '--gen', gen, '--restore')  # port 2512: the step behind it
     # ssasr-nx (2026-11-27, loads batch, idea 4): the guest reloads forwarded across calls out too (put back below).
     run(tool('call_reloads.py'), '--gen', gen, '--restore')
     # renut-ultimate (2026-11-16, port 144): the negated fused multiply-adds' macro out too (single_floats.py and
@@ -423,6 +424,11 @@ def main():
     # address, REX_STACK_FWD_VERIFY compares with the real load in the hooked builds). Before the copies, so they take
     # the same form. REX_STACK_FWD_OFF (compile time): the original loads.
     run(tool('stack_forward.py'), '--gen', gen)
+    # Port 2512 (nier-nx, LoLrD): a loaded single that is compared keeps a word that is no normal number (a script's truth value 1)
+    # in the one flush mode. After the constants, before the loads left get their vector forms and before the copies.
+    # RENUT_DENORMAL_LOADS=0: none; =stores: a word that is only stored again too.
+    denormal_loads = os.environ.get('RENUT_DENORMAL_LOADS', '1')
+    run(tool('denormal_loads.py'), '--gen', gen, *(['--restore'] if denormal_loads == '0' else ['--stores'] if denormal_loads == 'stores' else []))
     # blur-nx (2026-11-13, M-23 of docs/cpu-moonshots-50-1113.md): float_loads.py again, now with the any-mode pairs
     # (CG-13: the helpers are the plain conversions, so their loads and stores go through the vector unit too), and the
     # plain single loads the steps above made after its first run (single_floats.py turns proven any-mode loads into
@@ -563,6 +569,10 @@ def main():
         else:
             run(tool('store_cards.py'), '--gen', folder, '--raw-cas')
             run(tool('fixed_ctx.py'), '--gen', folder)  # port 1042: see below
+            # pgr4-nx (2026-12-30): the module's own order list, as a module run reads it above; nothing else of second_reads.py here.
+            own = os.path.join(APP, 'config', 'guest_order.%s.txt' % os.path.basename(os.path.normpath(folder)))
+            if os.path.isfile(own):
+                run(tool('second_reads.py'), '--gen', folder, '--order', own, '--order-only')
     # blur-nx (2026-11-11, CPU batch 2, docs/vector-store-ideas.md VS-14): in the copies, one card check per group of
     # card stores to the same base in a straight stretch (two at its end: the lowest and highest offset's page).
     run(tool('card_groups.py'), '--gen', gen)
@@ -717,6 +727,9 @@ def main():
     # hook's guard compares the two). Switch back: BANJO_HOT_LAZY_LOG10=OFF (-DBANJO_LAZY_LOG10_ON=0) or the key banjo_cpu_native_sub_82B6A678.
     # banjo-nx (2026-12-29): the last step that writes, on the final text. Right behind localize_native.py it had found nothing since 2026-11-19.
     run(tool('limiter_lazy_log10.py'), '--hot', os.path.join(gen, 'hot'))
+    # Port 2630 (fnxf_xiii-2, there from mf2_nx, 2026-12-30): the registration file's calls as a list, which the Switch build reads as a table of 8 bytes
+    # a function (CMake RENUT_REGISTER_TABLE) and every other build as the same calls. No other step reads that file. RENUT_REGISTER_TABLE=0: the calls.
+    run(tool('register_table.py'), '--gen', gen, *(['--restore'] if os.environ.get('RENUT_REGISTER_TABLE', '1') == '0' else []))
     # Port 1225 (fh1-nx's idea, 2026-12-26): reads the finished tree only: a call of an inlined leaf that lost an argument ends the
     # build here with its name, not the game at its start (RENUT_CHECK_INLINED_ARGS=0: not asked).
     if os.environ.get('RENUT_CHECK_INLINED_ARGS', '1') != '0':

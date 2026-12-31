@@ -28,7 +28,7 @@ def sources():
     if len(re.findall(r'g_copy_pool\.Free\(', S)) != 4:  # those two; DropUpIndices and DropFetchCopy, whose copies no object names
         bad.append('a copy is let go elsewhere too')
     calls = re.findall(r'WholeIdleFrames\(([^;\n]*)\) (?:<|>=)|= WholeIdleFrames\(([^;\n]*)\);', S)
-    if len(calls) != 6 or not all('named' in a + b for a, b in calls):
+    if len(calls) != 8 or not all('named' in a + b for a, b in calls):
         bad.append('an idle pass does not know the objects\' marks: %s' % calls)
     if body('bool WholeGeometryLocked(const GuestDevice &device, const DrawCall &call, const ShaderRecord &vs,').count('g_range_draw.object = nullptr;') != 1:
         bad.append('a draw may begin with the last one\'s object')

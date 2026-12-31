@@ -13,17 +13,7 @@
 //   g_Push.scale.x      : port 428 (Theft4-NX, renut_restore_guest_tiles): the depth target's render scale (host pixels a
 //                         guest pixel); 1 with the key off
 #include "utility.hlsli"
-
-// Port 428 (2026-11-30; Theft4-NX's ReNut R3 fix 00683a5): the EDRAM tile column is 80 *guest* pixels wide, so the half
-// swap is made in guest pixels and brought back to host pixels; at scale 1 it is the same column as before. At another
-// render scale (renut render scale, dynamic resolution) host-pixel arithmetic swapped the wrong columns.
-int SwapHalfTile(int host_x)
-{
-    const float scale = max(g_Push.scale.x, 1e-3);
-    const int guest = int(floor(float(host_x) / scale));
-    const int swapped = (guest % 80) < 40 ? guest + 40 : guest - 40;
-    return host_x + int(round(float(swapped - guest) * scale));
-}
+#include "half_tile_swap.hlsli"  // SwapHalfTileAt: ports 428 (Theft4-NX's ReNut R3 fix 00683a5) and 2590
 
 float DecodeFloat20e4(uint value)
 {
@@ -34,13 +24,28 @@ float DecodeFloat20e4(uint value)
     return asfloat(((exponent + 112) << 23) | (mantissa << 3));
 }
 
+#ifdef DEPTH_RESTORE_PAIR  // port 2435: depth_restore_pair_ps.hlsl
+uint2 main(float4 position : SV_Position) : SV_Target0
+{
+    const int2 here = int2(position.xy) + int2(g_Push.translate);
+    const float4 c = g_Textures[NonUniformResourceIndex(g_Push.textureIndex)].Load(int3(SwapHalfTileAt(here.x, g_Push.scale.x), here.y, 0));
+    const uint4 b = uint4(round(saturate(c) * 255.0));
+    const uint depth24 = b.y | (b.z << 8) | (b.w << 16);
+    float depth;
+    if (g_Push.param1 < 0.0)
+        depth = g_Textures[NonUniformResourceIndex(uint(-g_Push.param1 - 1.0))].Load(int3(here, 0)).x;
+    else
+        depth = g_Push.param0 != 0.0 ? DecodeFloat20e4(depth24) : float(depth24) * (1.0 / 16777215.0);
+    return uint2(asuint(depth), b.x);
+}
+#else
 float main(float4 position : SV_Position) : SV_Depth
 {
     if (g_Push.param1 > 0.0)
         return g_Push.param1;
     int2 texel = int2(position.xy) + int2(g_Push.translate);
-    // The other 40-pixel half of the texel's 80-pixel EDRAM tile column (in guest pixels: SwapHalfTile, port 428).
-    texel.x = SwapHalfTile(texel.x);
+    // The other 40-pixel half of the texel's 80-pixel EDRAM tile column (in guest pixels: half_tile_swap.hlsli).
+    texel.x = SwapHalfTileAt(texel.x, g_Push.scale.x);
     const float4 c = g_Textures[NonUniformResourceIndex(g_Push.textureIndex)].Load(int3(texel, 0));
     const uint4 b = uint4(round(saturate(c) * 255.0));
     const uint word = b.x | (b.y << 8) | (b.z << 16) | (b.w << 24);
@@ -58,3 +63,4 @@ float main(float4 position : SV_Position) : SV_Depth
     const uint depth24 = word >> 8;
     return g_Push.param0 != 0.0 ? DecodeFloat20e4(depth24) : float(depth24) * (1.0 / 16777215.0);
 }
+#endif

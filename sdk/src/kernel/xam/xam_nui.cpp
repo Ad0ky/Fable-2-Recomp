@@ -15,6 +15,23 @@
 #include <rex/system/flags.h>
 #include <rex/system/kernel_state.h>
 
+// Port 2251 (after sonic-free-riders-nx, boraeskicioglu, 2026-12-30): the three yes-or-no questions a title asks before it uses the
+// sensor. They were stubs that left r3 as it was, mostly "yes", next to a XamNuiGetDeviceStatus that says there is none.
+REXCVAR_DEFINE_BOOL(xam_nui_absent, true, "Kernel",
+                    "XamNuiIsDeviceReady, XamNuiHudIsEnabled and XamNuiIsChatMicEnabled answer no: there is no Kinect sensor (the first yes "
+                    "with kinect_from_pad). "
+                    "false: whatever the register held, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
+// Port 2252 (after sonic-free-riders-nx, boraeskicioglu, 2026-12-30): rex/kernel/xam/kinect_pad.h.
+REXCVAR_DEFINE_BOOL(kinect_from_pad, false, "Kernel",
+                    "For a port of a Kinect title that has bound the skeleton functions of its Kinect library (REX_KINECT_HOOK, "
+                    "rex/kernel/xam/kinect_pad.h): the system says a sensor is there, and the skeletons come from the controllers: the "
+                    "sticks move the hands, the shoulder buttons push them forward, BACK lowers them, the direction pad steps aside, "
+                    "jumps and crouches. Off (the default): no sensor, as before; without the hooks a title told that there is one "
+                    "waits for it for ever")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
 namespace rex {
 namespace kernel {
 namespace xam {
@@ -36,9 +53,9 @@ static_assert(sizeof(X_NUI_DEVICE_STATUS) == 16, "Size matters");
 u32 XamNuiGetDeviceStatus_entry(ppc_ptr_t<X_NUI_DEVICE_STATUS> status_ptr) {
   if (status_ptr) {
     status_ptr.Zero();
-    status_ptr->status = 0;  // Not connected.
+    status_ptr->status = REXCVAR_GET(kinect_from_pad) ? 3 : 0;  // 0: not connected; port 2252: connected and ready
   }
-  return 0xC0050006;
+  return REXCVAR_GET(kinect_from_pad) ? 0 : 0xC0050006;
 }
 
 u32 XamShowNuiTroubleshooterUI_entry(u32 unk1, u32 unk2, u32 unk3) {
@@ -108,7 +125,7 @@ REX_EXPORT_STUB(__imp__XamNuiHudGetEngagedTrackingID);
 REX_EXPORT_STUB(__imp__XamNuiHudGetInitializeFlags);
 REX_EXPORT_STUB(__imp__XamNuiHudGetVersions);
 REX_EXPORT_STUB(__imp__XamNuiHudInterpretFrame);
-REX_EXPORT_STUB(__imp__XamNuiHudIsEnabled);
+REX_EXPORT_STUB_RETURN_IF(__imp__XamNuiHudIsEnabled, REXCVAR_GET(xam_nui_absent), 0);  // port 2251
 REX_EXPORT_STUB(__imp__XamNuiHudSetEngagedTrackingID);
 REX_EXPORT_STUB(__imp__XamNuiIdentityAbort);
 REX_EXPORT_STUB(__imp__XamNuiIdentityEnrollForSignIn);
@@ -119,8 +136,8 @@ REX_EXPORT_STUB(__imp__XamNuiIdentityGetQualityFlagsMessage);
 REX_EXPORT_STUB(__imp__XamNuiIdentityGetSessionId);
 REX_EXPORT_STUB(__imp__XamNuiIdentityIdentifyWithBiometric);
 REX_EXPORT_STUB(__imp__XamNuiIdentityUnenroll);
-REX_EXPORT_STUB(__imp__XamNuiIsChatMicEnabled);
-REX_EXPORT_STUB(__imp__XamNuiIsDeviceReady);
+REX_EXPORT_STUB_RETURN_IF(__imp__XamNuiIsChatMicEnabled, REXCVAR_GET(xam_nui_absent), 0);  // port 2251
+REX_EXPORT_STUB_RETURN_IF(__imp__XamNuiIsDeviceReady, REXCVAR_GET(xam_nui_absent), REXCVAR_GET(kinect_from_pad) ? 1 : 0);  // ports 2251, 2252
 REX_EXPORT_STUB(__imp__XamNuiNatalCameraUpdateComplete);
 REX_EXPORT_STUB(__imp__XamNuiNatalCameraUpdateStarting);
 REX_EXPORT_STUB(__imp__XamNuiPlayerEngagementUpdate);

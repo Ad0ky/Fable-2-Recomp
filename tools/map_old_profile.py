@@ -10,13 +10,17 @@ loads, ADD lo12) are masked, 4-instruction grams vote for the shift (new - old),
 """
 import bisect
 import collections
+import os
 import re
 import struct
 import sys
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "sdk", "switch_pack"))
+from pack_nro import plain_file  # noqa: E402
+
 
 def text(nro):
-    d = open(nro, "rb").read()
+    d = plain_file(nro)  # port 2257: a packed NRO is read as the program in it
     if len(d) < 0x28 or d[0x10:0x14] != b"NRO0":  # port 954: a file that is no NRO is refused, not read as one
         raise SystemExit("%s is not an NRO" % nro)
     size = struct.unpack_from("<I", d, 0x24)[0]

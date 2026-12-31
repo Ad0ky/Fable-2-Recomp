@@ -46,6 +46,7 @@
 #include "renut_engine/gpu/render/draw.h"  // banjo-nx (2026-10-26): the Unleashed census
 #include "renut_engine/gpu/d3d/d3d.h"
 #include "renut_engine/gpu/d3d/d3d_native.h"
+#include "renut_engine/gpu/d3d/format_table.h"  // port 2443
 #include "renut_engine/gpu/d3d/header_seq.h"
 #include "renut_engine/gpu/d3d/state_census.h"  // port 1726
 #include "renut_engine/gpu/guest/guest_memory.h"
@@ -168,6 +169,10 @@ void FreeHeader(u32 va) {
 // Resource data: XMemAlloc's physical path for its attributes (0x822346A8:
 // the alignment from bits 24-27, the protection from bits 28-29), then
 // XPhysicalAlloc (0x826F1FB8), which asks the kernel. 0 on failure.
+// PORTS (pgr4-nx's note with ports 575-578): kGameNoLargePagesVa and kHiZOwnerVa below are Beautiful Katamari's data
+// addresses (0: not found yet. Port 2400, legomovie-nx, 16bryxn, 2026-12-22: neither word is touched then; the first was read through a
+// null pointer). Move them with the game's hooks (pgr4-nx: 0x82C8A81C and 0x82C8B0C4, from its XPhysicalAlloc and its
+// CreateSurface / D3DResource_Destroy); left as they are, the renderer reads and writes words of another game's memory.
 constexpr u32 kGameNoLargePagesVa = 0x83336BFC;  // XPhysicalAlloc drops MEM_LARGE_PAGES while set (fable2-nx (N&B TU3->Fable 2): 0x82DA3778->0x83336BFC)
 
 u32 AllocPhysical(u32 size, u32 attributes) {
@@ -177,7 +182,7 @@ u32 AllocPhysical(u32 size, u32 attributes) {
   if (!size)
     return 0;
   u32 protect = kProtect[(attributes >> 28) & 3];
-  if (const auto *no_large_pages = GuestPtr<const be_u32>(kGameNoLargePagesVa); u32(*no_large_pages))
+  if (const auto *no_large_pages = GuestPtr<const be_u32>(kGameNoLargePagesVa); no_large_pages && u32(*no_large_pages))
     protect &= ~0x20000000u;
   const u32 va = MmAllocatePhysicalMemoryEx(0, size, protect, 0, ~0u, kAlignment[(attributes >> 24) & 0xF]);
   if (!va)
@@ -200,8 +205,7 @@ void FreePhysical(u32 va) {
 constexpr u32 kFormatTable = 0x82006F28;  // fable2-nx (N&B TU3->Fable 2): 0x82005200->0x82006F28
 
 u16 FormatTableEntry(u32 format) {
-  const auto *table = GuestPtr<const be_u16>(kFormatTable);
-  return table ? u16(table[format & 0x3F]) : 0;
+  return u16(d3d::FormatEntryAt<kFormatTable>(format));  // port 2443
 }
 
 u32 FormatBitsPerPixel(u32 format) {

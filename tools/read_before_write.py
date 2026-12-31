@@ -63,7 +63,12 @@ decl_re = re.compile(r'^(?:PPCRegister|PPCXERRegister|PPCCRRegister|PPCVRegister
                      r'uint32_t|uint64_t|PPCContext)\b')
 share_copy = re.compile(r'^const auto s_(' + REG + r') = ctx\.\1; ctx\.\1 = \1;$')
 share_back = re.compile(r'^(?:(' + REG + r') = ctx\.\1;|ctx\.(' + REG + r') = s_\2;)$')
-stack_save = re.compile(r'^REX_STORE_U64\(ctx\.r1\.u32 \+ -?\d+, (?:r|f)\d+\.(?:u64|f64)\);$')
+stack_save = re.compile(r'^(?:REX_STORE_U64\(ctx\.r1\.u32 \+ -?\d+, (?:r|f)\d+\.(?:u64|f64)\);'
+                        # lp2-nx (2026-12-03): the newer codegen's prologue save of a non-volatile register
+                        r'|REX_DEAD_SAVE\(REX_STORE_D_\w+\((?:ctx\.r1|r1l|l_r1)\.u32, -?\d+, (?:r|f)\d+\.(?:u64|f64)\)\);)$')
+# Port 2238 (LP2-nx, ramonDias07; its forms of 2026-12-03, and the base's own of today below): mfcr (every CR field into a GPR) is how a prologue saves cr2-cr4; with cr_as_local the value
+# it reads at entry is only stored and restored, so it is a save, listed with the store-only functions.
+mfcr_bit = re.compile(r'^(?:ctx\.|l_)?r\d+\.u64 \|?= cr[0-7]\.(?:lt|gt|eq|so) \? 0x[0-9a-f]+ : 0;$')
 
 idx = {}
 names = [f'r{i}' for i in range(14, 32)] + [f'f{i}' for i in range(14, 32)] + \
@@ -86,11 +91,12 @@ call_any = re.compile(r'\(ctx, base\);|REX_CALL_INDIRECT_FUNC|\bppc_setjmp\b|\bp
 
 
 def setup_volatile():
-    global REG, tok, asg, names, idx, ALL, VOL, share_copy, share_back
+    global REG, tok, asg, names, idx, ALL, VOL, share_copy, share_back, stack_forward
     VOL = True
     REG = VOL_REG
     tok = re.compile(r'(?<![.\w])(' + REG + r')\b')
     asg = re.compile(r'^(' + REG + r')(?:\.[A-Za-z0-9_\[\]]+)*(?:\[[^\]]*\])?\s*(?:[-+|&^]?=)(?!=)')
+    stack_forward = re.compile(r'^REX_STACK_FWD\w*\((' + REG + r'), (.*)$')
     share_copy = re.compile(r'^const auto s_(' + REG + r') = ctx\.\1; ctx\.\1 = \1;$')
     share_back = re.compile(r'^(?:(' + REG + r') = ctx\.\1;|ctx\.(' + REG + r') = s_\2;)$')
     names = ['r0', 'r2', 'r11', 'r12', 'f0'] + [f'v{i}' for i in range(32, 64)] + ['reserved']
@@ -98,16 +104,55 @@ def setup_volatile():
     ALL = (1 << len(names)) - 1
 
 
+# Port 2238, the base's own forms. A function's way out on one line, its card marks written in braces of their own:
+# `{ REX_LEAF_STORE(l_r3, r3); { REX_CARD_FLUSH_G(); return; } }`.
+one_line_return = re.compile(r'^\{.*[ ;{]return(?: r3\.u64)?;(?: *\})+$')
+some_return = re.compile(r'^if \(.*[ ;{]return(?: r3\.u64)?;(?: *\})+$')  # (one way of it: the line behind it is the other)
+leaf_copy = re.compile(r'REX_LEAF_(?:LOCAL|STORE)\([^()]*\);')
+# A setjmp's snapshot of the function's locals, and the way back: no reads of the game's.
+env_copy = re.compile(r'\b(?:env\.(\w+) = \1|(\w+) = env\.\2);')
+# sdk/include/rex/ppc/byte_loops.h: the condition field is written when a step was taken only, and never read.
+skip_loop = re.compile(r'^REX_SKIP_(?:STRCMP\((.*), cr[0-7]\)|MEMCMP\((.*), cr[0-7], \w+\));$')
+# tools/stack_forward.py: a load whose words are at hand: its register is written.
+stack_forward = re.compile(r'^REX_STACK_FWD\w*\((' + REG + r'), (.*)$')
+
+
+def named(s):
+    found = 0
+    for r in tok.findall(s):
+        found |= 1 << idx[r]
+    return found
+
+
 def uses_defs(s):
     """Registers read and written by one statement (reads happen before writes)."""
+    s = env_copy.sub('', leaf_copy.sub('', s))
+    m = skip_loop.match(s)
+    if m:
+        return named(m.group(1) or m.group(2)), 0
+    m = stack_forward.match(s)
+    if m and m.group(1) in idx:
+        return named(m.group(2)), 1 << idx[m.group(1)]
     if share_copy.match(s) or share_back.match(s):
         # copies done around a sharing call: not semantic reads
         m = re.match(r'^(' + REG + r') = ctx\.', s)
         return 0, (1 << idx[m.group(1)]) if m else 0
     if not VOL and stack_save.match(s):
         return 0, 0  # prologue save of the caller's value: harmless with locals
+    # lp2-nx (2026-12-03): REX_LEAF_LOCAL / REX_LEAF_STORE / REX_LEAF_DEAD_* name ctx.<reg> (the copy between ctx and
+    # a leaf's l_ local), never the function's own register local.
+    if s.startswith('REX_LEAF_DEAD_'):
+        return 0, 0
+    # lp2-nx (2026-12-03): REX_FNEG / REX_FABS / REX_FNABS(d, s) write d and read s.
+    m = re.match(r'^REX_FN?(?:EG|ABS)\((' + REG + r'), (.*)$', s)
+    if m and m.group(1) in idx:
+        return named(m.group(2)), 1 << idx[m.group(1)]
     s2 = re.sub(r'compare<[^>]*>\(([^;]*),\s*xer\)', r'compare(\1)', s)
     s2 = re.sub(r'cr\d\.so = xer\.so;', '', s2)
+    # lp2-nx (2026-12-03): idioms whose value does not depend on the register: subfe rD,rA,rA (~rA + rA = all ones)
+    # and xor rD,rA,rA (zero).
+    s2 = re.sub(r'~(\w+)\.u(32|64) \+ \1\.u\2\b', '0', s2)
+    s2 = re.sub(r'\b(\w+)\.u(32|64) \^ \1\.u\2\b', '0', s2)
     defs = 0
     m = re.match(r'^(cr[0-7])\.(?:compare|setFromMask)', s2)
     if m and m.group(1) in idx:
@@ -116,6 +161,13 @@ def uses_defs(s):
     # banjo-nx (2026-10-29): fp_compares_modeless writes the field through a helper, rex::ppc::CompareAnyMode(cr6, a,
     # b): a definition (2,220 of them in the title update's code read as reads made 450 false cr6 reports).
     # blur-nx (2026-11-12): and tools/single_floats.py's REX_COMPARE_SINGLES(cr6, a, b) (two proven singles).
+    # lp2-nx (2026-12-03): a record form whose GPR result is dead, REX_DEAD_REC(rN, ..., cr0.compare(...)), still
+    # writes the CR field (105 false cr0 reports in LP2's code).
+    if s2.startswith('REX_DEAD_REC('):
+        for c in re.findall(r'\b(cr[0-7])\.compare\(', s2):
+            if c in idx:
+                defs |= 1 << idx[c]
+        s2 = re.sub(r'\bcr[0-7]\.compare\(', 'compare(', s2)
     m = re.match(r'^(?:rex::ppc::CompareAnyMode|REX_COMPARE_SINGLES)\((cr[0-7]),', s2)
     if m and m.group(1) in idx:
         defs |= 1 << idx[m.group(1)]
@@ -140,7 +192,7 @@ def uses_defs(s):
 def build_cfg(body):
     lines = []
     for ln in body:
-        s = ln.strip()
+        s = ln.split('  // ', 1)[0].strip()  # (a tool's `// was: ...` behind a line names registers too)
         if VOL_CTX:
             s = vol_ctx.sub(r'\1', s)
         if not s or s.startswith('//') or s.startswith('REX_FUNC_PROLOGUE'):
@@ -187,7 +239,8 @@ def build_cfg(body):
             succ[i] = nxt + ([labels[m.group(1)]] if m.group(1) in labels else [])
             continue
         # ppc_longjmp: the guest's `bl longjmp` (setjmp_address/longjmp_address in the config), [[noreturn]]
-        if s == 'return;' or s == 'return r3.u64;' or s.startswith(('__builtin_trap()', 'REX_FATAL(', 'ppc_longjmp(')):
+        # lp2-nx (2026-12-03): a leaf tail call is one line, `{ REX_LEAF_STORE(...); ...; return; }`: no successor.
+        if s == 'return;' or s == 'return r3.u64;' or s.startswith(('__builtin_trap()', 'REX_FATAL(', 'ppc_longjmp(')) or one_line_return.match(s):
             succ[i] = []
             continue
         if s.startswith('switch ('):
@@ -214,7 +267,7 @@ def returns(cfg, noreturn):
     work = [0]
     while work:
         i = work.pop()
-        if lines[i] in ('return;', 'return r3.u64;') or lines[i].endswith(' return;') or lines[i].endswith(' return r3.u64;'):
+        if lines[i] in ('return;', 'return r3.u64;') or lines[i].endswith((' return;', ' return r3.u64;')) or one_line_return.match(lines[i]) or some_return.match(lines[i]):
             return True
         if i in calls and calls[i] in noreturn:
             continue
@@ -279,7 +332,7 @@ def analyze(cfg, noreturn):
             # (a simde_mm_store* into a REGISTER is how every vector instruction writes its result, and its
             # operands are real reads: only a store to guest memory, REX_RAW_ADDR/base, is a save. Before
             # banjo-nx 2026-10-07 every vector read was dropped here, which hid the WMV decoder's v64/v65.)
-            is_store = lines[i].startswith('REX_STORE_') or (lines[i].startswith('simde_mm_store') and
+            is_store = lines[i].startswith('REX_STORE_') or bool(mfcr_bit.match(lines[i])) or (lines[i].startswith('simde_mm_store') and
                                                             ('REX_RAW_ADDR(' in lines[i] or '(base +' in lines[i]))
             tgt = stores if is_store else bad
             if WHY:
@@ -369,6 +422,10 @@ def main():
     for nm, cfg in cfgs.items():
         WHY = nm in why
         bad, stores = analyze(cfg, noreturn)
+        if '--keep-v64' in sys.argv:  # lp2-nx (2026-12-03): non_volatile_as_local_keep = ["v64-v127"] (stay in ctx)
+            for d in (bad, stores):
+                for k in [k for k in d if k.startswith('v') and 64 <= int(k[1:]) <= 127]:
+                    del d[k]
         if bad:
             res[nm] = bad
         elif stores:

@@ -150,6 +150,26 @@ functions paired by shape and call sites), then checked every hook's argument re
 - `tools/hook_collisions.py` lists the base's hooks whose Katamari address happens to be a function start of the new
   game: each silently replaces an unrelated function until moved or unhooked.
 
+## XDK 2.0.20500 with LTCG (DRVSF-NX, Driver: San Francisco; YottaImoto, 2026-12-20 to 12-22; port 2446)
+
+Read from its hooks, not checked against the game here. Offsets from Katamari's.
+
+- **The device**: +0x80 from the flags to the fence words (0x2A90 -> 0x2B10, flags 0x2ABC -> 0x2B3C, GPR allocation 0x2AA8 -> 0x2B28), the
+  blend state at 0x2F78, the render states' own words 0x2F78 to 0x2FAC (scissor test 0x2F80, colour writes 0x2F84, Z 0x2F94, stencil 0x2F98),
+  the declaration 0x2F58 (+0x134), +0x100 for the index buffer, targets, streams, textures, shaders, viewport, tiling and clear words
+  (0x3080-0x3474 -> 0x3180-0x3574), +0x12C for the command buffer, scaler and present words (0x34B4 -> 0x35E0, 0x3504 -> 0x3630), +0x110 for the
+  presented fence and the ring bits (0x3A30 -> 0x3B40), +0x130 for swap count, side buffer and display mode (0x4098 -> 0x41C8, 0x540C -> 0x553C),
+  the behaviour flags 24264, the allocation 0x6000, the snapshot 0x32A0.
+- **Direct3D_CreateDevice is inlined into the game**: it allocates the device itself and calls D3D__InitializeHardwareDevice(device, presentation
+  parameters). Hook that one, and do there all that the CreateDevice hook does behind its allocation; with only XenonGpu_Initialize hooked the
+  gamma ramp and the colour write mask stayed 0: a black screen. Another copy, CreateDevice(type, flags, parameters, out), has four arguments.
+- **Arguments LTCG dropped**: DrawIndexedVertices is (device, primitive, start, count); Swap (device, front buffer); CreateSurface has no
+  parameters; Resolve has none either, and its clear stencil is at the caller's r1+92; BeginTiling is (device, count, rectangles, colour, Z in
+  f1, stencil in r8) with Flags always 1; EndTiling takes the device alone and resolves nothing.
+- **D3DDevice_SetSurfaces(device, surfaces, flags)** sets all targets at once: the depth surface first, then the four colour ones. Bit 0 of flags
+  while tiling: they become the tiling surfaces too.
+- **Look-alikes**: SetScreenExtentQueryMode is taken for InsertCallback by its shape, and the shader container's unpacking for VertexShader_Bind.
+
 ## XDK 2.0.20871 (asura-nx, Asura's Wrath, LTCG; 2026-11-26, ports 292-311)
 
 Evidence: asura-nx's d3d.h, d3d_native.h, d3d_native_state.cpp, hooks/*.cpp, draw.cpp and queued.cpp at 8c329d36
@@ -237,6 +257,20 @@ rest went by link order (tools/hook_interp.py does that now) and by reading; the
 - **No Present**: the game's flip is SynchronizeToPresentationInterval, Resolve into its own front buffer, Swap; hook
   those three.
 
+## A 2012 XDK whose game patches its command buffers (farcry3-nx, Far Cry 3, Dunia engine; markaurel13, 2026-11-25 to 11-29; port 2446)
+
+Read from its hooks and commits, not checked against the game here. The base has no hook for these; a Dunia game needs them.
+
+- **D3DDevice_BeginCommandBuffer takes seven arguments**: the tags that persist (r7) come before the tiling rectangles (r8) and their count (r9).
+- **D3DCommandBuffer_Patch(buffer, sources, footers, count, flags)** puts a buffer together from others: it writes their calls as packets behind
+  +0x84, sets the count at +0x7C and bit 0x40 at +0x68. Under Renut +0x84 is null (the packets went to page 0 and over whatever lies there): the
+  hook keeps the count and the bit, and makes the host's buffer one that runs the sources in order.
+- **D3DDevice_RunAsyncCommandBuffer** (Common & 0xF is 10) may run a buffer that a worker patches only later. The render thread has to wait at that
+  place for the patch, and must not hold the game while it does: with the frame queue full the game waited for a frame, the render thread for the
+  patch, and the patch for the game.
+- A buffer the render thread has taken for replay can still be written by a worker that kept its device: farcry3-nx counts the writers and
+  gives a late one a new buffer.
+
 ## XDK 2.0.9328 with LTCG (Enslaved-NX, Enslaved: Odyssey to the West, Unreal Engine 3; BlackDes1, 2026-12-23; port 1168)
 
 - **The device against Katamari's** (added to each of its offsets; every zone read from the game's functions):
@@ -277,6 +311,28 @@ rest went by link order (tools/hook_interp.py does that now) and by reading; the
 - Left without a hook there because nobody has found them: DrawIndexedTessellatedVertices, SetSurfaceClip, SetScreenExtentQueryMode;
   BeginRingManual is inlined.
 
+## XDK 2.0.11775 without LTCG (sonic-free-riders-nx, Sonic Free Riders, 5345084D; boraeskicioglu, 2026-12-30; ports 2250-2253)
+
+Evidence: [sonic-free-riders-nx](https://github.com/boraeskicioglu/sonic-free-riders-nx) (GPL-3.0, 1.0.0), its d3d.h and hooks/device.cpp,
+which name the instruction behind each number. It ran on the PC and in Ryujinx, never on a console. Its
+`banjo_renut_snapshot_deltas_verify` run on the PC: 354,759 draws, 0 differences.
+
+- **The device is the family of 2.0.11164 and 2.0.11626**: 0x5F00 bytes, the snapshot 0x3258 (its last chunk 24), private states 0x2EB0 to
+  0x2FBC, the vertex declaration 0x2ED8, its own declaration 0x3050, index buffer 0x3144, render targets 0x3148, depth 0x3158, streams
+  0x315C, strides 0x31A0, textures 0x31B0, viewport 0x3218, scissor 0x3234, shaders 0x3244 / 0x3248, predication 0x3254.
+- **Behind the snapshot**: in kick-off 0x3460, BeginVertices' ring end 0x3554, exports 0x3590, the command buffer 0x35A0, the present
+  parameters 0x35BC, the presentation interval 0x35F0, the scaler parameters 0x3670, the present fence 0x3B30, the gamma ramp 0x3B70,
+  the vertical blank's callback and count 0x4178 / 0x417C, the swap count 0x4188, the gamma flags 0x421C, the side buffer 0x4230, the
+  display's size 0x5500 / 0x5504, the behaviour flags 0x5E88.
+- **BeginCommandBuffer** has pPersistTags before pTilingRects.
+- **D3D::Resolve is called by the game itself**, from 8 places, so a hook of D3DDevice_Resolve alone
+  misses them: r3 device, r4 flags, r5 rectangle, r8 destination, r9 point, r10 level, f1 depth, on the stack +84 slice, +92 clear
+  colour, +108 stencil, +116 parameters.
+- **A front buffer of 880x720.** The races are drawn 880 wide and shown over the whole screen by the scaler (port 2250).
+- **Kinect.** Its library (NUI, linked into the game) asks the system for the sensor and the dialogs (port 2251). A port that wants
+  to play with a pad binds the library's functions to rex/kernel/xam/kinect_pad.h (port 2252): here NuiInitialize and its
+  kin, whose frame is 2,736 bytes with six skeletons of 448. Another XDK's library may lay it out differently: read it first.
+
 ## XDK 2.0.6995 (smwos-nx, Spider-Man: Web of Shadows; Zumoly, 2026-12-11 to 12-24; port 1164)
 
 | Field | Katamari (2.0.5632) | 2.0.6995 |
@@ -292,6 +348,17 @@ rest went by link order (tools/hook_interp.py does that now) and by reading; the
 - **D3DDevice_Clear and ClearF** are there, inlined differently from Katamari's, so no signature finds them. Unhooked, no clear of the
   game reaches the renderer and nothing says so: a black radar and a depth buffer from frames before.
 - setjmp and longjmp are the C runtime's usual two: read their addresses from this image, not from another game's table.
+
+## XDK 2.0.6132 (gh3_nx, Guitar Hero III; markaurel13, 2026-11-29 to 12-01; ports 2443, 2444, 2446)
+
+Read from its hooks and commits, not checked against the game here.
+
+- **No table of texture formats** (bits a texel, flags) within reach of the code: port 2443 has it.
+- **The vertical blank** is what the game waits on, spinning on the count at +0x4094 (its callback at +0x4090): port 1106.
+- **GPU callbacks** (InsertCallback) are waited for in a loop without a call: `renut_callbacks_thread` (port 1191) for such a game.
+- **D3DQuery_GetData**: an issued query does not always have bit 0x40 at +20; it took a query without bit 0x80 whose fence at +24 is not 0.
+- **Strips are cut at an index of the game's own** (D3DRS_PRIMITIVERESETINDEX): port 2444.
+- 106 functions are named only by tables in .rdata, and four 24-byte thunks behind them by none: the pointer sweep has to find them first.
 
 ## Hook signature tables per XDK (2026-11-27, port 371)
 

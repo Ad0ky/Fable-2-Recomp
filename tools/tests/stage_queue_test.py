@@ -10,6 +10,8 @@
    handed over with pauses of every length, buffers used again, calls waited for by the render thread and by another one, with no time
    limit on any sleep. Every chunk is played once, in its order, with its bytes; no wait returns early; the stage's sleeps and wakes are counted;
    with the looks for ever (renut_stage_idle_looks 0) nobody is woken.
+3. Port 2363 (renut_stage_wake_at_wait): the sleep between two looks, which a thread that begins to wait ends. A model of it in every order, three
+   wrong forms that must be found, and the header with sleeps of 20 seconds between the looks: it goes on at once only if every wait ends them.
 """
 import os, re, shutil, subprocess, sys, tempfile
 
@@ -68,6 +70,50 @@ def model(kind, wants=(2, 3), plays=3):
                 seen.add(o)
                 todo.append(o)
     return len(seen), stuck, idle
+
+
+def model_look(kind):
+    """The stage's LookAgain against a thread that has handed one over and waits for it (WaitUntil). kind: real, no_look (asleep without the look),
+    word_late (the word read behind the look), ask_first (the one that waits asks before it hands over), word_kept (it signals, the word as it was).
+    Runs in which the stage sleeps the whole time although somebody waits."""
+    first = ('ask', 'take') if kind == 'ask_first' else ('hand',)
+    start = (False, False, 0, ('word', 0), (first[0], False))
+    seen, todo, late = {start}, [start], 0
+    while todo:
+        s = todo.pop()
+        here, looking, word, (pc, was), (wp, told) = s
+        out = []
+
+        def go(here=here, looking=looking, word=word, me=(pc, was), waiter=(wp, told)):
+            out.append((here, looking, word, me, waiter))
+
+        if pc == 'word':
+            go(me=('say', word))
+        elif pc == 'say':
+            go(looking=True, me=('sleep' if kind == 'no_look' else 'look', was))
+        elif pc == 'look':
+            go(me=('over' if here else 'late_word' if kind == 'word_late' else 'sleep', was))
+        elif pc == 'late_word':
+            go(me=('sleep', word))
+        elif pc == 'sleep':
+            go(me=('asleep' if word == was else 'over', was))
+        if wp == 'hand':
+            go(here=True, waiter=('wake' if told else 'done' if kind == 'ask_first' else 'ask', told))
+        elif wp == 'ask':
+            go(waiter=('take' if looking else 'hand' if kind == 'ask_first' else 'done', False))
+        elif wp == 'take':
+            go(looking=False, waiter=('hand' if kind == 'ask_first' else 'wake' if looking else 'done', looking))
+        elif wp == 'wake':
+            go(word=word + (kind != 'word_kept'), waiter=('signal', told))
+        elif wp == 'signal':
+            go(me=('over', was) if pc == 'asleep' else (pc, was), waiter=('done', told))
+        if not out and pc == 'asleep':
+            late += 1
+        for o in out:
+            if o not in seen:
+                seen.add(o)
+                todo.append(o)
+    return len(seen), late
 
 
 GAPS = r'''
@@ -136,6 +182,7 @@ void Worker() {
     const Chunk *c;
     for (int looks = 0; !(c = g_queue.Next()); ++looks) {
       if (g_queue.Stopping()) { g_queue.Left(); return; }
+      if (g_poll == 2 && (looks < g_idle || !g_idle)) { g_queue.LookAgain(20'000'000'000ll); g_worker_looks.Add(1); continue; }  // port 2363
       if (g_poll && (looks < g_idle || !g_idle)) { std::this_thread::yield(); g_worker_looks.Add(1); continue; }
       g_queue.Sleep();
       g_worker_sleeps.Add(1);
@@ -225,6 +272,11 @@ def main():
             failed += not ok
             print(f'{"ok  " if ok else "FAIL"} model {kind}, waits for {wants[0]} and {wants[1]}: {n} states, {stuck} with a thread left asleep'
                   f'{" (as it must find)" if want else ""}, at most {times} sleeps a wait')
+    for kind, want in (('real', 0), ('no_look', 1), ('word_late', 1), ('ask_first', 1), ('word_kept', 1)):
+        n, late = model_look(kind)
+        ok = (late > 0) == bool(want)
+        failed += not ok
+        print(f'{"ok  " if ok else "FAIL"} model of a look, {kind}: {n} states, {late} with the whole sleep slept while somebody waits{" (as it must find)" if want else ""}')
     text = open(os.path.join(GPU, 'banjo_renut_record.cpp'), encoding='utf-8').read().replace('\r\n', '\n')
     loop = part(text, 'void Worker() {', '\n}\n')
     for what, ok in (
@@ -234,6 +286,9 @@ def main():
              loop.index('g_queue.Sleep()') > loop.index('continue;')),
             ('a chunk is played, then counted', re.search(r'Play\(c->target, c->bytes, c->bytes \+ c->used\);.*?g_queue\.NextPlayed\(!notify_waiters_only\);', loop, re.S)),
             ('the looks are left out only by the gaps, and never for ever', 'const int first_look = gaps.Long(g_stage_last_call) && g_ab_off.load(std::memory_order_relaxed) != 1157 ? idle_looks : 0;' in loop),
+            ('between two looks it sleeps for a wait to end, off with the key and in A/B 2363', re.search(
+                r"else if \(wake_at_wait && half != 2363\) \{[^\n]*\n\s*g_queue\.LookAgain\(int64_t\(poll_us\) \* 1000\);\s*\} else \{\s*std::this_thread::sleep_for", loop) and
+             'const bool wake_at_wait = REXCVAR_GET(renut_stage_wake_at_wait);' in loop),
             ('no mutex is left on the way', 'g_mutex' not in text)):
         failed += not ok
         print(f'{"ok  " if ok else "FAIL"} {what}')
@@ -261,7 +316,7 @@ def main():
         if r.returncode:
             print(r.stderr[:4000])
             return 1
-        for args in (('1', '4', '300000'), ('1', '1', '100000'), ('0', '4', '100000'), ('1', '0', '100000')):
+        for args in (('1', '4', '300000'), ('1', '1', '100000'), ('0', '4', '100000'), ('1', '0', '100000'), ('2', '0', '100000'), ('2', '4', '100000')):
             r = subprocess.run([exe, *args], capture_output=True, text=True, timeout=100)
             print(r.stdout.strip() or f'FAIL: exit {r.returncode}')
             failed += r.returncode != 0

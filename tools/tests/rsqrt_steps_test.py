@@ -19,7 +19,7 @@ def check(ok, what):
 
 
 cmake = open(ROOT + '/app/CMakeLists.txt', encoding='utf-8').read()
-check(re.search(r'option\(RENUT_RSQRT_ONE_STEP "[^"]*" ON\)', cmake) and 'add_compile_definitions(REX_RSQRT_ONE_STEP)' in cmake, 'the option is there and on')
+check(re.search(r'option\(RENUT_RSQRT_ONE_STEP "[^"]*" OFF\)', cmake) and 'add_compile_definitions(REX_RSQRT_ONE_STEP)' in cmake, 'the option is there and off (port 2241)')
 check(re.search(r'option\(RENUT_RSQRT_AB "[^"]*" OFF\)', cmake), "the timing build's option is there and off")
 SRC = r'''
 #include <immintrin.h>
@@ -53,9 +53,12 @@ static float One(float d, float x) { return x * Rsqrts(x * x, d); }
 static float Game(float d, float r) { return Fma(r, Fnms(d * 0.5f, r * r, 0.5f), r); }
 int main() {
   double worst = 0;
+  int roots = 0;  // port 2241: powers of 4, a unit vector's length above all: two steps give the root itself, one does not
   for (uint32_t m = 0; m < 256; ++m) g_est[1][m] = Est8(128 + (m >> 1)), g_est[0][m] = Est8(256 + m);
   for (uint32_t q = 0; q < 2u << 23; q += 97) worst = std::max(worst, std::fabs(Frsqrte(F((126u << 23) + q)) * std::sqrt(double(F((126u << 23) + q))) - 1));
+  for (float d = 0x1p-60f, r = 0x1p30f; d < 0x1p62f; d *= 4, r /= 2) roots += Two(d, Two(d, Frsqrte(d))) == r && One(d, Frsqrte(d)) < r;
   std::printf("%.6f", worst);
+  std::printf(" %d", roots);
   for (int rounds = 0; rounds < 3; ++rounds) {
     std::atomic<uint64_t> same[2] = {}, off[2] = {};
     std::vector<std::thread> all;
@@ -81,6 +84,7 @@ if clang:
         subprocess.run([clang, '-std=c++20', '-O2', '-w', '-static', '-march=haswell', '-ffp-contract=off', '-I' + ROOT + '/sdk/include', '-I' + ROOT + '/sdk/thirdparty/simde', tmp + '/t.cpp', '-o', tmp + '/t.exe'], check=True)
         n = [float(x) for x in subprocess.run([tmp + '/t.exe'], capture_output=True, text=True, check=True).stdout.split()]
         check(n[0] < 1 / 256, "FRSQRTE as modelled: the architecture's 8 bits (%.6f)" % n[0])
+        check(n.pop(1) == 61, '  of a power of 4 two steps make the root itself, one step less')
         for rounds in range(3):
             two, two_off, one, one_off = n[1 + 4 * rounds:5 + 4 * rounds]
             print("      %d rounds of the game's: the 360's bits %.3f %% with two steps, %.3f %% with one; %.3f and %.3f units off on average" % (rounds, two, one, two_off, one_off))

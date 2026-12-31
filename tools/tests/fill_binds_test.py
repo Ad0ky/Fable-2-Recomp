@@ -350,11 +350,11 @@ def cut(text, start, end, more=''):
     return text[i:text.index(end, i)] + more
 
 
-def main():
+def parts():
+    """The program's pieces that CPP's marks stand for (texture_options_test.py builds with them too)."""
     draw = (RENDER / 'draw.cpp').read_text(encoding='utf-8', errors='replace').replace('\r\n', '\n')
     textures = (RENDER / 'textures.cpp').read_text(encoding='utf-8', errors='replace').replace('\r\n', '\n')
     header = (RENDER / 'textures.h').read_text(encoding='utf-8', errors='replace').replace('\r\n', '\n')
-    clang = shutil.which('clang++') or 'C:/devkitPro/msys2/clang64/bin/clang++.exe'
     body = lambda start, text=draw: cut(text, start, '\n}\n', '\n}\n')
     effects = cut(header, 'struct BindEffects {', '\n};\n', '\n};\n') + cut(header, 'enum class RefreshKind', '\n', '\n')
     effects += '\n' + cut(draw, '[[gnu::always_inline]] inline bool ObjectKeeps(', '\n', '\n')
@@ -372,7 +372,13 @@ def main():
         body('[[gnu::noinline]] void SlotLastDropStale('), body('[[gnu::noinline]] bool TextureMemoToFront('), body('[[gnu::noinline]] void SlotsBackToDefaults('),
         body('[[gnu::noinline]] void FillFirstPass('), body('[[gnu::noinline]] const TextureFetch *StackedSlotWords('),
         body('[[gnu::noclone, gnu::noinline]] void FillTexturesLong(').replace('  SlotLastDropStale();', '  ++g_long;\n  SlotLastDropStale();'), cut(draw, 'enum class FillMissed', '\n', '\n'), body('[[gnu::noinline]] FillMissed FillSlotMissed('), body('[[gnu::noinline, gnu::noclone]] void FillTextures(')])
-    refresh = body('bool RefreshBindingLocked(', textures)
+    return {'//EFFECTS': effects, '//EPOCHS': epochs, '//REFRESH': body('bool RefreshBindingLocked(', textures), '//SLOTS': slots, '//PIECES': pieces}
+
+
+def main():
+    clang = shutil.which('clang++') or 'C:/devkitPro/msys2/clang64/bin/clang++.exe'
+    given = parts()
+    pieces = given['//PIECES']
     broken = {
         'real': None,
         'an entry of this frame that holds bound again': ('  } else if (m->frame == TextureFrameLocked() &&', '  } else if (false &&'),
@@ -397,7 +403,10 @@ def main():
                     continue
                 p = p.replace(*change)
             c, exe = pathlib.Path(d) / ('t%d.cpp' % i), pathlib.Path(d) / ('t%d.exe' % i)
-            c.write_text(CPP.replace('//EFFECTS', effects).replace('//EPOCHS', epochs).replace('//REFRESH', refresh).replace('//SLOTS', slots).replace('//PIECES', p), encoding='utf-8')
+            text = CPP
+            for mark, piece in {**given, '//PIECES': p}.items():
+                text = text.replace(mark, piece)
+            c.write_text(text, encoding='utf-8')
             r = subprocess.run([clang, '-std=c++20', '-O1', '-static', '-w', '-I', str(RENDER), str(c), '-o', str(exe)], capture_output=True, text=True)
             if r.returncode:
                 print(name, 'does not compile:\n', r.stderr[:4000]); return 1

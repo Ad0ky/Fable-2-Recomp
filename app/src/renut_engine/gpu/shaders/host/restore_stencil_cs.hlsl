@@ -37,14 +37,7 @@ RWByteAddressBuffer g_Summary : register(u0, space1);
 
 groupshared uint g_Bits;
 
-// depth_restore_ps.hlsl's SwapHalfTile (port 428), the same arithmetic.
-int SwapHalfTile(int host_x)
-{
-    const float scale = max(asfloat(g_Push.scaleBits), 1e-3);
-    const int guest = int(floor(float(host_x) / scale));
-    const int swapped = (guest % 80) < 40 ? guest + 40 : guest - 40;
-    return host_x + int(round(float(swapped - guest) * scale));
-}
+#include "half_tile_swap.hlsli"  // the swap depth_restore_ps.hlsl makes
 
 [numthreads(16, 16, 1)]
 void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
@@ -60,7 +53,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
         const uint x = id.x * 2u + i;
         if (x < g_Push.width)
         {
-            const int sx = g_Push.noSwap != 0u ? int(x) : SwapHalfTile(int(x));
+            const int sx = g_Push.noSwap != 0u ? int(x) : SwapHalfTileAt(int(x), asfloat(g_Push.scaleBits));
             [unroll] for (uint j = 0u; j < 2u; ++j)
             {
                 const uint y = id.y * 2u + j;

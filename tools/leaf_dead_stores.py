@@ -258,6 +258,57 @@ def hook_block(chunk, k, node, targets):
     return k
 
 
+# Port 2236 (fh2-recompiled-nx, santiagax99, 2026-12-30): two forms of a tail call the parser below did not read. A conditional one that
+# is a block of several lines (`if (cr6.gt) {` / `sub_X(ctx, base);` / `return;` / `}`) ended the instruction at its `return;`: the way
+# that goes on behind the branch was no edge, so what that way reads was dead in front of it, and everything behind it was "code
+# nothing reaches" (tools/single_floats.py takes every register there for a single). And a switch's case that is a tail call was no call at
+# all: what its function reads was dead in the caller, and what the caller's callers read after it was dead in that function. (The
+# peer's repair left the last part out: address_taken's 'switch target' below.) RENUT_TAIL_FORMS=0: as before.
+TAIL_FORMS = os.environ.get('RENUT_TAIL_FORMS', '1') != '0'
+
+
+def block_end(chunk, k):
+    """The index of the first line behind the `if (...) {` block that chunk[k] opens (k + 1: it opens none)."""
+    if not (TAIL_FORMS and chunk[k].startswith('if') and chunk[k].endswith('{')):
+        return k + 1
+    depth = 0
+    for n in range(k, len(chunk)):
+        depth += chunk[n].count('{') - chunk[n].count('}')
+        if depth <= 0:
+            return n + 1
+    return len(chunk)
+
+
+def conditional_tail(node):
+    """Whether the node's call is one of a way that may not be taken: the instruction leaves the function and goes on as well. On the way
+    that goes on nothing was called: no register changed, and a callee that never comes back ends only the other."""
+    return TAIL_FORMS and node.exit and bool(node.succ)
+
+
+def switch_calls(node, text):
+    """A switch with cases that are tail calls: a node holds one call, so it reads everything (reg_liveness.py has a form of its own)."""
+    node.use = ALL
+    node.exit = True
+
+
+def switch_targets(bodies, named):
+    """The functions some switch's case calls (tail calls): named: name -> address of the ones that are not called sub_X."""
+    found = set()
+    if not TAIL_FORMS:
+        return found
+    for _, lines in bodies.values():
+        inside = False
+        for line in lines:
+            if line.startswith('\tswitch ('):
+                inside = True
+            elif inside and (line == '\t}' or line.startswith('\t// ')):
+                inside = False
+            elif inside and '(ctx, base)' in line:
+                found |= {int(m.group(2), 16) for m in CALL.finditer(line)}
+                found |= {named[n] for n in OTHER_CALL.findall(line) if n in named}
+    return found
+
+
 class Node:
     __slots__ = ('use', 'defn', 'succ', 'exit', 'call', 'tail')
 
@@ -313,11 +364,15 @@ def parse_function(lines):
         if 'switch (' in text:
             targets += GOTO.findall(text)
             falls = False
+            if TAIL_FORMS and (OTHER_CALL.search(text) or CALL.search(text)):  # port 2236: its cases call several functions
+                switch_calls(node, text)
         else:
             skip_to = 0
+            block_to = 0
             for k, line in enumerate(chunk):
                 if k < skip_to:
                     continue
+                conditional = k < block_to  # port 2236: inside an if block of several lines: it leaves, the instruction goes on too
                 # fable2-nx (2026-11-13): the generator's setjmp / longjmp (ppc_setjmp / ppc_longjmp, keyed by the guest
                 # jmp_buf address in r3) read the registers but have no "(ctx, base)": the r3 write before a longjmp was
                 # left out as dead (Fable 2's Lua error throw, ProcessAndProcessAndProcess158_82BCCB88: abort() in
@@ -325,6 +380,8 @@ def parse_function(lines):
                 if 'ppc_longjmp(' in line:
                     node.use = ALL
                     node.exit = True
+                    if conditional:  # port 2470
+                        continue
                     falls = False
                     break
                 if 'ppc_setjmp(' in line:
@@ -335,6 +392,8 @@ def parse_function(lines):
                     if line.startswith('if'):
                         skip_to = hook_block(chunk, k, node, targets)
                     continue
+                if not conditional and line.startswith('if'):
+                    block_to = block_end(chunk, k)
                 if 'REX_CALL_INDIRECT' in line or 'REX_PROMOTED' in line or 'ppc_trap' in line:
                     node.use = ALL
                 for m in OTHER_CALL.finditer(line):
@@ -345,6 +404,11 @@ def parse_function(lines):
                         node.use |= R(0) | R(11) | R(12)
                     else:
                         node.use = ALL
+                # Port 2470 (majistic-nx, kelvynzucco, 2026-12-08), on top of port 2236: a longjmp in an if block of several lines (above) and
+                # an `else {` on a line of its own end only their own way too. Today's generator writes neither: a conditional branch to
+                # the longjmp is a tail call like any other, and the else of a hook's test is hook_block's.
+                if line.startswith('else') and not conditional:
+                    block_to = block_end(chunk[:k] + ['if ' + line] + chunk[k + 1:], k)
                 c = CALL.search(line)
                 if c:
                     # (an inline leaf, REX_INL(sub_X), runs a copy of sub_X's own body: a known call, as __imp__sub_X)
@@ -354,7 +418,7 @@ def parse_function(lines):
                     if re.match(r'^\s*return;', rest) or (line.startswith('if') and 'return;' in line):
                         node.tail = True
                         node.exit = True
-                        if not line.startswith('if'):
+                        if not line.startswith('if') and not conditional:
                             falls = False
                             break
                     continue
@@ -367,10 +431,14 @@ def parse_function(lines):
                     continue
                 if g:
                     targets.append(g.group(1))
+                    if conditional:
+                        continue
                     falls = False
                     break
                 if re.match(r'^(\{.*)?return;( \})?$', line):
                     node.exit = True
+                    if conditional:
+                        continue
                     falls = False
                     break
         raw = [labels.get(t, end) for t in targets] + ([i + 1] if falls else [])
@@ -558,6 +626,12 @@ def address_taken(gen, image, starts, bodies):
                 for t in promoted.findall(line):
                     if int(t, 16) in starts:
                         taken[int(t, 16)].add('promoted target')
+    # Port 2236: a switch's cases that are tail calls (several functions from one instruction: no call edge above), so live is everything
+    # behind them.
+    import dead_ctx_defs
+    for a in switch_targets(bodies, dead_ctx_defs.named_functions(gen)):
+        if a in starts:
+            taken[a].add('switch target')
     # Every address the port's own sources name (hooks, natives, verify, host code calling guest functions).
     sources = [os.path.join(ROOT, 'app', 'src'), os.path.join(ROOT, 'sdk', 'src'), os.path.join(ROOT, 'sdk', 'include')]
     # Not app/thunks.toml: it names every jump thunk and its target for tools/thunk_calls.py; a thunk is a tail call
@@ -833,7 +907,7 @@ def main():
     work = set(addr for addr in parsed if live_out[addr] != ALL)
     while work:
         addr = work.pop()
-        if live_out[addr] == ALL:
+        if live_out.get(addr, ALL) == ALL:  # port 2553 (watchdogs-nx): ALL too for a callee without a body here (an import thunk)
             continue
         new = live_out[addr]
         for caller, out_a, out_t in sites.get(addr, ()):

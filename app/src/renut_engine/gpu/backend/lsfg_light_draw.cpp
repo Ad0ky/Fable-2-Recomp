@@ -5,6 +5,7 @@
 
 #include "renut_engine/gpu/backend/host_shader_blob.h"  // port 1920
 
+#include "host_shaders/lsfg_flat_light_ps.deko3d.h"  // ports 2281 and 2283
 #include "host_shaders/lsfg_light_ps.deko3d.h"
 #include "host_shaders/smaa_vs.deko3d.h"
 
@@ -19,13 +20,17 @@ namespace renut::gpu::lsfg_light {
 namespace {
 
 constexpr uint32_t kImages = 3;  // before, now, motion
+constexpr uint32_t kImagesOver = 5;  // port 2281: and the newest picture without its 2D and with it
 constexpr uint32_t kDescriptor = sizeof(DkImageDescriptor);
 static_assert(kDescriptor == sizeof(DkSamplerDescriptor));
 // A slot: its image descriptors, then its constants. The one sampler after the slots.
 constexpr uint32_t kSlotStride = 2 * DK_UNIFORM_BUF_ALIGNMENT, kConstantsAt = DK_UNIFORM_BUF_ALIGNMENT;
-constexpr uint32_t kSamplerAt = Draw::kSlots * kSlotStride;
+// Port 2281: a slot of its own for the draw with five images: an address in this table has always one number of them (Ryujinx keeps a table of
+// the length it was first bound with).
+constexpr uint32_t kTables = 2 * Draw::kSlots;
+constexpr uint32_t kSamplerAt = kTables * kSlotStride;
 constexpr uint32_t kDataSize = kSamplerAt + DK_UNIFORM_BUF_ALIGNMENT;
-static_assert(kImages * kDescriptor <= kConstantsAt);
+static_assert(kImagesOver * kDescriptor <= kConstantsAt);
 static_assert(DK_UNIFORM_BUF_ALIGNMENT % DK_IMAGE_DESCRIPTOR_ALIGNMENT == 0);
 static_assert(DK_UNIFORM_BUF_ALIGNMENT % DK_SAMPLER_DESCRIPTOR_ALIGNMENT == 0);
 
@@ -48,10 +53,11 @@ std::span<const uint8_t> DkshOf(std::span<const uint8_t> blob) {
   std::unique_ptr<Draw> draw(new Draw());
   draw->blocks_ = blocks;
   // Port 1920: stored packed; dkShaderInitialize copies what it reads of the control part, so the bytes need live no longer than this.
-  const std::span<const uint8_t> stored[2] = {g_smaa_vs_deko3d, g_lsfg_light_ps_deko3d};
-  std::vector<uint8_t> unpacked[2];
-  std::span<const uint8_t> dksh[2];
-  for (uint32_t i = 0; i < 2; ++i) {
+  constexpr uint32_t kShaders = 3;
+  const std::span<const uint8_t> stored[kShaders] = {g_smaa_vs_deko3d, g_lsfg_light_ps_deko3d, g_lsfg_flat_light_ps_deko3d};
+  std::vector<uint8_t> unpacked[kShaders];
+  std::span<const uint8_t> dksh[kShaders];
+  for (uint32_t i = 0; i < kShaders; ++i) {
     if (HostShaderPacked(stored[i])) {
       const char *reason = "";
       unpacked[i] = UnpackHostShader(stored[i], &reason);
@@ -62,9 +68,9 @@ std::span<const uint8_t> DkshOf(std::span<const uint8_t> blob) {
     }
     dksh[i] = DkshOf(unpacked[i].empty() ? stored[i] : std::span<const uint8_t>(unpacked[i]));
   }
-  ::lsfg::dksh::FileHeader header[2];
-  uint32_t offset[2] = {}, size = 0;
-  for (uint32_t i = 0; i < 2; ++i) {
+  ::lsfg::dksh::FileHeader header[kShaders];
+  uint32_t offset[kShaders] = {}, size = 0;
+  for (uint32_t i = 0; i < kShaders; ++i) {
     if (dksh[i].empty()) {
       why = "its shaders were built without their code";
       return nullptr;
@@ -85,8 +91,8 @@ std::span<const uint8_t> DkshOf(std::span<const uint8_t> blob) {
     why = "out of memory";
     return nullptr;
   }
-  DkShader *shaders[2] = {&draw->vertex_, &draw->fragment_};
-  for (uint32_t i = 0; i < 2; ++i) {
+  DkShader *shaders[kShaders] = {&draw->vertex_, &draw->fragment_, &draw->over_};
+  for (uint32_t i = 0; i < kShaders; ++i) {
     std::memcpy(static_cast<uint8_t *>(dkMemBlockGetCpuAddr(draw->code_)) + offset[i],
                 dksh[i].data() + header[i].control_size, header[i].code_size);
     DkShaderMaker maker;
@@ -98,6 +104,7 @@ std::span<const uint8_t> DkshOf(std::span<const uint8_t> blob) {
       return nullptr;
     }
   }
+  draw->lays_over_ = true;
   DkSampler sampler;
   dkSamplerDefaults(&sampler);
   sampler.minFilter = sampler.magFilter = DkFilter_Linear;
@@ -117,18 +124,20 @@ Draw::~Draw() {
 
 void Draw::Record(DkCmdBuf cmd, uint32_t slot, const Sources &from, const DkImage &target, uint32_t w, uint32_t h,
                   const std::array<float, 4> &constants, float time) {
-  const DkGpuAddr base = dkMemBlockGetGpuAddr(data_), at = base + uint64_t(slot % kSlots) * kSlotStride;
-  DkImageDescriptor table[kImages];
-  const DkImage *images[kImages] = {from.before, from.now, from.motion};
-  DkResHandle textures[kImages];
-  for (uint32_t i = 0; i < kImages; ++i) {
+  const bool over = from.bare && from.whole && lays_over_;  // port 2281
+  const uint32_t count = over ? kImagesOver : kImages;
+  const DkGpuAddr base = dkMemBlockGetGpuAddr(data_), at = base + uint64_t(slot % kSlots + (over ? kSlots : 0)) * kSlotStride;
+  DkImageDescriptor table[kImagesOver];
+  const DkImage *images[kImagesOver] = {from.before, from.now, from.motion, from.bare, from.whole};
+  DkResHandle textures[kImagesOver];
+  for (uint32_t i = 0; i < count; ++i) {
     DkImageView view;
     dkImageViewDefaults(&view, images[i]);
     dkImageDescriptorInitialize(&table[i], &view, false, false);
     textures[i] = dkMakeTextureHandle(i, 0);
   }
-  dkCmdBufPushData(cmd, at, table, sizeof(table));
-  const float all[8] = {constants[0], constants[1], constants[2], constants[3], 1.0f - time, time, 0.0f, 0.0f};  // port 2006: the two weights
+  dkCmdBufPushData(cmd, at, table, count * kDescriptor);
+  const float all[8] = {constants[0], constants[1], constants[2], constants[3], 1.0f - time, time, over && !from.seen ? 1.0f : 0.0f, 0.0f};  // port 2006: the two weights
   dkCmdBufPushConstants(cmd, at + kConstantsAt, DK_UNIFORM_BUF_ALIGNMENT, 0, sizeof(all), all);
   dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_Descriptors |
                                            (drawn_ ? 0u : uint32_t(DkInvalidateFlags_Shader)));
@@ -157,12 +166,12 @@ void Draw::Record(DkCmdBuf cmd, uint32_t slot, const Sources &from, const DkImag
   dkCmdBufBindDepthStencilState(cmd, &depth);
   dkCmdBufBindVtxAttribState(cmd, nullptr, 0);
   dkCmdBufBindVtxBufferState(cmd, nullptr, 0);
-  const DkShader *shaders[2] = {&vertex_, &fragment_};
+  const DkShader *shaders[2] = {&vertex_, over ? &over_ : &fragment_};
   dkCmdBufBindShaders(cmd, DkStageFlag_GraphicsMask, shaders, 2);
-  dkCmdBufBindImageDescriptorSet(cmd, at, kImages);
+  dkCmdBufBindImageDescriptorSet(cmd, at, count);
   dkCmdBufBindSamplerDescriptorSet(cmd, base + kSamplerAt, 1);
   dkCmdBufBindUniformBuffer(cmd, DkStage_Fragment, 0, at + kConstantsAt, DK_UNIFORM_BUF_ALIGNMENT);
-  dkCmdBufBindTextures(cmd, DkStage_Fragment, 0, textures, kImages);
+  dkCmdBufBindTextures(cmd, DkStage_Fragment, 0, textures, count);
   dkCmdBufDraw(cmd, DkPrimitive_Triangles, 3, 1, 0, 0);
 }
 

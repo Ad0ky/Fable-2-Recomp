@@ -884,6 +884,7 @@ inline void CountReplayedDraws(uint64_t draws) {
 // 1 written late, 2 read stale (the source had changed).
 [[gnu::always_inline]] inline bool DepthWordsLazyOn() { return Latch().depth_words_lazy; }
 RENUT_COUNTED(CountLazyWords, (int what), (what))
+RENUT_COUNTED(CountShortDepthResolve, (), ())  // banjo_gpu1_depth_resolve_short
 // 2026-10-20: a draw's fetch data checked for the 16-byte alignment the aw4 shader pass relies on.
 RENUT_COUNTED(CountFetchAlignment, (bool aligned), (aligned))
 // banjo_deko3d_depth_handover (2026-10-19, GPU): depth resolves left in their target's image (render/draw.cpp, "Depth

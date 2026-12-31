@@ -23,6 +23,7 @@
 #include <plume_deko3d.h>
 #include <plume_deko3d_swapchain_rules.h>  // port 1113: the swap chain's own interval
 #include <deko3d.h>
+#include "renut_engine/gpu/backend/lsfg_flat.h"        // ports 2281 and 2283: how the 2D is laid over a generated frame
 #include "renut_engine/gpu/backend/lsfg_light.h"       // port 1210: the light chain
 #include "renut_engine/gpu/backend/lsfg_light_draw.h"  // and the generated frame it draws
 #include "renut_engine/gpu/backend/lsfg_retry.h"       // port 1213
@@ -108,8 +109,9 @@ REXCVAR_DEFINE_INT32(renut_lsfg_flow, 4, "Renut",
     .range(1, 4);
 REXCVAR_DEFINE_INT32(renut_lsfg_dump, 0, "Renut",
                      "LSFG check: this many dumps (from 2 minutes on, one every 10 s) of the previous real, the generated and the new real "
-                     "picture into the port's folder, lsfgdump (raw RGBA, w and h first)")
-    .range(0, 10);
+                     "picture into the port's folder, lsfgdump (raw RGBA, w and h first). With renut_lsfg_light: what renut_lsfg_keep_2d_check's first ones "
+                     "looked at (the real picture, the same without its 2D, the generated one before it; w, h and 1 for BGRA first)")
+    .range(0, 60);
 // Port 732 (the user, 2026-12-11: "me and naga want to make sdmc:config/lsfg/ the default folder so you dont need
 // multiple copies for ports / emus"): the shader cache is read from this folder first (<folder>/Cache/Performance and
 // /Quality, one copy for every port and emulator that runs LSFG), then from the port's own folder (<the NRO's folder>/
@@ -174,6 +176,12 @@ REXCVAR_DEFINE_INT32(renut_lsfg_present_cores, 0, "Renut",
                      "LSFG: the cores its present thread may run on, a mask (7: cores 0-2, dmc_devil-nx's choice, core 3 left "
                      "to the game's helpers). 0: any core the process has, as before")
     .range(0, 15)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// Port 2284 (Sonic Unleashed's deko3d port, 2026-12-31: the program ended without a word at the return to the world map): see CommandsRead.
+REXCVAR_DEFINE_BOOL(renut_lsfg_commands_wait, true, "Renut",
+                    "LSFG: the present thread writes a job's commands over those of the job two before only when the GPU has read them. false: "
+                    "it goes by the display's images alone, as before (behind a loading screen the GPU could be that far behind: the present queue "
+                    "was lost, and the game with it)")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 // Port 1117 (sleeping-dogs-nx 1.0.7, 2026-12-26): see SkipOverlayPresent. Off: what is on screen is the same picture either way, and
 // each such stall costs a drain and the chain's first frames after it.
@@ -269,6 +277,27 @@ REXCVAR_DEFINE_BOOL(renut_lsfg_light, true, "Renut",
                     "front of something); docked it is sharper (drawn from the display-sized pictures). false: the whole "
                     "chain. Changes at once. renut_lsfg_check compares its motion field; renut_lsfg_dump writes nothing with "
                     "it");
+// Ports 2281 to 2283 (the user, 2026-12-30: "can you make lfsg not effect 2D UI elements or movies", "universally"; "we blend the UI over the generated
+// picture, so see-through parts of the HUD show the moving scene behind them"). Read by present_bare.inl, which has what they do; not latched: the
+// menu changes them at once.
+REXCVAR_DEFINE_BOOL(renut_lsfg_keep_2d, true, "Renut",
+                    "Frame generation leaves the 2D alone: the HUD, menus and text. The generator gets the picture as it is before the game draws its 2D "
+                    "over it, and the newest frame's 2D is laid over what it makes. Where that place is, is found by the draws themselves (or it is "
+                    "banjo_renut_smaa_after_ps's composite); a frame in which it cannot be told is generated as a whole, as before, and the log says why. "
+                    "Needs renut_lsfg_light. In-run A/B 2281. false: the 2D is generated with the rest");
+REXCVAR_DEFINE_BOOL(renut_lsfg_keep_2d_seen_through, true, "Renut",
+                    "With renut_lsfg_keep_2d: the see-through parts of the 2D show the generated picture behind them. How much of the scene each "
+                    "pixel's 2D leaves to be seen is kept in the target's alpha while the game draws. In-run A/B 2283. false: where any 2D lies over the "
+                    "picture, the pixel is the newest frame's, with the scene behind it");
+REXCVAR_DEFINE_DOUBLE(renut_lsfg_keep_2d_check, 0.0, "Renut",
+                      "Diagnosis of renut_lsfg_keep_2d: every so many seconds the newest frame's 2D is laid over that frame's own scene by the same "
+                      "draw, which has to give the frame itself, byte for byte; and the pictures' alphas are looked at: no pixel may be darker than "
+                      "what is said to be seen of the scene. The log says how much of the screen the 2D covers, and every 300 frames what one frame's "
+                      "draws were taken for ([lsfg 2D draws]). The game waits meanwhile. 0: off");
+REXCVAR_DEFINE_INT32(renut_lsfg_flat_frames, 0, "Renut",
+                     "With renut_lsfg_keep_2d, frames that are nothing but 2D (movies, menus, loading screens): 0 they are shown as they are, at their own "
+                     "pace, and the generator rests; 1 generated like the others")
+    .range(0, 1);
 // Port 1213 (fh1-nx, KazekiKitten, 2026-12-26): a shortage of memory passes (Block, SubmitFrame below; lsfg_retry.h).
 REXCVAR_DEFINE_BOOL(renut_lsfg_retry, true, "Renut",
                     "Frame generation whose memory cannot be had: the usual present, and another try after 5, 10, 20, 40, "
@@ -338,6 +367,7 @@ std::string SharedFolder() {
   const std::string shared = SharedFolder();
   if (!shared.empty())
     dirs.push_back(shared + "/Cache/Deko3D" + mode);  // port 733: the Switch's (deko3d) shaders, beside Drako3D's
+  dirs.push_back(PortFolder() + "/lsfg/Cache/Deko3D" + mode);  // port 2361 (re_tasm2-nx): the shared folder, copied as it is beside the game
   dirs.push_back(PortFolder() + "/lsfg/Cache" + mode);
   return dirs;
 }
@@ -360,7 +390,7 @@ std::atomic<int> g_ready{-1};  // the network whose cache read last (1 performan
   request.cache_directories = CacheDirectories(request.performance);
   const std::vector<std::string> &dirs = request.cache_directories;
   const std::string port = PortFolder();
-  if (dirs.size() > 1)  // renut_lsfg_folder is set
+  if (!SharedFolder().empty())  // renut_lsfg_folder is set
     request.places.push_back({SharedFolder() + "/Lossless.dll", dirs.front()});
   request.places.push_back({port + "/lsfg/Lossless.dll", dirs.back()});
   request.places.push_back({port + "/Lossless.dll", dirs.back()});
@@ -1253,7 +1283,9 @@ struct LightState {
   // frame is drawn from the display-sized pictures, not from the generator's smaller copies.
   const DkImage *kept_image = nullptr;
   int kept = -1;
+  const DkImage *bare = nullptr;  // port 2281: the last picture the generator got, when that was one without its 2D (FrameImages::bare)
 };
+std::atomic<int8_t> g_lays_over{0};  // port 2281 (LaysOver): 1 yes, -1 the whole chain runs, 0 nothing has run yet
 constexpr uint32_t kMaxGens = lsfg_pace::kMaxGenerated;  // one but for mode 4 (r101-r102's x3 removed 2026-12-08)
 constexpr uint32_t kKeptFirst = 2;  // FrameImages::kept and BeforeDraw: Renut's two kept targets, after the history images
 
@@ -1267,8 +1299,9 @@ constexpr uint32_t kProfLabels = kProfPass0 + 32;
 constexpr int kAbWaves = 640, kAbDirectOut = 641, kAbRealFromHistory = 642, kAbScaleAtPresent = 649, kAbDrawIntoHistory = 650;
 // (651 was a change that could not work: libnx gives out one swap image at a time.)
 constexpr int kAbDrawIntoSlot = 652, kAbBlitCopies = 653;
+constexpr int kAbKeep2d = 2281, kAbSeen = 2283;  // ports 2281 and 2283 (present_bare.inl asks for them)
 constexpr int kAbTargets[] = {kAbWaves,          kAbDirectOut,    kAbRealFromHistory, kAbScaleAtPresent,
-                              kAbDrawIntoHistory, kAbDrawIntoSlot, kAbBlitCopies};
+                              kAbDrawIntoHistory, kAbDrawIntoSlot, kAbBlitCopies,      kAbKeep2d, kAbSeen};
 constexpr uint32_t kProfBins = 1 + uint32_t(std::size(kAbTargets));  // 0: everything on; then each target's off half
 struct Prof {
   std::unique_ptr<Block> block;  // kSlices * kProfMarks reports of 16 bytes, then 2 slots x 4 for the present thread
@@ -1355,6 +1388,23 @@ int OwnInterval(const plume::Deko3DSwapChain &swap) {
 }
 
 uint64_t NowNs() { return armTicksToNs(armGetSystemTick()); }
+// Port 2284 (Sonic Unleashed's deko3d port, 2026-12-31). The present thread has two pieces of command memory, one a slot, and writes a job's list
+// over that of the job two before. Nothing said that the GPU had read that one (busy says that the thread is done with the job). The display's three
+// images held the thread back as a rule; behind a loading screen, with the GPU behind and one picture a job, it was two jobs ahead of a queue that still
+// waited for the game's frame. The GPU then read half of one list and half of another, the queue's channel was lost, and deko3d ended the program at the
+// next image (2359-0001, seen twice on the console there). Called where a list's first command is about to be written; the slot has had a job.
+void CommandsRead(State &st, uint32_t k) {
+  if (dkFenceWait(&st.done[k], 0) == DkResult_Success) [[likely]]
+    return;
+  static const bool waits = REXCVAR_GET(renut_lsfg_commands_wait);
+  const uint64_t from = NowNs();
+  while (waits && dkFenceWait(&st.done[k], 2'000'000'000ll) != DkResult_Success && !dkQueueIsInErrorState(st.present_queue)) {
+  }
+  static uint32_t late = 0;  // (the present thread's alone)
+  if (++late <= 8 || !(late & (late - 1)))
+    REXLOG_INFO("[lsfg] the GPU had still to read the list that this one is written over: {} ({} times so far)",
+                waits ? fmt::format("waited {:.1f} ms", double(NowNs() - from) / 1e6) : std::string("NOT waited for"), late);
+}
 // Port 2006: a wait of the queue's thread for the present thread's jobs, counted.
 struct CountedWait {
   uint64_t from = NowNs();
@@ -1563,14 +1613,24 @@ void LightWaitDrawn(DkQueue queue) {
     st.light.wait[j] = false;
   }
 }
-// The queue's thread, for a job whose light chain is submitted: what its generated frame is drawn from. 'kept': this
+// The queue's thread, for a job whose light chain is recorded: what its generated frame is drawn from. 'kept': this
 // frame's picture is one of Renut's kept targets, and the last frame's the other one: the two pictures themselves;
-// else the generator's two history images ('input': this frame's).
-void LightJob(State &st, Job &job, const DkImage &real, int kept, uint32_t input, uint32_t target_w, uint32_t target_h) {
-  const bool pair = kept >= 0 && st.light.kept >= 0 && st.light.kept != kept && st.light.kept_image;
+// else the generator's two history images ('input': this frame's). Port 2281: with a picture without its 2D the same of those ('small': the
+// generator works below the display's size; else its images are those pictures), and the 2D over what is made of them.
+lsfg_light::Draw::Sources LightSources(const State &st, const DkImage &real, const FrameImages &images, int kept, bool small, uint32_t input) {
+  const DkImage *const last = images.bare ? (small ? st.light.bare : nullptr)
+                              : kept >= 0 && st.light.kept >= 0 && st.light.kept != kept ? st.light.kept_image : nullptr;
+  lsfg_light::Draw::Sources from;
+  from.before = last ? last : &st.gen->History(input + 1);
+  from.now = !last ? &st.gen->History(input) : images.bare ? images.bare : &real;
+  from.bare = images.bare;
+  from.whole = images.bare ? &real : nullptr;
+  from.seen = images.seen;
+  return from;
+}
+void LightJob(State &st, Job &job, const lsfg_light::Draw::Sources &from, uint32_t target_w, uint32_t target_h) {
   job.light = st.gen->LightDraw();
-  job.light_from.before = pair ? st.light.kept_image : &st.gen->History(input + 1);
-  job.light_from.now = pair ? &real : &st.gen->History(input);
+  job.light_from = from;
   for (uint32_t g = 0; g < job.gens; ++g)
     job.light_motion[g] = &st.gen->Motion(job.k, g);
   job.light_constants = st.gen->LightConstants(target_w, target_h);
@@ -1654,8 +1714,13 @@ void PresentWorker() {
       last_real[k] = job.show_real;
     }
     dkQueueWaitFence(st.present_queue, &st.ready[k]);
+    bool list_waits = st.done_used[k];  // port 2284: before the job's first command
     const auto show = [&](const DkImage &from, uint32_t fw, uint32_t fh, bool blit, int interval, bool generated, uint32_t g = 0) {
+      if (dkQueueIsInErrorState(st.present_queue)) [[unlikely]]  // port 2284: deko3d ends the program in the next line, without a word
+        plume::Deko3DReportQueue(st.present_queue, "LSFG's present queue");
       const int target = dkQueueAcquireImage(st.present_queue, swap->swapchain);  // none held: waits for a free one
+      if (std::exchange(list_waits, false))
+        CommandsRead(st, k);
       dkCmdBufBarrier(st.present_cmd, DkBarrier_Full, DkInvalidateFlags_Image);
       const uint32_t mark = kSlices * kProfMarks + k * 4 + (generated ? 0u : 2u);
       if (prof)
@@ -1837,6 +1902,8 @@ uint32_t Planned(uint32_t width, uint32_t height, uint32_t swap_images) {
   return 1u;  // (the pictures between two real frames are SubmitFrame's: one, or mode 4's plan)
 }
 
+bool LaysOver() { return g_lays_over.load(std::memory_order_relaxed) >= 0; }  // port 2281
+
 bool Active() {
   std::lock_guard lock(g_state.mutex);
   return g_state.active;
@@ -1921,10 +1988,10 @@ bool SkipOverlayPresent(bool overlay_only) {
   }
   if (st.present_queue)
     dkQueueDestroy(st.present_queue);
-  if (st.present_cmd)
-    dkCmdBufDestroy(st.present_cmd);
+  if (st.present_cmd)  // port 2591 (nfsmw-nx, StevensND, 2026-12-30): with all its control memory (port 1200), here and in LetGo
+    plume::Deko3DCmdBufDestroy(st.present_cmd);
   if (st.cmd)
-    dkCmdBufDestroy(st.cmd);
+    plume::Deko3DCmdBufDestroy(st.cmd);
   st.present_queue = nullptr;
   st.present_cmd = st.cmd = nullptr;
   st.present_commands.reset();
@@ -2156,6 +2223,81 @@ struct CheckForm {
                 forms, gen_diff.colour, gen_diff.alpha, gen_texels, real_diff.colour, real_diff.alpha,
                 check_real ? out_texels : size_t(0), st.checks, st.check_failures);
 }
+// renut_lsfg_keep_2d_check (ports 2281 and 2283): 'real' has the 2D, 'bare' is the same picture without it.
+struct Keep2dCheck {
+  std::unique_ptr<OwnImage> over;
+  std::unique_ptr<Block> memory;
+  uint64_t next_ns = 0;
+  uint32_t checks = 0, failures = 0;
+  bool made = false;  // the generated picture is there too (renut_lsfg_dump)
+};
+Keep2dCheck g_keep_2d_check;
+// made: what the generated picture is drawn from (none: not asked for).
+[[gnu::cold, gnu::noinline]] static void RecordKeep2dCheck(State &st, DkDevice dev, const DkImage &real, const DkImage &bare, bool seen,
+                                                           const lsfg_light::Draw::Sources &made, DkImageFormat format, uint32_t w, uint32_t h) {
+  Keep2dCheck &c = g_keep_2d_check;
+  const uint32_t bytes = w * h * 4u;
+  if (!c.over || c.over->w != w || c.over->h != h) {
+    c.over = std::make_unique<OwnImage>(dev, w, h, format);
+    c.memory = std::make_unique<Block>(dev, bytes * 4u, DkMemBlockFlags_CpuCached | DkMemBlockFlags_GpuCached);
+  }
+  const auto read_back = [&](const DkImage &image, uint32_t at) {
+    DkImageView v;
+    dkImageViewDefaults(&v, &image);
+    const DkImageRect r{0, 0, 0, w, h, 1};
+    const DkCopyBuf d{c.memory->gpu() + uint64_t(at) * bytes, w * 4u, bytes};
+    dkCmdBufCopyImageToBuffer(st.cmd, &v, &r, &d, 0);
+  };
+  const auto draw = [&](const lsfg_light::Draw::Sources &from, const std::array<float, 4> &constants) {
+    st.gen->LightDraw()->Record(st.cmd, lsfg_light::Draw::kCheckSlot, from, c.over->image, w, h, constants);
+    dkCmdBufBarrier(st.cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+  };
+  c.made = made.motion != nullptr;
+  if (c.made) {
+    draw(made, st.gen->LightConstants(w, h));
+    read_back(c.over->image, 3);
+    dkCmdBufBarrier(st.cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+  }
+  lsfg_light::Draw::Sources from;  // the scene itself where the generated picture would be: no motion, half of it and half of it
+  from.before = from.now = from.bare = &bare;
+  from.motion = &st.gen->Motion(0);
+  from.whole = &real;
+  from.seen = seen;
+  draw(from, {1.0f / float(w), 1.0f / float(h), 0.0f, 0.0f});
+  read_back(real, 0);
+  read_back(bare, 1);
+  read_back(c.over->image, 2);
+  dkCmdBufBarrier(st.cmd, DkBarrier_Full, DkInvalidateFlags_L2Cache);
+}
+[[gnu::cold, gnu::noinline]] static void ReportKeep2dCheck(DkQueue queue, bool seen, DkImageFormat format, uint32_t w, uint32_t h) {
+  Keep2dCheck &c = g_keep_2d_check;
+  dkQueueWaitIdle(queue);
+  const size_t texels = size_t(w) * h, bytes = texels * 4;
+  armDCacheFlush(c.memory->cpu(), bytes * 4);
+  const auto *const real = static_cast<const uint8_t *>(c.memory->cpu()), *const bare = real + bytes, *const over = bare + bytes;
+  const lsfg_flat::Counted n = lsfg_flat::Count(real, bare, over, texels, w, format == DkImageFormat_BGRA8_Unorm, seen);
+  ++c.checks;
+  const bool bad = n.differ || n.areas;
+  c.failures += bad;
+  const auto share = [&](uint64_t count) { return 100.0 * double(count) / double(texels); };
+  REXLOG_INFO("[lsfg 2D check] {}: laid over its own scene {} of {} pixels are not the frame's (worst {} of 255); {} are darker than what is said to be "
+              "seen (worst {}; {} of them in areas, not lines). The 2D is over {:.1f} % of the screen ({}): {:.1f} opaque, {:.1f} see-through, {:.1f} light alone. The frame's sum {:016X}. "
+              "{} checks, {} bad", bad ? "WRONG" : "ok", n.differ, texels, n.worst, n.darker, n.darkest, n.areas, share(n.opaque + n.through + n.light),
+              seen ? "by its alpha" : "by the difference", share(n.opaque), share(n.through), share(n.light), n.sum, c.checks, c.failures);
+  if (!c.made)
+    return;
+  // The frame, the same without its 2D and the generated picture before it, for the eye.
+  const std::string dump_folder = PortFolder() + "/lsfgdump";
+  mkdir(dump_folder.c_str(), 0777);
+  const std::string path = dump_folder + "/keep2d_" + std::to_string(c.checks) + ".rgba";
+  if (FILE *f = std::fopen(path.c_str(), "wb")) {
+    const uint32_t head[3] = {w, h, format == DkImageFormat_BGRA8_Unorm ? 1u : 0u};  // (1: the first and the third are BGRA)
+    std::fwrite(head, sizeof(head), 1, f);
+    for (const uint8_t *picture : {real, bare, over + bytes})
+      std::fwrite(picture, 1, bytes, f);
+    std::fclose(f);
+  }
+}
 [[gnu::cold, gnu::noinline]] static void ReportRates(State &st, uint64_t now, int interval_gen, bool dynamic) {
   auto &share = renut::dynamic_budget::g_frame_generation;
   const double sec = double(now - st.report_ns) / 1e9;
@@ -2267,7 +2409,7 @@ static void SubmitFrameParts(plume::Deko3DSwapChain *swap, const DkImage &real, 
     st.real_from[0] = st.real_from[1] = -1;
   }
   if (!st.last_ns)
-    st.light.kept = -1;  // after a Drain the last picture may be gone
+    st.light.kept = -1, st.light.bare = nullptr;  // after a Drain the last picture may be gone
 
   // The generator for this output.
   // The menu's mode at this frame (the menu changes it at once): one generated frame halfway (0), or mode 4's most (port 2006).
@@ -2306,6 +2448,18 @@ static void SubmitFrameParts(plume::Deko3DSwapChain *swap, const DkImage &real, 
   if (st.gen && LightWanted() && !st.gen->LightAsked())
     (void)st.gen->MakeLight();  // port 1210 (a new generator: see above)
   const bool light = st.gen && st.gen->Light();
+  // Ports 2281 and 2282: whether the generator gets this frame, and a picture without its 2D. (Nothing but the light form's draw lays the 2D over
+  // again: without it such a frame, on its way when that was not known yet, is shown as it is.)
+  const bool lays_over = light && st.gen->LightDraw() && st.gen->LightDraw()->LaysOver();
+  g_lays_over.store(!st.gen ? 0 : lays_over ? 1 : -1, std::memory_order_relaxed);
+  const DkImage *const bare = images.chain && lays_over ? images.bare : nullptr;
+  const bool fed = images.chain && (bare || !images.bare);
+  if (images.restart || (images.chain && !fed)) {
+    if (st.gen)
+      st.gen->Reset();
+    st.pacer.Reset();
+    st.light.bare = nullptr;
+  }
   if (pictures_wanted > 1 && st.gen && !light && st.gen->Timed() && !st.disp_gen[k][pictures_wanted - 1]) [[unlikely]] {
     // Port 2006: the whole chain stores each picture of mode 4 into a display image of its own.
     WaitPresentIdle();
@@ -2330,7 +2484,7 @@ static void SubmitFrameParts(plume::Deko3DSwapChain *swap, const DkImage &real, 
   const bool in_place = drawn && st.gen && st.gen->ExternalHistory() && &st.gen->History(uint32_t(images.drawn)) == &real;
   if (in_place)
     st.gen->AlignInput(uint32_t(images.drawn));  // (once: the generator's turn and Renut's then stay in step)
-  const bool no_blit_in = in_place && st.gen->InputIndex() == uint32_t(images.drawn) % 2u;
+  const bool no_blit_in = !fed || (in_place && st.gen->InputIndex() == uint32_t(images.drawn) % 2u);  // (port 2281: or it gets nothing)
 
   // The real interval (colosia's: an average of the last ones, at most 100 ms each); a gap starts the chain again.
   const uint64_t now = NowNs();
@@ -2369,7 +2523,7 @@ static void SubmitFrameParts(plume::Deko3DSwapChain *swap, const DkImage &real, 
   const uint32_t input = st.gen ? st.gen->InputIndex() : 0u;
   // renut_lsfg_real_from_history: the history image takes this frame's picture anyway (unfiltered at the same size); the
   // present thread shows the real frame from it, and the copy into the slot's own display image is left out.
-  const bool from_history = drawn || (history_key && ab != kAbRealFromHistory && same_size && plain_swap);
+  const bool from_history = drawn || (history_key && ab != kAbRealFromHistory && same_size && plain_swap && fed && !bare);
   // renut_lsfg_draw_into_slot: 'real' is one of Renut's two kept targets (BeforeDraw index images.kept), which stays
   // as it is until its turn comes again: the present thread shows the real frame from it, and it is not copied.
   const bool kept = !from_history && images.kept >= int(kKeptFirst) && images.kept < int(kKeptFirst + 2);
@@ -2389,7 +2543,7 @@ static void SubmitFrameParts(plume::Deko3DSwapChain *swap, const DkImage &real, 
   // generator's own image, so its frame keeps the copy).
   // Port 1210: the light chain's one output is the slot's motion field; there is no generated image to copy.
   const bool direct = light || (direct_key && ab != kAbDirectOut && st.gen && st.gen->DirectOutputs() && !want_dump && !full_size);
-  const bool want_check = check_s > 0.0 && st.gen && !want_dump && (st.next_check_ns == 0 || now >= st.next_check_ns);
+  const bool want_check = check_s > 0.0 && st.gen && !want_dump && !bare && (st.next_check_ns == 0 || now >= st.next_check_ns);
   // The check's second part: the image the real frame is shown from, through the present thread's own copy, against
   // the picture (where the two are different images, or the copy is not the plain one).
   const bool check_real = (from_history && !drawn) || kept;
@@ -2397,7 +2551,7 @@ static void SubmitFrameParts(plume::Deko3DSwapChain *swap, const DkImage &real, 
   // Port 2006 (mode 4): which pictures this frame gets. None without a frame before it, after a gap, or while the chain is not ready. The whole
   // chain's need an output each; the halfway one is all there is where the chain takes no times.
   lsfg_pace::Plan plan;
-  if (dynamic && since > 0.0 && !gap && st.gen) {
+  if (dynamic && since > 0.0 && !gap && st.gen && fed) {
     const int cap = BlurFrameCapNow(), hold = std::clamp<int>(REXCVAR_GET(renut_lsfg_dynamic_hold), 0, 60);
     const bool holds = hold > 0 && (cap <= 0 || cap > hold);  // what the limiter holds the game to (katamari_keys.cpp)
     const int most_fps = holds ? hold : cap;
@@ -2451,11 +2605,13 @@ static void SubmitFrameParts(plume::Deko3DSwapChain *swap, const DkImage &real, 
   }
   bool ready = false;
   bool dumping = false, checking = false;
+  const double keep_check_s = REXCVAR_GET(renut_lsfg_keep_2d_check);  // (a diagnosis)
+  const bool keep_checking = keep_check_s > 0.0 && bare && now >= g_keep_2d_check.next_ns;
   CheckForm check;
   FrameGen::Options options;
-  if (st.gen) {
+  if (st.gen && fed) {
     if (!no_blit_in)
-      Blit(st.cmd, real, ow, oh, st.gen->Input(), gw, gh);
+      Blit(st.cmd, bare ? *bare : real, ow, oh, st.gen->Input(), gw, gh);
     const uint32_t phase_now = st.gen->Phase();
     options.waves = waves_key && ab != kAbWaves;
     options.direct_slot = direct ? int(k) : -1;
@@ -2497,11 +2653,23 @@ static void SubmitFrameParts(plume::Deko3DSwapChain *swap, const DkImage &real, 
           Blit(st.cmd, st.gen->Generated(g), gw, gh, st.disp_gen[k][g]->image, dgw, dgh);
     }
   }
+  if (keep_checking) [[unlikely]] {
+    g_keep_2d_check.next_ns = now + uint64_t(keep_check_s * 1e9);
+    dkCmdBufBarrier(st.cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+    lsfg_light::Draw::Sources made;
+    static int pictures = REXCVAR_GET(renut_lsfg_dump);
+    if (ready && images.shown && pictures > 0) {
+      --pictures;
+      made = LightSources(st, real, images, kept ? images.kept : -1, gw != ow || gh != oh, input);
+      made.motion = &st.gen->Motion(k);
+    }
+    RecordKeep2dCheck(st, dev, real, *bare, images.seen, made, format, ow, oh);
+  }
   dkCmdBufBarrier(st.cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
   ProfMark(st.cmd, kProfOut);
-  if (st.gen && !dumping && !checking)
+  if (st.gen && fed && !dumping && !checking && !keep_checking)
     TimesMark(st.cmd, i * 2 + 1);  // port 1215 (a read-back's time is not the frame's: no second report, not counted)
-  if (st.prof.block && (dumping || checking))
+  if (st.prof.block && (dumping || checking || keep_checking))
     st.prof.skip[i] = true;  // the read-backs' time is not the frame's
   Submit(queue, st.cmd);
   dkQueueSignalFence(queue, &st.ready[k], true);
@@ -2512,12 +2680,14 @@ static void SubmitFrameParts(plume::Deko3DSwapChain *swap, const DkImage &real, 
     WriteDump(st, queue, gw, gh);
   if (checking) [[unlikely]]
     ReportCheck(st, queue, check);
+  if (keep_checking) [[unlikely]]
+    ReportKeep2dCheck(queue, images.seen, format, ow, oh);
 
   // The job: colosia's intervals on a 60 Hz display.
   constexpr double kRefreshNs = 1e9 / 60.0;
   Job job;
   job.k = k;
-  job.gens = !ready ? 0u : dynamic ? std::min(plan.generated, kMaxGens) : 1u;
+  job.gens = !ready || !images.shown ? 0u : dynamic ? std::min(plan.generated, kMaxGens) : 1u;
   job.dynamic = dynamic;  // port 2006
   job.show_real = !dynamic || plan.real || !job.gens;
   for (uint32_t g = 0; timed && g < job.gens; ++g)
@@ -2525,14 +2695,14 @@ static void SubmitFrameParts(plume::Deko3DSwapChain *swap, const DkImage &real, 
   job.interval_real = 1;
   // r111: modes 2 / 3 hold the real frames at 25 / 20 (40 / 50 ms a pair); mode 1 as before (the refreshes hold 30).
   const double hold_ns = mode_now == 2 ? 1e9 / 25.0 : mode_now == 3 ? 1e9 / 20.0 : 0.0;
-  const bool held = hold_ns > 0 && st.gen != nullptr;
-  const int hold_fps = mode_now == 1 ? 30 : mode_now == 2 ? 25 : mode_now == 3 ? 20
+  const bool held = hold_ns > 0 && st.gen != nullptr && !images.still;  // (port 2282: a movie, a menu has its own pace)
+  const int hold_fps = images.still ? 0 : mode_now == 1 ? 30 : mode_now == 2 ? 25 : mode_now == 3 ? 20
                        : dynamic ? std::clamp<int>(REXCVAR_GET(renut_lsfg_dynamic_hold), 0, 60) : 0;  // port 750: 30 x2 too
   g_renut_lsfg_hold_fps.store((low_latency || dynamic) && st.gen ? hold_fps : 0, std::memory_order_relaxed);
   share.pace_fps.store(st.gen ? hold_fps : 0, std::memory_order_relaxed);  // port 1215
   share.last_ns.store(st.gen ? renut::dynamic_budget::SteadyNs() : 0, std::memory_order_relaxed);
   job.hold = held && !low_latency;
-  job.step_ns = std::max(st.real_ema_ns, hold_ns) / double(job.gens + 1);
+  job.step_ns = std::max(st.real_ema_ns, images.still ? 0.0 : hold_ns) / double(job.gens + 1);
   // LSFG GPU round: what the present thread shows the real frame from, and which of its copies convert.
   job.real = drawn || kept ? &real : from_history ? &st.gen->History(input) : &st.disp_real[k]->image;
   job.real_blit = real_blit;
@@ -2542,9 +2712,12 @@ static void SubmitFrameParts(plume::Deko3DSwapChain *swap, const DkImage &real, 
   job.gen_h = full_size ? oh : dgh;
   job.bin = ProfBin(ab);
   if (light && job.gens)
-    LightJob(st, job, real, kept ? images.kept : -1, input, ow, oh);  // port 1210
-  st.light.kept = kept ? images.kept : -1;
-  st.light.kept_image = kept ? &real : nullptr;
+    LightJob(st, job, LightSources(st, real, images, kept ? images.kept : -1, gw != ow || gh != oh, input), ow, oh);  // port 1210
+  const bool kept_whole = kept && fed && !bare;  // (port 2281: the generator's own last picture)
+  st.light.kept = kept_whole ? images.kept : -1;
+  st.light.kept_image = kept_whole ? &real : nullptr;
+  if (fed)
+    st.light.bare = bare;
   if (from_history)
     st.real_from[k] = drawn ? images.drawn : int(input);
   else if (kept)
@@ -2583,7 +2756,7 @@ static void LetGo() {
   if (st.present_queue && !st.present_commands) {  // EnsurePresentThread stopped there: its thread was not started
     dkQueueDestroy(st.present_queue);
     if (st.present_cmd)
-      dkCmdBufDestroy(st.present_cmd);
+      plume::Deko3DCmdBufDestroy(st.present_cmd);
     st.present_queue = nullptr;
     st.present_cmd = nullptr;
   }
@@ -2604,10 +2777,11 @@ static void LetGo() {
   st.check.reset();
   st.light.kept = -1;
   st.light.kept_image = nullptr;
+  st.light.bare = nullptr;
   g_unavailable.store(0, std::memory_order_release);
   st.last_ns = 0;
   if (st.cmd && !st.commands) {
-    dkCmdBufDestroy(st.cmd);
+    plume::Deko3DCmdBufDestroy(st.cmd);
     st.cmd = nullptr;
   }
 }

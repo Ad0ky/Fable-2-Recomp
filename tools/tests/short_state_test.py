@@ -156,7 +156,8 @@ struct Tiles { size_t size() const { return 0; } } g_tiles;
 constexpr u32 FieldsOfRange(size_t, u32) { return kFieldBools; }
 u32 g_replay_predication = 0, g_clip_kept = 0;
 struct { u32 viewport_kept, viewport_made; } g_fast_parts;
-struct Packet { u32 booleans[8]; u32 alpha_test_func; float alpha_threshold; bool depth_only; u32 rs[20]; uint64_t rs_epoch; ViewportState viewport; size_t viewport_tiles; u32 viewport_predication; };
+struct Packet { u32 booleans[8]; u32 alpha_test_func; float alpha_threshold; bool depth_only; u32 rs[20]; uint64_t rs_epoch; ViewportState viewport; u32 viewport_tile; u32 viewport_predication; };
+inline u32 DrawTile(const GuestDevice &) { return 0; }  // port 2516: the one tile's rect a draw is cut to; no tiles here
 int AbOfKept() { return 0; }
 uint64_t g_rs_next_id = 0;
 // (A number for a content; one that was forgotten has another the next time, as the program's table.)

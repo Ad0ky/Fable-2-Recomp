@@ -2,7 +2,8 @@
 """Port 1457: plume's memory given back once the GPU has passed it (plume_deko3d.cpp: noteSubmission, collectRetired and their parts),
 the functions themselves compiled against a stand-in GPU that finishes submissions in order, late by a random number of them, and now and then
 one that is late by more than the ring holds. After every submission what was freed, in which order, and what the image pool holds
-is what the rule says: everything retired up to the newest finished submission, nothing after it.
+is what the rule says: everything retired up to the newest finished submission, nothing after it. Port 2449: command lists are open
+meanwhile, and what is retired waits for the submission the last of them goes out with (plume_deko3d_retire_rule.h).
   python tools/tests/deko3d_retired_test.py [another tree]"""
 import os
 import re
@@ -20,8 +21,8 @@ def function(name):
     return m.group(0).replace('[[gnu::noinline, gnu::cold]] ', '').replace('[[gnu::noinline]] ', '') if m else ''
 
 
-code = ''.join(function(n) for n in ('trimPoolLocked', 'noteStall', 'noteSubmission', 'freeRetired', 'passPending', 'collectRetired'))
-assert 'dkQueueSignalFence' in code and 'poolPending' in code
+code = ''.join(function(n) for n in ('trimPoolLocked', 'noteStall', 'listBegins', 'listGoes', 'stampWaiting', 'noteSubmission', 'freeRetired', 'passPending', 'collectRetired'))
+assert 'dkQueueSignalFence' in code and 'poolPending' in code and 'retireRule.begins' in code
 
 SOURCE = r'''
 #include <algorithm>
@@ -32,6 +33,10 @@ SOURCE = r'''
 #include <mutex>
 #include <random>
 #include <vector>
+#include "plume_deko3d_retire_rule.h"
+using plume::Deko3DRetireRule;
+static struct { bool retireByList = true; } g_options;
+static auto &Deko3DGetOptions() { return g_options; }
 struct DkFence { uint64_t at = 0; };
 using DkQueue = int *; using DkMemBlock = struct Block *;
 enum DkResult { DkResult_Success, DkResult_Timeout };
@@ -51,8 +56,10 @@ static void logf(const char *, ...) {}
 struct Deko3DImageAlloc { int32_t chunk = -1; uint32_t offset = 0, size = 0; };
 struct Deko3DDevice {
   struct Chunk { bool dedicated = false; DkMemBlock block = nullptr; uint32_t size = 0; std::vector<std::pair<uint32_t, uint32_t>> freeList; };
-  struct Retired { uint64_t serial; Deko3DImageAlloc image; DkMemBlock block; };
-  struct PooledImage { uint64_t key[3]; uint64_t serial; Deko3DImageAlloc alloc; int image; bool compressed; };
+  struct Retired { uint64_t serial; Deko3DImageAlloc image; DkMemBlock block; uint64_t after = 0; };
+  struct PooledImage { uint64_t key[3]; uint64_t serial; Deko3DImageAlloc alloc; int image; bool compressed; uint64_t after = 0; };
+  Deko3DRetireRule retireRule; size_t retireWaiting = 0;
+  void listBegins(uint64_t &number); void listGoes(uint64_t number); void stampWaiting(uint64_t serial);
   DkQueue queue = nullptr;
   std::mutex retireMutex, heapMutex;
   std::vector<Chunk> chunks{1};
@@ -73,7 +80,7 @@ struct Deko3DDevice {
 };
 static void chunkFree(Deko3DDevice::Chunk &, uint32_t offset, uint32_t size) { g_freed.push_back(uint64_t(offset) << 32 | size); }
 ''' + code + r'''
-struct Item { uint64_t serial, what; uint32_t bytes; };
+struct Item { uint64_t serial, what; uint32_t bytes; uint64_t list = 0; };  // list: the last one open when it went (0: none)
 int main() {
   uint64_t steps = 0, freed = 0;
   for (uint32_t seed = 1; seed <= 300; seed++) {
@@ -83,21 +90,33 @@ int main() {
     Deko3DDevice d;
     std::vector<Item> gone, pending, ready;  // the rule's
     uint64_t readyBytes = 0; uint32_t id = 0;
+    std::vector<uint64_t *> open;  // port 2449: the lists' numbers, the oldest first
+    const bool lists = seed % 4 != 0;
     const uint32_t late = 1 + r(20);
     g_imagePoolMb = r(3);
     for (int step = 0; step < 400; step++, steps++) {
+      if (lists && open.size() < 4 && r(2)) { open.push_back(new uint64_t(0)); d.listBegins(*open.back()); }
       for (uint32_t n = r(4) ? 0 : r(5); n; n--) {
-        const uint64_t serial = d.submitSerial.load();
+        const uint64_t serial = d.retireRule.stamp(d.submitSerial.load()), after = d.retireRule.begun, list = open.empty() ? 0 : *open.back();
+        d.retireWaiting += serial == Deko3DRetireRule::Waits;
         ++id;
         d.anythingRetired = true;
         switch (r(3)) {
-          case 0: d.retired.push_back({serial, {}, DkMemBlock(uint64_t(id))}); gone.push_back({serial, id, 0}); break;
-          case 1: { const Deko3DImageAlloc a{0, id, 4096u << r(9)}; d.retired.push_back({serial, a, nullptr}); gone.push_back({serial, uint64_t(id) << 32 | a.size, 0}); break; }
-          default: { const Deko3DImageAlloc a{0, id, 4096u << r(9)}; d.poolPending.push_back({{1, 2, 3}, serial, a, 0, false}); pending.push_back({serial, uint64_t(id) << 32 | a.size, a.size}); }
+          case 0: d.retired.push_back({serial, {}, DkMemBlock(uint64_t(id)), after}); gone.push_back({serial, id, 0, list}); break;
+          case 1: { const Deko3DImageAlloc a{0, id, 4096u << r(9)}; d.retired.push_back({serial, a, nullptr, after}); gone.push_back({serial, uint64_t(id) << 32 | a.size, 0, list}); break; }
+          default: { const Deko3DImageAlloc a{0, id, 4096u << r(9)}; d.poolPending.push_back({{1, 2, 3}, serial, a, 0, false, after}); pending.push_back({serial, uint64_t(id) << 32 | a.size, a.size, list}); }
         }
       }
       g_short = r(40) == 0;
       const uint64_t before = g_freed.size();
+      for (uint32_t n = r(3); n && !open.empty(); n--) {  // this submission's lists, the oldest first; what waited for one goes with it
+        for (std::vector<Item> *l : {&gone, &pending})
+          for (Item &i : *l)
+            if (i.serial == Deko3DRetireRule::Waits && i.list == *open[0]) i.serial = d.submitSerial.load();
+        d.listGoes(*open[0]);
+        delete open[0];
+        open.erase(open.begin());
+      }
       if (r(2)) { DkFence own; dkQueueSignalFence(nullptr, &own, false); d.noteSubmission(&own); }  // port 1666: the submission's own fence
       else d.noteSubmission();
       if (g_sent > late + r(3)) g_finished = std::max(g_finished, g_sent - late - (r(8) ? 0 : r(6)));
@@ -133,5 +152,5 @@ with tempfile.TemporaryDirectory() as t:
     src, exe = os.path.join(t, 'a.cpp'), os.path.join(t, 'a.exe')
     open(src, 'w', encoding='utf-8').write(SOURCE)
     env = dict(os.environ, PATH=os.path.dirname(CLANG) + os.pathsep + os.environ.get('PATH', ''))
-    subprocess.run([CLANG, '-std=c++23', '-O1', '-w', '-static', src, '-o', exe], check=True, env=env)
+    subprocess.run([CLANG, '-std=c++23', '-O1', '-w', '-static', '-I', os.path.join(ROOT, 'app', 'thirdparty', 'plume'), src, '-o', exe], check=True, env=env)
     sys.exit(subprocess.run([exe], env=env).returncode)

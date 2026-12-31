@@ -114,7 +114,10 @@ fi
 JOBS="$JOBS" bash tools/nx/build-shader-tools.sh
 
 if [ "${CLEAN:-0}" = 1 ]; then rm -rf "$build"; fi
-tcsum="$(sha256sum tools/switch/cmake/switch-devkitA64.cmake | cut -d' ' -f1)"
+# fable2-nx (2026-12-31): and when a build option's default moved: the cache keeps the old one (port 2241 turned RENUT_RSQRT_ONE_STEP
+# off; a build folder from before would have gone on with it).
+tcsum="$( (cat tools/switch/cmake/switch-devkitA64.cmake; grep -hE '^ *option\(|^ *set\(.* CACHE ' app/CMakeLists.txt sdk/CMakeLists.txt sdk/cmake/*.cmake) \
+    | sha256sum | cut -d' ' -f1)"
 if [ -f "$build/CMakeCache.txt" ] && [ "$(cat "$build/.toolchain-sha" 2>/dev/null)" != "$tcsum" ]; then
     rm -f "$build/CMakeCache.txt"
 fi
@@ -152,6 +155,10 @@ mkdir -p "$out"
 nro="$(find "$build" -maxdepth 3 -name renut.nro | head -n1)"
 [ -n "$nro" ] || die "no renut.nro in $build"
 cp "$nro" "$out/fable2-nx.nro"
+# Port 2257: fable2-nx.nro is the packed one; the plain one beside it is for an emulator.
+plain="$(dirname "$nro")/renut_unpacked.nro"
+rm -f "$out/fable2-nx-unpacked.nro"
+if [ -f "$plain" ]; then cp "$plain" "$out/fable2-nx-unpacked.nro"; fi
 elf="$(dirname "$nro")/renut.elf"
 [ -f "$elf" ] || elf="$(dirname "$nro")/renut"
 cp "$elf" "$out/fable2-nx.elf"

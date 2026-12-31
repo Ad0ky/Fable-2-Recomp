@@ -14,6 +14,8 @@
 #include <rex/filesystem/devices/host_path_file.h>
 #include <rex/filesystem/block_read_cache.h>  // port 1017 (tested)
 #include <rex/filesystem/cache_id_rule.h>  // port 533 (tested)
+#include <rex/filesystem/write_behind.h>  // port 2592
+#include <rex/filesystem/range_rule.h>  // port 2437 (tested)
 #include "startup_trace.h"
 
 #include <algorithm>
@@ -231,6 +233,12 @@ REXCVAR_DEFINE_INT32(rex_io_ranges_auto_off_mb, 128, "Filesystem",
                      "The range cache switches itself off (and frees its memory) when this many MB have gone in without "
                      "a single hit; 0 never");
 
+// Port 2437 (F3NX / FNV-NX, 2026-12-30): rex/filesystem/range_rule.h.
+REXCVAR_DEFINE_BOOL(rex_io_ranges_inside, true, "Filesystem",
+                    "A read of a game file that lies whole inside a range the range cache holds (masseffect_io_ranges_mb) is "
+                    "answered from it, whatever its size and place; before, only the same read again was. The same bytes, and a "
+                    "wait for the card less. false: the same read only (port 2437)");
+
 // Per-entry ceiling: a single read cannot take more than this out of the total cap.
 REXCVAR_DEFINE_INT32(masseffect_io_ranges_max_mb, 12, "Filesystem",
                      "No entry of the range cache exceeds this many MB.");
@@ -398,6 +406,7 @@ uint64_t g_ranges_stored = 0;     // sasrt-nx (2026-11-09 night): bytes that wen
 
 // Counters. Atomic so the periodic summary can read them without taking the lock.
 std::atomic<uint64_t> g_ranges_hits{0};
+std::atomic<uint64_t> g_ranges_inside{0};  // port 2437
 std::atomic<uint64_t> g_ranges_failures{0};
 std::atomic<uint64_t> g_ranges_bytes_ram{0};
 std::atomic<uint64_t> g_ranges_bytes_disk{0};
@@ -489,22 +498,32 @@ bool IsSweepAndNote(uint32_t id, uint64_t displacement, uint32_t request) {
 }
 
 /*
- * Looks up the exact range. Returns the buffer, or nullptr if it was not there.
+ * Looks up the range: the same read, or (`skip`, port 2437) any one the read lies in whole, with its place in `*skip`.
+ * Returns the buffer, or nullptr if there was none.
  *
  * It returns a shared_ptr on purpose: the caller releases the lock before copying the megabytes,
  * and while it copies another thread may evict this entry. With the shared_ptr that only removes
  * the entry from the table; the bytes stay alive until the last reader releases them.
  */
 std::shared_ptr<const std::vector<uint8_t>> SearchRange(uint32_t id, uint64_t displacement,
-                                                        uint32_t request) {
+                                                        uint32_t request, uint64_t* skip) {
   std::lock_guard lock(g_ranges_mutex);
+  RangeEntry* around = nullptr;
   for (auto& e : g_ranges) {
-    if (e.id == id && e.displacement == displacement && e.request == request) {
+    if (e.id != id) continue;
+    if (e.displacement == displacement && e.request == request) {
       e.usage = ++g_ranges_usage;
+      if (skip) *skip = 0;
       return e.data;
     }
+    if (skip && !around) {
+      const uint64_t place = PlaceInRange(e.displacement, e.data->size(), displacement, request);
+      if (place != kNotInside) *skip = place, around = &e;
+    }
   }
-  return nullptr;
+  if (!around) return nullptr;
+  around->usage = ++g_ranges_usage;
+  return around->data;
 }
 
 /*
@@ -583,15 +602,19 @@ std::shared_ptr<const std::vector<uint8_t>> SearchRange(uint32_t id, uint64_t di
 }
 
 // Port 1478: ReadSync's look into the range cache (SearchRange), for the large reads only.
+// Port 2437: and for any read, where it may lie inside a kept range; nothing kept: no lock.
 [[gnu::noinline]] bool ReadFromRange(uint32_t id, size_t byte_offset, std::span<uint8_t> buffer, size_t* out_bytes_read) {
+  if (!g_ranges_inputs.load(std::memory_order_relaxed) || buffer.size() > UINT32_MAX) return false;
+  uint64_t skip = 0;
   // The lock only lasts as long as the table lookup; the memcpy happens outside it, and the
   // shared_ptr keeps the data alive even if another thread evicts this entry while we copy.
-  const auto data = SearchRange(id, byte_offset, uint32_t(buffer.size()));
+  const auto data = SearchRange(id, byte_offset, uint32_t(buffer.size()), REXCVAR_GET(rex_io_ranges_inside) ? &skip : nullptr);
   if (!data) return false;
-  const size_t n = std::min(data->size(), buffer.size());
-  std::memcpy(buffer.data(), data->data(), n);
+  const size_t n = std::min(data->size() - size_t(skip), buffer.size());
+  std::memcpy(buffer.data(), data->data() + skip, n);
   *out_bytes_read = n;
   g_ranges_hits.fetch_add(1, std::memory_order_relaxed);
+  if (n != data->size()) g_ranges_inside.fetch_add(1, std::memory_order_relaxed);
   g_ranges_bytes_ram.fetch_add(n, std::memory_order_relaxed);
   return true;
 }
@@ -624,6 +647,7 @@ uint64_t TrimRangeCache(uint64_t keep_bytes) {  // sasrt-nx (2026-11-09): host_p
 StatsRanges ReadStatsRanges() {
   StatsRanges e;
   e.hits = g_ranges_hits.load(std::memory_order_relaxed);
+  e.inside = g_ranges_inside.load(std::memory_order_relaxed);
   e.failures = g_ranges_failures.load(std::memory_order_relaxed);
   e.bytes_ram = g_ranges_bytes_ram.load(std::memory_order_relaxed);
   e.bytes_disk = g_ranges_bytes_disk.load(std::memory_order_relaxed);
@@ -713,7 +737,16 @@ HostPathFile::~HostPathFile() {
   const bool wants_write =
       (file_access() & (FileAccess::kGenericWrite | FileAccess::kFileWriteData |
                         FileAccess::kFileAppendData | FileAccess::kGenericAll)) != 0;
-  if (file_handle_ && entry() && entry()->is_read_only() && !wants_write) {
+  // Port 2310 (TD-nx, ramonDias07, 2026-12-30): only a handle that can read. On Windows a file opened for its attributes
+  // alone gets a handle without the right to read; parked, it was given to the file's next open and every read through
+  // it failed (error 5): The Darkness asks for a file's attributes, opens it to read and showed the dirty-disc screen.
+  // POSIX and the Switch open such a file O_RDONLY (filesystem_posix.cpp), so there every handle can read.
+#if REX_PLATFORM_WIN32
+  const bool can_read = (file_access() & (FileAccess::kGenericRead | FileAccess::kFileReadData)) != 0;
+#else
+  constexpr bool can_read = true;
+#endif
+  if (file_handle_ && entry() && entry()->is_read_only() && !wants_write && can_read) {
     static_cast<HostPathEntry*>(entry())->Park(std::move(file_handle_));
   }
 }
@@ -751,6 +784,9 @@ X_STATUS HostPathFile::Flush() {
 X_STATUS HostPathFile::Rename(const std::filesystem::path& file_path, bool replace_existing) {
 #if REX_PLATFORM_SWITCH
   if (file_handle_) {
+    if (file_handle_->deferred()) {  // port 2592: what waits in memory goes to the card, and the queue's hold on the file with it
+      RetireWriteBehind(static_cast<HostPathEntry*>(entry())->host_path(), /*keep=*/true);
+    }
     file_handle_.reset();
     const X_STATUS status = entry()->Rename(file_path, replace_existing);
     auto* host_entry = static_cast<HostPathEntry*>(entry());
@@ -888,6 +924,11 @@ X_STATUS HostPathFile::ReadSync(std::span<uint8_t> buffer, size_t byte_offset,
       return X_STATUS_SUCCESS;
     }
 
+    // Port 2437: inside a range that is kept: the card is not asked for a window of it.
+    if (cache_id_ && REXCVAR_GET(rex_io_ranges_inside) && ReadFromRange(cache_id_, byte_offset, buffer, out_bytes_read)) {
+      return X_STATUS_SUCCESS;
+    }
+
     X_STATUS state = X_STATUS_SUCCESS;
     const bool served = FillWindow(byte_offset, request, buffer, out_bytes_read, &state);
 
@@ -915,7 +956,8 @@ X_STATUS HostPathFile::ReadSync(std::span<uint8_t> buffer, size_t byte_offset,
    * the same size. Those rereads are the ones that block for 11 to 140 ms in the middle of a lap.
    */
   const bool eligible_range = cache_id_ && EligibleRange(request);
-  if (eligible_range && ReadFromRange(cache_id_, byte_offset, buffer, out_bytes_read)) {
+  if ((eligible_range || (cache_id_ && request && REXCVAR_GET(rex_io_ranges_inside))) &&  // port 2437: a small one, too
+      ReadFromRange(cache_id_, byte_offset, buffer, out_bytes_read)) {
     return X_STATUS_SUCCESS;
   }
 
@@ -962,6 +1004,13 @@ X_STATUS HostPathFile::WriteSync(std::span<const uint8_t> buffer, size_t byte_of
   window_bytes_ = 0;
 
   if (file_handle_->Write(byte_offset, buffer.data(), buffer.size(), out_bytes_written)) {
+    // Port 2592: the write is in memory and the card does not know the new size; asking it could wait for it.
+    if (entry_ && out_bytes_written && file_handle_->deferred()) {
+      if (byte_offset + *out_bytes_written > entry_->size()) {
+        static_cast<HostPathEntry*>(entry_)->KnownSize(byte_offset + *out_bytes_written);
+      }
+      return X_STATUS_SUCCESS;
+    }
     // Port 894: only a write that passes the cached end asks the disk (the entry's own stat; a rewrite in place costs
     // nothing); no entry or no byte count, nothing.
     if (entry_ && out_bytes_written && REXCVAR_GET(host_file_size_update_on_write) &&
@@ -986,6 +1035,9 @@ X_STATUS HostPathFile::SetLength(size_t length) {
   window_bytes_ = 0;
 
   if (file_handle_->SetLength(length)) {
+    if (entry_ && file_handle_->deferred()) {
+      static_cast<HostPathEntry*>(entry_)->KnownSize(length);  // port 2592
+    }
     return X_STATUS_SUCCESS;
   } else {
     return X_STATUS_END_OF_FILE;

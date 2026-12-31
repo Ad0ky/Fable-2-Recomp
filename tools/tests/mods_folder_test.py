@@ -140,6 +140,7 @@ bool VerifyEnabled() { return false; }
 void ReportVerify(uint32_t, uint64_t, size_t, bool) {}
 }  // namespace startup_trace
 }  // namespace rex::filesystem
+namespace rex::thread { void set_current_thread_name(const std::string_view) {} }  // (write_behind.cpp's thread)
 // Not reached here: a file mapped into memory, the thread that reads ahead.
 namespace rex::memory {
 std::unique_ptr<MappedMemory> MappedMemory::Open(const fs::path&, Mode, size_t, size_t) { return nullptr; }
@@ -345,7 +346,7 @@ int main(int, char** v) {
 UNITS = ['filesystem/mods.cpp', 'filesystem/device.cpp', 'filesystem/entry.cpp', 'filesystem/virtual_file_system.cpp', 'filesystem/read_filter.cpp',
          'filesystem/devices/host_path_device.cpp', 'filesystem/devices/host_path_entry.cpp', 'filesystem/devices/host_path_file.cpp',
          'filesystem/devices/host_path_index.cpp', 'core/filesystem.cpp', 'core/filesystem_win.cpp',
-         'core/filesystem_wildcard.cpp', 'core/string_buffer.cpp', 'core/mutex.cpp', 'core/utf8.cpp']
+         'core/filesystem_wildcard.cpp', 'core/string_buffer.cpp', 'core/mutex.cpp', 'core/utf8.cpp', 'filesystem/write_behind.cpp']
 
 
 def digest(folder):

@@ -78,6 +78,7 @@ inline vec4 textureGatherOffset(sampler2D t, vec2 p, ivec2 o, int c) {
   Corner(t, p, x, y), x += o.x, y += o.y, ++g_reads;
   return {t->At(x, y + 1)[c], t->At(x + 1, y + 1)[c], t->At(x + 1, y)[c], t->At(x, y)[c]};
 }
+inline vec4 textureGather(sampler2D t, vec2 p, int c) { return textureGatherOffset(t, p, ivec2{0, 0}, c); }
 inline uint EdgesAt(usampler2D t, int x, int y) {
   if (g_outside)
     return 0xFFFFFFFFu;

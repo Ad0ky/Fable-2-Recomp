@@ -212,6 +212,36 @@ static bool CubeWrapOn()
     return on;
 }
 
+// Port 2333 (lp2-nx, ramonDias07, 2026-12-03 there: its skinned characters' parts lay far from the model): a vertex shader that reads a table
+// texel by texel, the first at a coordinate and the others beside it by the instruction's offset. The Xenos adds the offset to the
+// texel's place, exactly; here offset / size is added to the normalized coordinate, and the sum rounds to below the texel's edge for
+// many a coordinate (Lost Planet 2's 768 x 64 bone texture, u = bone / 256 + 72 / 768: 184 of 512 bones at + 1 texel, 328 at + 2),
+// where a point fetch takes the texel before: another row of the matrix. 1.5/1024 of a texel more settles it, as port 1141 does for
+// texel-addressed fetches (shader_common.h, RENUT_TEXEL_NUDGE). Only in vertex shaders (their fetches are tables; the peer's was
+// every 2D fetch), and only for a texture that some fetch of the shader reads at an offset, all its fetches then: their size query is
+// there already. RENUT_RECOMP_OFFSET_NUDGE=0 in the translator's environment leaves it out.
+static bool OffsetNudgeOn()
+{
+    static const bool on = [] { const char* v = std::getenv("RENUT_RECOMP_OFFSET_NUDGE"); return !(v && v[0] == '0'); }();
+    return on;
+}
+static bool NormalizedTableFetch(const TextureFetchInstruction& instr)
+{
+    return instr.opcode == FetchOpcode::TextureFetch && !instr.texCoordDenorm && instr.dimension != TextureDimension::TextureCube;
+}
+void ShaderRecompiler::noteOffsetFetch(const TextureFetchInstruction& instr)
+{
+    if (!isPixelShader && NormalizedTableFetch(instr) &&
+        (instr.offsetX != 0 || (instr.offsetY != 0 && instr.dimension != TextureDimension::Texture1D) ||
+         (instr.offsetZ != 0 && instr.dimension == TextureDimension::Texture3D)))
+        offsetFetchSlots |= 1u << instr.constIndex;
+}
+float ShaderRecompiler::offsetNudge(const TextureFetchInstruction& instr) const
+{
+    return !isPixelShader && NormalizedTableFetch(instr) && (offsetFetchSlots >> instr.constIndex & 1u) != 0 && OffsetNudgeOn()
+        ? 1.5f / 1024.0f : 0.0f;
+}
+
 // pgr3-nx (2026-12-02): every CF instruction runs at most once in a pass of the shader (no loop, call or return
 // instruction, and the jumps and fall-throughs make an acyclic graph: Kahn's algorithm places them all, as port 475's
 // census), so each cube op in the shader's text runs at most once.
@@ -1231,15 +1261,20 @@ void ShaderRecompiler::recompile(const TextureFetchInstruction& instr, bool bicu
     {
 #ifdef RENUT_RECOMP
     case TextureDimension::Texture1D:
-        print(", float2({}, 0.0)", instr.offsetX * 0.5f);
+        print(", float2({}, 0.0)", instr.offsetX * 0.5f + offsetNudge(instr));  // (port 2333)
         break;
     case TextureDimension::Texture3D:
-        print(", float3({}, {}, {})", instr.offsetX * 0.5f, instr.offsetY * 0.5f, instr.offsetZ * 0.5f);
+        print(", float3({}, {}, {})", instr.offsetX * 0.5f + offsetNudge(instr), instr.offsetY * 0.5f + offsetNudge(instr),
+              instr.offsetZ * 0.5f + offsetNudge(instr));
         break;
-#endif
+    case TextureDimension::Texture2D:
+        print(", float2({}, {})", instr.offsetX * 0.5f + offsetNudge(instr), instr.offsetY * 0.5f + offsetNudge(instr));
+        break;
+#else
     case TextureDimension::Texture2D:
         print(", float2({}, {})", instr.offsetX * 0.5f, instr.offsetY * 0.5f);
         break;
+#endif
     case TextureDimension::TextureCube:
         out += ", cubeMapData";
         break;
@@ -1990,7 +2025,7 @@ void ShaderRecompiler::recompile(const AluInstruction& instr)
 
         out += " 0.0;\n";
     }
-    else if (instr.vectorOpcode >= AluVectorOpcode::MaxA)
+    else if (instr.vectorOpcode == AluVectorOpcode::MaxA)  // (30 and 31 are no opcodes: port 2394)
     {
         indent();
     #ifdef RENUT_RECOMP
@@ -2242,6 +2277,11 @@ void ShaderRecompiler::recompile(const AluInstruction& instr)
             }
 #endif
             print("dst({}, {})", op(VECTOR_0), op(VECTOR_1));
+            break;
+
+        // Port 2394 (familyguy-nx, 16bryxn, 2026-12-25): 30 and 31 are no opcodes. See the scalar half's.
+        default:
+            out += "0.0";
             break;
         }
 
@@ -2510,6 +2550,13 @@ void ShaderRecompiler::recompile(const AluInstruction& instr)
 
         case AluScalarOpcode::Cos:
             print("cos({})", op(SCALAR_0));
+            break;
+
+        // Port 2394 (familyguy-nx, 16bryxn, 2026-12-25): 41 and 51 to 63 are no opcodes, and the line came out as "ps = ;", for
+        // which DXC refuses the whole shader. A game's shader has none where it runs, but the microcode's length may take in
+        // what lies behind it (fill words of 0xFFFFFFFF there). Such a slot keeps ps, as RetainPrev does.
+        default:
+            out += "ps";
             break;
         }
 
@@ -3738,8 +3785,19 @@ void ShaderRecompiler::recompile(const uint8_t* shaderData, const std::string_vi
             const uint32_t execCount = cfInstr.exec.count, execSequence = cfInstr.exec.sequence;
             for (uint32_t n = 0; n < execCount; ++n)
             {
-                if ((execSequence >> (2 * n)) & 1)
-                    continue;  // a fetch
+                if ((execSequence >> (2 * n)) & 1)  // a fetch
+                {
+                    if (!isPixelShader && (execAddress + n + 1) * 12 <= shader->size)  // port 2333
+                    {
+                        const be<uint32_t>* words = code + (execAddress + n) * 3;
+                        const uint32_t fetch[3] = { words[0], words[1], words[2] };
+                        TextureFetchInstruction instr;
+                        static_assert(sizeof(instr) == sizeof(fetch));
+                        std::memcpy(&instr, fetch, sizeof(instr));
+                        noteOffsetFetch(instr);
+                    }
+                    continue;
+                }
                 // Port 1139 (dmc4-nx's guard, through clos2-nx): only inside the microcode. A damaged dump named addresses past
                 // the buffer and the translator crashed at a random shader; no good shader gets here.
                 if ((execAddress + n + 1) * 12 > shader->size)
@@ -3833,6 +3891,7 @@ void ShaderRecompiler::recompile(const uint8_t* shaderData, const std::string_vi
 
         // ssasr-nx (2026-11-25): do-while heads whose body is being structured (the recursion meets the head again).
         std::unordered_set<uint32_t> doWhileOpen;
+        bool condExits = false;  // port 2332: below, for a shader that is rejected without
         std::function<bool(uint32_t, uint32_t, uint32_t)> structure =
             [&](uint32_t lo, uint32_t hi, uint32_t cont) -> bool
         {
@@ -3911,6 +3970,23 @@ void ShaderRecompiler::recompile(const uint8_t* shaderData, const std::string_vi
                             return false;
                         }
                     }
+                    // Port 2332: the then part's exit is a conditional jump past the else. The else runs unless the then part ran and its
+                    // exit was taken. Unlike the peer's, the then part is a region of its own that ends at the exit jump: a jump
+                    // in it to the merge would have met the exit's condition there, which it had passed by (rejected: the ways below).
+                    else if (condExits && t < hi && t - 1 > i && cfSummaries[t - 1].kind == CfKind::Cond && cfSummaries[t - 1].target > t &&
+                             (cfSummaries[t - 1].target == cont || cfSummaries[t - 1].target <= hi))
+                    {
+                        const uint32_t merge = cfSummaries[t - 1].target;
+                        const bool toEnd = merge == cont || merge == hi;
+                        const uint32_t end = toEnd ? hi : merge, id = uint32_t(condExitOpens.size());
+                        condExitOpens[i] = condExitJumps[t - 1] = condExitElses[t] = id;
+                        ++ifEndLabels[end];
+                        if (!structure(i + 1, t - 1, t - 1))
+                            return false;
+                        if (!structure(t, end, toEnd ? cont : merge))
+                            return false;
+                        i = end;
+                    }
                     else
                     {
                         ++ifEndLabels[t];
@@ -3962,6 +4038,9 @@ void ShaderRecompiler::recompile(const uint8_t* shaderData, const std::string_vi
             doLabels.clear();
             doWhileEnds.clear();
             doWhileOpen.clear();
+            condExitOpens.clear();
+            condExitJumps.clear();
+            condExitElses.clear();
             return structure(0, instrCount, instrCount);
         };
         if (noopJumpsOn && !simpleControlFlow)
@@ -4002,7 +4081,25 @@ void ShaderRecompiler::recompile(const uint8_t* shaderData, const std::string_vi
             }
             simpleControlFlow = structureAgain();
             if (!simpleControlFlow)
+            {
+                for (const uint32_t j : knownTakenJumps)
+                    cfSummaries[j].kind = CfKind::Cond;  // (port 2332: the next try takes them as they are)
                 knownTakenJumps.clear();
+            }
+        }
+        // Port 2332 (lp2-nx, ramonDias07, 2026-12-04 there): the last try, with ifs that a conditional jump leaves past their else. Lost Planet
+        // 2's depth of field (571A1C5D) has one, "cjmp !p0, 20; ..; cjmp p0, 21; 20: ..", its then part writing p0: as a switch(pc)
+        // state machine its 21 fetches were 293 and it cost 314 ms of GPU a frame on the Switch, by that port's author. Only for a
+        // shader rejected as it stands: no other shader's text changes. RENUT_RECOMP_COND_EXITS=0 in the build's environment leaves
+        // this out.
+        static const bool condExitsOn = [] {
+            const char *v = std::getenv("RENUT_RECOMP_COND_EXITS");
+            return !(v && v[0] == '0');
+        }();
+        if (condExitsOn && !simpleControlFlow)
+        {
+            condExits = true;
+            simpleControlFlow = structureAgain();
         }
         if (!simpleControlFlow)
             noopJumps.clear();
@@ -4015,6 +4112,9 @@ void ShaderRecompiler::recompile(const uint8_t* shaderData, const std::string_vi
         elseLabels.clear();
         doLabels.clear();
         doWhileEnds.clear();
+        condExitOpens.clear();
+        condExitJumps.clear();
+        condExitElses.clear();
         // renut-ultimate (port 475, 2026-12-01): which shaders the state machine gets, and whether shaders/XenosRecomp's
         // straight-line reorder (acyclic control flow with jumps back) could have taken them: their CF instructions,
         // loops or calls, and an acyclic graph (Kahn over the fall-throughs and jump targets, as there).
@@ -4240,6 +4340,17 @@ void ShaderRecompiler::recompile(const uint8_t* shaderData, const std::string_vi
                     out += "{\n";
                     ++indentation;
                 }
+                if (const auto exit = condExitElses.find(pc); exit != condExitElses.end())  // port 2332
+                {
+                    --indentation;
+                    indent();
+                    out += "}\n";
+                    indent();
+                    println("if (!leftIf{})", exit->second);
+                    indent();
+                    out += "{\n";
+                    ++indentation;
+                }
                 // ssasr-nx (2026-11-25): a do-while opens at its head, after the regions closing there.
                 if (doLabels.count(pc) != 0)
                 {
@@ -4432,9 +4543,29 @@ void ShaderRecompiler::recompile(const uint8_t* shaderData, const std::string_vi
                             println("}} while ({}BOOL_BIT({}));", jumpIfSet ? "" : "!", uint32_t(cfInstr.condJmp.boolAddress));
                     }
                 }
+                // Port 2332: whether the then part leaves past the else (the jump's own condition).
+                else if (simpleControlFlow && condExitJumps.count(pc - 1) != 0)
+                {
+                    const uint32_t id = condExitJumps[pc - 1];
+                    const char* const no = cfInstr.condJmp.condition ? "" : "!";
+                    indent();
+                    if (cfInstr.condJmp.isPredicated)
+                        println("leftIf{} = {}p0;", id, no);
+                    else if (const auto name = boolConstants.find(cfInstr.condJmp.boolAddress); name != boolConstants.end())
+                        println("leftIf{} = {}({});", id, no, name->second);
+                    else
+                        println("leftIf{} = {}BOOL_BIT({});", id, no, uint32_t(cfInstr.condJmp.boolAddress));
+                }
             #endif
                 else
                 {
+                #ifdef RENUT_RECOMP
+                    if (simpleControlFlow && condExitOpens.count(pc - 1) != 0)  // port 2332
+                    {
+                        indent();
+                        println("bool leftIf{} = false;", condExitOpens[pc - 1]);
+                    }
+                #endif
                     indent();
                     if (cfInstr.condJmp.isPredicated)
                     {
@@ -4483,6 +4614,10 @@ void ShaderRecompiler::recompile(const uint8_t* shaderData, const std::string_vi
             }
             }
 
+            // Port 2511 (nier-nx, LoLrD, 2026-12-30): port 1139's bound here too. A container whose exec clause points past its
+            // microcode was translated from whatever lay behind it in memory: another text (and another key) from run to run.
+            if ((address + count) * 12 > shader->size)
+                count = address * 12 < shader->size ? (shader->size - address * 12) / 12 : 0;
             auto instructionCode = code + address * 3;
             
             for (uint32_t i = 0; i < count; i++)

@@ -104,6 +104,10 @@ class FileHandle {
   // Flushes any pending write buffers to the underlying filesystem.
   virtual void Flush() = 0;
 
+  // Port 2592 (rex/filesystem/write_behind_queue.h): a write returns before the card has it, so the file's size there says
+  // nothing about what was written.
+  virtual bool deferred() const { return false; }
+
  protected:
   explicit FileHandle(const std::filesystem::path& path) : path_(path) {}
 

@@ -76,6 +76,7 @@ static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC,
 
 #include <rex/assert.h>
 #include <rex/chrono/chrono_steady_cast.h>
+#include <rex/chrono/raw_ticks.h>  // port 2550
 #include <rex/cvar.h>
 #include <rex/logging.h>
 #include <rex/sys_counters.h>
@@ -346,6 +347,31 @@ REXCVAR_DEFINE_INT32(switch_yield_exempt_limit, 0, "Kernel",
                      "a lock held by one on its core could spin for ever. 0 = never, as before: the names are there for "
                      "threads that must not sleep, and a wait as long as a frame reaches any limit")
     .range(0, 1000000);
+// Port 2550 (itsv1eds's watchdogs-nx, 2026-12-25): see MaybeYield and rex/thread/yield_rules.h. The peer's number is 8 ms; 50 here, longer
+// than any wait inside a frame, so that nothing changes but for a loop that would not end.
+REXCVAR_DEFINE_INT32(switch_yield_long_run_ms, 50, "Kernel",
+                     "Switch: a thread that has polled for longer than this, each yield within switch_yield_long_run_gap_us of the last "
+                     "(a loop whose turns take longer than switch_yield_backoff's 20 us), sleeps switch_yield_backoff_us once in a "
+                     "millisecond. A yield never lets a lower priority thread run, so such a loop kept a core from the thread it waited "
+                     "for, for ever (Watch Dogs: a game standing still). Needs switch_yield_backoff; a thread named in "
+                     "switch_yield_backoff_exempt never does. 0: never, as before")
+    .range(0, 10000);
+REXCVAR_DEFINE_INT32(switch_yield_long_run_gap_us, 100, "Kernel",
+                     "switch_yield_long_run_ms: how far apart two yields of one run may lie, in microseconds (an emulator, where "
+                     "everything takes longer: 400)")
+    .range(20, 5000);
+namespace {
+// Names the first few threads that got there (the log is how a game that stood still is told from one that waits).
+[[gnu::cold, gnu::noinline]] void NoteLongYieldRun(uint64_t run_ms) {
+  static std::atomic<uint32_t> noted{0};
+  static thread_local bool mine = false;
+  if (mine) return;
+  mine = true;
+  if (noted.fetch_add(1, std::memory_order_relaxed) < 8)
+    REXSYS_INFO("[threads] thread {} has polled for {} ms without a rest: it sleeps now and then from here on "
+                "(switch_yield_long_run_ms)", rex::thread::current_thread_system_id(), run_ms);
+}
+}  // namespace
 #endif
 
 // blur-nx (2026-11-13, #34): the progress word and the threads asleep on it
@@ -539,6 +565,15 @@ void MaybeYield() {
     const auto now = std::chrono::steady_clock::now();
     in_a_row =
         now - previous < std::chrono::microseconds(20) ? in_a_row + 1 : 0;
+    // Port 2550 (itsv1eds's watchdogs-nx): a loop with longer turns, told by time (threading_posix.cpp has the same).
+    constexpr uint64_t kPerMs = 19200;
+    thread_local LongYieldRun longer{};
+    thread_local uint64_t previous_ticks = 0;
+    const uint64_t now_ticks = chrono::RawTicks();
+    const bool long_sleep =
+        LongYieldRunSleeps(longer, previous_ticks, now_ticks, uint64_t(std::max(REXCVAR_GET(switch_yield_long_run_gap_us), 20)) * 192 / 10,
+                           uint64_t(std::max(REXCVAR_GET(switch_yield_long_run_ms), 0)) * kPerMs, kPerMs);
+    previous_ticks = now_ticks;
     // blur-nx (2026-11-13, #26): the first yields of a quick run as a spin (no
     // kernel call). The keys read at every call, as switch_yield_backoff (a
     // yield before the toml is loaded must not decide them).
@@ -580,6 +615,15 @@ void MaybeYield() {
       }
       previous = std::chrono::steady_clock::now() -
                  std::chrono::microseconds(1); // still polling at the next call
+      previous_ticks = chrono::RawTicks();
+      longer.Slept(previous_ticks);
+    } else if (long_sleep) [[unlikely]] {  // port 2550
+      NoteLongYieldRun((now_ticks - longer.from) / kPerMs);
+      const timespec rest = {0, std::clamp(REXCVAR_GET(switch_yield_backoff_us), 1, 2000) * 1000L};
+      nanosleep(&rest, nullptr);
+      previous = std::chrono::steady_clock::now();
+      previous_ticks = chrono::RawTicks();
+      longer.Slept(previous_ticks);
     } else {
       sched_yield();
       previous = std::chrono::steady_clock::now();

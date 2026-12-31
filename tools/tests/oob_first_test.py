@@ -80,10 +80,13 @@ bool PagesClean(const u8 *p, size_t bytes, uint64_t proven) {
     if (g_written[k] >= proven) return false;
   return true;
 }
+namespace flat_frame { uint8_t g_look = 0; }  // (port 2281: no frames are generated here)
+template <class D, class C, class R> void FlatNoteLocked(D, const C &, R) {}
 namespace {
 uint64_t g_oob_draws = 0, g_oob_dropped = 0, g_oob_empty = 0, g_oob_kept = 0, g_oob_memo_hits = 0;
 void OobReport() {}
 void OcclusionQueryDrawDroppedLocked() {}  // fable2-nx: a dropped draw's note for an open query (queued.h)
+bool OobIndexIsOwn(const GuestDevice &d) { return !oob::IndexIsVertex(d.U32(d3d::kDeviceOffsetVertexShader) & 1, d.U32(d3d::kDeviceOffsetVertexShader) & 2); }  // port 2473
 @COUNT@
 @ENTRY@
 uint64_t g_ew = 0;
@@ -176,7 +179,7 @@ void Lists() {
     g_lists.push_back(l);
   }
 }
-struct Draw { DrawCall call; u32 ib, w1; u8 stride; u32 fields; };
+struct Draw { DrawCall call; u32 ib, w1; u8 stride; u32 fields, vs; };
 u8 g_call_bytes[64];
 alignas(16) u8 g_device[16384];
 Draw Make() {
@@ -205,6 +208,7 @@ Draw Make() {
   d.w1 = u32(size) & 0x3FFFFFCu;
   d.w1 |= R(4) | R(64) << 26;
   d.fields = R(5) == 0 ? 0x100 | R(256) : R(256);
+  d.vs = 0x82000000u | (R(8) == 0 ? 1 + R(3) : 0);  // (port 2473: a shader with fetches by numbers of its own, by its last two bits here)
   return d;
 }
 void Bind(const Draw &d) {
@@ -212,6 +216,7 @@ void Bind(const Draw &d) {
   Put32(g_device + at + 4, d.w1);
   Put32(g_device + d3d::kDeviceOffsetIndexBuffer, d.ib);
   g_device[d3d::kDeviceOffsetStreamStrides] = d.stride;
+  Put32(g_device + d3d::kDeviceOffsetVertexShader, d.vs);
 }
 // The rule as it reads, with nothing kept (what the 360 would draw of the list, port 394).
 bool g_last_past = false;  // whether the last triangle is one past the range, by the same rule
@@ -235,7 +240,7 @@ u32 Plain(const Draw &d) {
     if (v < 0 || v >= limit) past[i / 3] = true;
   }
   g_last_past = past.back();
-  if (!past.back()) return c.count;
+  if (!past.back() || (d.vs & 3)) return c.count;
   const u32 first = u32(std::find(past.begin(), past.end(), true) - past.begin());
   return std::find(past.begin() + first, past.end(), false) == past.end() ? first * 3 : c.count;
 }
@@ -324,6 +329,9 @@ BROKEN = [
     ('a vertex below 0 not seen', 'rule', 'base + int64_t(low) < 0 ||', ''),
     ('the greatest index of two alone', 'rule', 'high = a > b ? (a > c ? a : c) : (b > c ? b : c)', 'high = a > b ? a : b'),
     ('the last indices for the last triangle', 'draw', 'size_t(call.count / 3 - 1) * 3) * 2', 'size_t(call.count - 3)) * 2'),
+    ('a shader\'s own numbers taken for vertices', 'draw', '  if (past && OobIndexIsOwn(device))', '  if (false)'),
+    ('a kept answer for a shader with its own numbers', 'draw', '  if (past && OobIndexIsOwn(device))', '  if (past && !memo_on && OobIndexIsOwn(device))'),
+    ('fetches by address left out', 'rule', '!bound_fetches && memory_fetches == 0', '!bound_fetches'),
     ('the start left out', 'draw', '(size_t(call.start_index) + size_t(call.count / 3 - 1) * 3) * 2', '(size_t(call.count / 3 - 1) * 3) * 2'),
     ('the base vertex left out', 'draw', '__builtin_bswap16(last[2]), call.base_vertex, size', '__builtin_bswap16(last[2]), 0, size'),
     ('32-bit lists called whole', 'draw', '  if (common & d3d::kIndexBufferCommon32Bit) [[unlikely]]\n    return false;', '  if (common & d3d::kIndexBufferCommon32Bit) [[unlikely]]\n    return true;'),

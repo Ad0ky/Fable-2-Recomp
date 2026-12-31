@@ -594,7 +594,7 @@ _NEW_INDIRECT = ("                if 'ppc_trap' in line:\n"
 class NodeX(lds.Node):
     """leaf_dead_stores.Node with two more fields: the instruction makes an indirect (or promoted) call (stage 1d);
     the promoted call's other targets after the first ((address, known) each; the first is node.call)."""
-    __slots__ = ('indirect', 'extra', 'own', 'hook', 'given')
+    __slots__ = ('indirect', 'extra', 'own', 'hook', 'given', 'cases')
 
     def __init__(self, use, defn):
         super().__init__(use, defn)
@@ -603,6 +603,7 @@ class NodeX(lds.Node):
         self.own = None  # game-code idea 91: the instruction's own reads, without the indirect callee's
         self.hook = False  # game-code idea 91: a call of a named function the analysis does not parse
         self.given = 0  # idea 5703: the unnamed arguments it stores
+        self.cases = False  # port 2236: a switch whose cases are tail calls (call and extra)
 
 
 _OLD_SAVE = ("                    if SAVE_HELPERS.match(name):\n"
@@ -652,6 +653,57 @@ def hook_cr_ctr(text):
     return m | (CTR if re.search(r'(?<![\w.])ctr(?![\w])', text) else 0)
 
 
+SWITCH_NAMES = {}  # port 2236: a named guest function: (its address, whether a hook runs instead); main() fills it
+
+
+def switch_calls(node, text):
+    """Port 2236: every case of a switch that is a tail call is a call site, the first in node.call, the others in node.extra. Not a read of
+    everything, as leaf_dead_stores.py has it: one such function that a pointer reaches would end idea 91's assumption, and every
+    indirect call of the game would hand over every register."""
+    found = {}
+    for m in lds.CALL.finditer(text):
+        a, known = int(m.group(2), 16), bool(m.group(1)) or text[max(0, m.start() - 8):m.start()] == 'REX_INL('
+        found[a] = found.get(a, True) and known
+    for name in lds.OTHER_CALL.findall(text):
+        bare = name[len('__imp__'):] if name.startswith('__imp__') else name
+        if re.match(r'^sub_[0-9A-F]{8}$', bare):
+            continue
+        if bare in SWITCH_NAMES:
+            a, hooked = SWITCH_NAMES[bare]
+            found[a] = found.get(a, True) and (name != bare or not hooked)
+        else:
+            if node.own is None:
+                node.own = node.use
+            node.hook = (node.hook or 0) | import_use(name)
+            node.use |= node.hook
+    node.exit = node.cases = True
+    if found:
+        node.call, *node.extra = found.items()
+        node.extra, node.tail = tuple(node.extra), True
+
+
+HOST_JUMP = re.compile(r'^\t// bl? 0x([0-9A-Fa-f]{8})')
+
+
+def host_jumps(bodies):
+    """Port 2236: the guest's setjmp and longjmp, by the calls the generator made the host's (ppc_setjmp, ppc_longjmp). Nobody enters their
+    bodies. The XDK's setjmp jumps to a debugger's one first if there is one (`bnectr`); since the way behind that is read, its mfcr
+    was: every condition field, so idea 91's assumption ended for cr1 and cr5-cr7 at every indirect call of the game."""
+    found = set()
+    if not lds.TAIL_FORMS:
+        return found
+    for _, lines in bodies.values():
+        at = ''
+        for line in lines:
+            if line.startswith('\t// '):
+                at = line
+            elif 'ppc_setjmp(' in line or 'ppc_longjmp(' in line:
+                m = HOST_JUMP.match(at)
+                if m:
+                    found.add(int(m.group(1), 16))
+    return found
+
+
 GUEST_COMMENT = re.compile(r'^\s*// ([a-z][a-z0-9.]*[+-]?)(?:\s+(\S.*?))?\s*$')
 MTXER_TAIL_OK = re.compile(r'^(?:l[a-z]+|mt[a-z]+|nop)$')
 
@@ -683,6 +735,7 @@ def xer_so_constant(bodies):
 
 _ns.update(TRAP_USE=TRAP_USE, ALL=ALL, regs=regs, defuse=defuse, R=R, INDIRECT_USE=INDIRECT_USE, save_helper=save_helper,
            HOOK_USE=HOOK_USE, Node=NodeX, CR_CTR_ALL=CR_ALL | CTR | XER, hook_cr_ctr=hook_cr_ctr, import_use=import_use)
+_ns.update(switch_calls=switch_calls)  # (port 2236)
 _ns.update(trap_line_use=trap_line_use)  # (game-code idea 130)
 _ns.update(SETJMP_USE=(R(3) if JMP_ARGS else ALL & ~(CR_ALL | CTR | XER)),
            LONGJMP_USE=(R(3) | R(4) if JMP_ARGS else ALL & ~(CR_ALL | CTR | XER)))  # (idea 126's check)
@@ -823,7 +876,8 @@ def cut_no_return(parsed, seeds):
         addr = work.pop()
         nodes = parsed[addr]
         for node in nodes:
-            if node.call and node.call[0] in gone and node.call[1] and not node.extra and not node.indirect and (node.succ or node.exit):
+            if node.call and node.call[0] in gone and node.call[1] and not node.extra and not node.indirect and (node.succ or node.exit) and \
+                    not lds.conditional_tail(node):  # (port 2236: the way that does not call goes on)
                 node.succ, node.exit, node.tail = [], False, False
                 cut += 1
         if addr in gone or not nodes:
@@ -934,6 +988,11 @@ def main():
     bodies = dcd.all_functions(a.gen, named)
     starts = set(bodies)
     taken = lds.address_taken(a.gen, a.image, starts, bodies)
+    for x in [x for x, why in taken.items() if 'switch target' in why]:  # port 2236: here they are call sites (switch_calls)
+        taken[x].discard('switch target')
+        if not taken[x]:
+            del taken[x]
+    SWITCH_NAMES.update((name, (x, name in hooked_named)) for name, x in named.items())
     _ns['MID_ASM_HOOKS'] = lds.load_mid_asm_hooks(a.gen)  # (the copied parser reads its own namespace's)
     parsed = {addr: parse_function(lines) for addr, (_, lines) in bodies.items()}
     for addr, (_, lines) in bodies.items():
@@ -1204,7 +1263,7 @@ def main():
             for t, _ in node.extra:
                 reached.add(t)
     no_entry = {a for a in parsed if a not in reached and a not in taken} if NO_ENTRY_POINTER else set()  # idea 102
-    check = set(taken) | unknown | no_entry
+    check = (set(taken) | unknown | no_entry) - host_jumps(bodies)  # (port 2236)
     assumed, ue, rounds = settle_indirect_assumption(parsed, check, upward_exposed, assumed, hook_use)
     print('reg_liveness: an indirect call\'s or a hook\'s target reads none of %s on entry (%d rounds; game-code '
           'idea 91)' % (', '.join(reg_names(assumed)) or '(nothing held)', rounds))
@@ -1308,15 +1367,18 @@ def main():
                 out_u |= live_u[s]
             out_u &= ~left[i]
             # For this site's own hand-over: after a tail call the caller returns, so its LiveOut is live after it.
-            here.append((i, callee, known, out_a | out_c, ALL if node.tail else out_t, ALL & ~left[i] if node.tail else out_u))
-            extra_at[addr] += [(i, t, kn, out_a | out_c, ALL if node.tail else out_t, ALL & ~left[i] if node.tail else out_u)
-                               for t, kn in node.extra]
+            if not node.cases:  # (port 2236: a row is one instruction's one call; without one everything is handed over)
+                here.append((i, callee, known, out_a | out_c, ALL if node.tail else out_t, ALL & ~left[i] if node.tail else out_u))
+                extra_at[addr] += [(i, t, kn, out_a | out_c, ALL if node.tail else out_t, ALL & ~left[i] if node.tail else out_u)
+                                   for t, kn in node.extra]
             if not known and hook_exit(callee) is None:  # (game-code idea 133: a hooked callee's site counts)
-                continue
-            if node.tail:
-                tails[callee].add(addr)
-            if not node.tail or node.succ:
-                sites[callee].append((addr, out_a, out_t, out_c, out_u))
+                if not lds.TAIL_FORMS:  # (port 2236: a first callee that nothing is known of left the others without this site)
+                    continue
+            else:
+                if node.tail:
+                    tails[callee].add(addr)
+                if not node.tail or node.succ:
+                    sites[callee].append((addr, out_a, out_t, out_c, out_u))
             for t, kn in node.extra:
                 direct[t] += 1
                 if not kn and (not EXTRA_HOOKS or hook_exit(t) is None):  # (idea 5701)
@@ -1375,7 +1437,7 @@ def main():
         work = set(addr for addr in parsed if live_out[addr] != ALL)
         while work:
             addr = work.pop()
-            if live_out[addr] == ALL:
+            if live_out.get(addr, ALL) == ALL:  # port 2553 (watchdogs-nx): ALL too for a callee without a body here (an import thunk)
                 continue
             new, args = live_out[addr], live_args[addr]
             for caller, out_a, out_t, out_c, out_u in sites.get(addr, ()):
@@ -1572,6 +1634,8 @@ def may_change(parsed):
 
 def left_by(node, change):
     """what the call this node makes may leave garbage in (0: no call)"""
+    if lds.conditional_tail(node):  # port 2236: behind a conditional tail call nothing was called
+        return 0
     if node.indirect or node.hook:
         return LEFT_BY_CALL
     m = 0

@@ -67,6 +67,7 @@ public:
 
     // blur-nx (2026-11-18, #27): only while the counter shows.
     bool WantsFrame() const override { return fpsManager && fpsManager->showFPS; }
+    bool OnlyShows() const override { return true; }  // port 2331: an average over a second, read ten times a second
 
     void OnDraw(ImGuiIO& io) override {
 

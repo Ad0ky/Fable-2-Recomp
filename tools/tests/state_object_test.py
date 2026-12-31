@@ -315,6 +315,10 @@ def source_checks():
         bad.append('a field or the tile is not in the name')
     if src.count('PredicatedTile(device, ') != 4:  # (ComputeViewportKey, ComputeViewportSlow, two diagnostics of tile twins)
         bad.append('another reader of the tiles than the viewport')
+    # Port 2516: a host draw packet's viewport is of the rect its draw is cut to, not of how many tiles there are.
+    if len(re.findall(r'viewport_tile == DrawTile\(device\)', src)) != 2 or 'sc, DrawTile(device));' not in src or \
+            'e.viewport_tile = tile;' not in src or 'InvalidateHostPacketsLocked();' not in body(src, 'static void TilesMovedLocked() {'):
+        bad.append('a host packet does not name its tile\'s rect')
     # (banjo-nx, 2026-12-29: and DrawReplayedLocked's, before its fast draw, as DrawOneLocked's: replay_direct_test.py)
     if src.count('f.steady_restate = kRestateAsk;') != 3 or not re.search(
             r'f\.steady_armed = 0;\s*f\.steady_restate = kRestateAsk;\s*if \(way\.split && ', src) or len(re.findall(

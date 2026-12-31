@@ -84,6 +84,49 @@ int main() {
   CHECK(FanRestartOf(true, 0xFFFFFFFFu, true) == 0xFFFFFFFFu);
   CHECK(FanRestartOf(true, 0x00FFFFFFu, true) == 0xFFFFFFFFu);
 
+  // Port 2444: a strip's own cut. None where the format's all ones cuts it already, with the reset off, or for a word nobody wrote.
+  for (const uint32_t all : {0xFFFFu, 0xFFFFFFFFu, 0x00FFFFFFu}) {
+    CHECK(StripRestartOf(true, all, false) == kNoFanRestart);
+    CHECK(StripRestartOf(true, all, true) == (all == 0xFFFFu ? 0xFFFFu : kNoFanRestart));
+  }
+  CHECK(StripRestartOf(false, 0x7FFF, false) == kNoFanRestart && StripRestartOf(false, 0x7FFF, true) == kNoFanRestart);
+  CHECK(StripRestartOf(true, 0, false) == kNoFanRestart && StripRestartOf(true, 0xAB000000u, true) == kNoFanRestart);
+  CHECK(StripRestartOf(true, 0x7FFF, false) == 0x7FFF && StripRestartOf(true, 0x12345, true) == 0x12345);
+  CHECK(StripRestartOf(true, 0x12345, false) == kNoFanRestart);
+  // The draw path's loop over a strip with cuts, against the strips cut out by hand and moved to their lowest index: the host cuts at all
+  // ones of the width it is given, and at nothing else.
+  for (int round = 0; round < 4000; ++round) {
+    const bool is32 = round & 1;
+    const uint32_t game = round % 5 == 0 ? 0xFFFFFFFFu : is32 ? 0xFFFFu + round % 7 * 0x1000 : 0x100u + round * 13 % 0xFE00;
+    const uint32_t own = StripRestartOf(true, game, is32);
+    const uint32_t cut = own != kNoFanRestart ? own : is32 ? 0xFFFFFFFFu : 0xFFFFu;
+    V in;
+    for (int i = 0, n = 3 + round % 40; i < n; ++i) {
+      const uint32_t v = uint32_t(rng() % 5 ? rng() % 300 + (round % 3 ? 0 : cut - 150u) : cut) & (is32 ? 0xFFFFFFu : 0xFFFFu);
+      in.push_back(is32 && cut == 0xFFFFFFFFu && v == 0xFFFFFFu ? cut : v);
+    }
+    uint32_t lo = UINT32_MAX, hi = 0, highest = 0;
+    for (const uint32_t v : in) {
+      highest = v > highest ? v : highest;
+      if (v != cut)
+        lo = v < lo ? v : lo, hi = v > hi ? v : hi;
+    }
+    if (lo == UINT32_MAX)
+      continue;
+    bool cuts = false;
+    for (const uint32_t v : in)
+      cuts |= v == cut;
+    CHECK(!cuts || StripMayHoldCut(own != kNoFanRestart, highest, cut));  // no cut is passed over
+    const bool wide = hi - lo > 0xFFFE;
+    const uint32_t host = wide ? 0xFFFFFFFFu : 0xFFFFu;
+    for (const uint32_t v : in) {
+      const uint32_t moved = v == cut ? lo + host : v;
+      const uint32_t out = wide ? moved - lo : uint16_t(moved - lo);
+      CHECK((out == host) == (v == cut));
+      CHECK(v == cut || out == v - lo);
+    }
+  }
+
   // The gate: lists that come again keep it open; new lists at every draw close it, and it is tried again.
   UpIndexGate hot;
   int refused = 0;

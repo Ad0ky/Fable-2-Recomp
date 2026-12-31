@@ -411,6 +411,11 @@ typedef struct VC1Context{
 #else
 #define VC1_HAS_ADVANCED 1
 #endif
+/* Port 2278 (devilmc-nx, jetstrike94, 2026-12-30): a skipped P picture of the advanced profile as the Xbox 360's decoder has it (vc1dec.c); 0:
+ * FFmpeg's own way, the newer reference repeated. */
+#ifndef RENUT_VC1_SKIP_SWAPS
+#define RENUT_VC1_SKIP_SWAPS VC1_HAS_ADVANCED
+#endif
 #define VC1_CODEC_IS(a, id) (VC1_HAS_ADVANCED ? (a)->codec_id == (id) : (id) == AV_CODEC_ID_WMV3)
 #define VC1_ADVANCED(v)     (VC1_HAS_ADVANCED && (v)->profile == PROFILE_ADVANCED)
 #define VC1_FCM(v)          (VC1_HAS_ADVANCED ? (v)->fcm : PROGRESSIVE)

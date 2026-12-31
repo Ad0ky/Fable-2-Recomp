@@ -75,6 +75,16 @@ while ((Get-Date) -lt $deadline -and -not $p.HasExited) { Start-Sleep -Seconds 3
 if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force; Write-Output "stopped pid $($p.Id) after $Seconds s" }
 else { Write-Output "Ryujinx exited by itself (code $($p.ExitCode))" }
 Start-Sleep -Seconds 2
+# Port 2253 (after sonic-free-riders-nx, boraeskicioglu, 2026-12-30): the shader instructions this emulator skipped. Ryujinx as it is
+# released has no PRMT and only logs so: wrong colours and missing characters there, right on the console. A port bisected
+# that to banjo_deko3d_uam_prmt and shipped it off.
+$skipped = Select-String -Path (Join-Path $out "ryujinx_stdout.txt") -Pattern 'Shader instruction (\w+) is not implemented' -ErrorAction SilentlyContinue |
+    ForEach-Object { $_.Matches[0].Groups[1].Value } | Group-Object | ForEach-Object { "$($_.Name) x$($_.Count)" }
+if ($skipped) { Write-Output "note: this emulator skipped shader instructions it does not know: $($skipped -join ', ')" }
+if ($skipped -match '^Prmt') {
+    Write-Output ("note: without PRMT the picture is wrong HERE only: banjo_deko3d_uam_prmt = false in the emulator's test toml, " +
+                  "never in the port's own (docs/building.md, Ryujinx)")
+}
 if (Test-Path $logs) { Copy-Item -Recurse $logs (Join-Path $out "logs") -Force }
 foreach ($f in $rexLogs) { $p0 = Join-Path $swRoot $f; if (Test-Path $p0) { Copy-Item $p0 (Join-Path $out $f) -Force } }
 if ($Toml) { if (Test-Path $savedToml) { Copy-Item $savedToml $sdToml -Force; Remove-Item $savedToml } else { Remove-Item $sdToml -ErrorAction SilentlyContinue }; Write-Output "the SD's toml put back" }

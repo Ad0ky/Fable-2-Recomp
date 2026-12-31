@@ -170,9 +170,7 @@ extern PPCFuncMapping PPCFuncMappings[];
 // displacement folded into the load/store) instead of (u32)(reg + disp). It differs only when reg + disp crosses
 // 2^32, i.e. for a guest access to 0xFFFFxxxx+ or a negative offset from a near-null pointer, which is a guest
 // fault anyway. Platforms with a physical-window offset keep the old form.
-// Port 2181 (naughty-bear-nx): a PC with Linux as well: the code tools (codegen_batch8.py and others) put ARM instructions into the other.
-// (fable2-nx, 2026-12-30: no path of a step's script on a comment line of the generator's own: codegen_stamp.py's TOUCHED takes such a
-// line for a step's mark, and every fresh tree was "processed before, by other versions of the steps", its pristine header not kept.)
+// Port 2181 (naughty-bear-nx): a PC with Linux as well: the steps behind the generator put ARM instructions into the other.
 #if REX_PLATFORM_WIN32 || (REX_PLATFORM_MAC && REX_ARCH_ARM64) || defined(__x86_64__)
 #define REX_LOAD_D_U8(r, d) REX_LOAD_U8((u32)(r) + (d))
 #define REX_LOAD_D_U16(r, d) REX_LOAD_U16((u32)(r) + (d))

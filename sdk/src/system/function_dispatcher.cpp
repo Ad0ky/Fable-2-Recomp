@@ -25,7 +25,10 @@
 #include <rex/system/function_dispatcher.h>
 #include <rex/system/guest_back_chain.h>  // port 1303 (tested)
 #include <rex/system/guest_thunk.h>  // port 1005 (tested)
+#include <rex/system/guest_words.h>  // port 2395 (tested)
 #include <rex/system/thread_state.h>
+#include <rex/system/xthread.h>  // port 2594
+#include <rex/system/xmemory.h>  // port 2395: QueryProtect
 
 #include <array>
 #include <atomic>
@@ -65,6 +68,63 @@ REXCVAR_DEFINE_STRING(bad_call_skip_sites, "", "Kernel",
                       "called had returned at once; the first eight and then each thousandth are logged. Empty: every bad call stops the game")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
+// Port 2395 (lego-lord-of-the-rings-nx, g-brrzzn, 2026-12-18): rex/system/guest_words.h.
+REXCVAR_DEFINE_BOOL(guest_stop_words, true, "Kernel",
+                    "Before a stop in the game's code (a call to no function, KeBugCheckEx, an exception nobody catches) the log also "
+                    "gives the guest's words around each register that points into readable memory. false: the registers alone")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
+// The registers as the context holds them, the callers and the words around, each line after `tag`. Critical (port 2594, MPayne3-nx): a
+// release with every log off has them in its rex_crash.log, as the stop behind them.
+[[gnu::cold, gnu::noinline]] static void LogGuestThread(const char* tag, const PPCContext& ctx, uint8_t* base) {
+  REXLOG_CRITICAL("{} target {:08X} lr {:08X} ctr {:08X} r1 {:08X} r3 {:08X} r4 {:08X} r5 {:08X} r9 {:08X} "
+               "r10 {:08X} r11 {:08X} r12 {:08X} r30 {:08X} r31 {:08X}",
+               tag, ctx.last_indirect_target, uint32_t(ctx.lr), ctx.ctr.u32, ctx.r1.u32, ctx.r3.u32, ctx.r4.u32,
+               ctx.r5.u32, ctx.r9.u32, ctx.r10.u32, ctx.r11.u32, ctx.r12.u32, ctx.r30.u32, ctx.r31.u32);
+  const auto read = [base](uint32_t address) {
+    return uint32_t(rex::memory::load_and_swap<uint32_t>(rex::memory::GuestPtr<const uint8_t*>(base, address)));
+  };
+  // Port 1303 (PES18-NX, JohnJames29, 2026-12-27): the callers, by the stack's back chain (guest_back_chain.h). The
+  // KPCR's words are the thread's stack; without them, or with r1 elsewhere, nothing is read. A build whose frames keep
+  // no back chain (REX_BACK_CHAIN_ELIDE) shows none.
+  if (const uint32_t pcr = ctx.r13.u32) {
+    const uint32_t top = read(pcr + 0x70), end = read(pcr + 0x74);
+    uint32_t callers[16];
+    const size_t count = rex::system::WalkGuestBackChain(ctx.r1.u32, end, top, read, callers, 16);
+    std::string line;
+    for (size_t i = 0; i < count; ++i) line += fmt::format(" {:08X}", callers[i]);
+    REXLOG_CRITICAL("{} stack {:08X}-{:08X}, the callers' return addresses by its back chain:{}", tag, end, top,
+                 count ? line : std::string(" none"));
+  }
+  if (auto* const thread = rex::system::XThread::IsInThread() ? rex::system::XThread::GetCurrentThread() : nullptr)  // port 2594
+    REXLOG_CRITICAL("{} guest thread {:08X}, started at {:08X}", tag, thread->thread_id(), thread->creation_params()->start_address);
+  Runtime* const runtime = Runtime::instance();
+  memory::Memory* const memory = runtime ? runtime->memory() : nullptr;
+  if (!memory || !REXCVAR_GET(guest_stop_words)) return;
+  const auto readable = [memory](uint32_t address) {
+    memory::BaseHeap* const heap = memory->LookupHeap(address);
+    uint32_t protect = 0;
+    return heap && heap->QueryProtect(address, &protect) && (protect & memory::kMemoryProtectRead) != 0;
+  };
+  const struct {
+    const char* name;
+    uint32_t value;
+  } registers[] = {{"r3", ctx.r3.u32},   {"r4", ctx.r4.u32},   {"r5", ctx.r5.u32},   {"r9", ctx.r9.u32},   {"r10", ctx.r10.u32},
+                   {"r11", ctx.r11.u32}, {"r12", ctx.r12.u32}, {"r30", ctx.r30.u32}, {"r31", ctx.r31.u32}, {"r1", ctx.r1.u32}};
+  for (const auto& r : registers) {
+    const std::string words = rex::system::GuestWordsAround(r.value, readable, read);
+    if (!words.empty()) REXLOG_CRITICAL("{} {} {:08X}:{}", tag, r.name, r.value, words);
+  }
+}
+
+void LogGuestStop(const char* what) {
+  REXLOG_CRITICAL("[guest stop] {}", what);
+  ThreadState* const state = ThreadState::Get();
+  Runtime* const runtime = Runtime::instance();
+  if (!state || !state->context() || !runtime || !runtime->memory()) return;  // (a host thread's)
+  LogGuestThread("[guest stop]", *state->context(), runtime->memory()->virtual_membase());
+}
+
 static void InvalidFunctionTrap(PPCContext& ctx, uint8_t* base) {
   static const std::vector<uint32_t> skipped_sites = rex::system::BadCallSites(REXCVAR_GET(bad_call_skip_sites));
   if (rex::system::SkipBadCall(skipped_sites, ctx.last_indirect_target, uint32_t(ctx.lr))) {
@@ -75,27 +135,7 @@ static void InvalidFunctionTrap(PPCContext& ctx, uint8_t* base) {
     return;
   }
   static const bool registers = REXCVAR_GET(s4ep2_bad_call_registers);
-  if (registers && base) {
-    REXLOG_ERROR("[bad call] target {:08X} lr {:08X} ctr {:08X} r1 {:08X} r3 {:08X} r4 {:08X} r5 {:08X} r9 {:08X} "
-                 "r10 {:08X} r11 {:08X} r12 {:08X} r30 {:08X} r31 {:08X}",
-                 ctx.last_indirect_target, uint32_t(ctx.lr), ctx.ctr.u32, ctx.r1.u32, ctx.r3.u32, ctx.r4.u32,
-                 ctx.r5.u32, ctx.r9.u32, ctx.r10.u32, ctx.r11.u32, ctx.r12.u32, ctx.r30.u32, ctx.r31.u32);
-    // Port 1303 (PES18-NX, JohnJames29, 2026-12-27): the callers, by the stack's back chain (guest_back_chain.h). The
-    // KPCR's words are the thread's stack; without them, or with r1 elsewhere, nothing is read. A build whose frames keep
-    // no back chain (REX_BACK_CHAIN_ELIDE) shows none.
-    if (const uint32_t pcr = ctx.r13.u32) {
-      const auto read = [base](uint32_t address) {
-        return uint32_t(rex::memory::load_and_swap<uint32_t>(rex::memory::GuestPtr<const uint8_t*>(base, address)));
-      };
-      const uint32_t top = read(pcr + 0x70), end = read(pcr + 0x74);
-      uint32_t callers[16];
-      const size_t count = rex::system::WalkGuestBackChain(ctx.r1.u32, end, top, read, callers, 16);
-      std::string line;
-      for (size_t i = 0; i < count; ++i) line += fmt::format(" {:08X}", callers[i]);
-      REXLOG_ERROR("[bad call] stack {:08X}-{:08X}, the callers' return addresses by its back chain:{}", end, top,
-                   count ? line : std::string(" none"));
-    }
-  }
+  if (registers && base) LogGuestThread("[bad call]", ctx, base);
   REX_FATAL("Call to invalid or unregistered function at guest address 0x{:08X}",
             ctx.last_indirect_target);
 }
@@ -488,6 +528,16 @@ size_t FunctionDispatcher::RewriteFunctionTable() {
   return differed;
 }
 
+// Port 2231 (fh2-recompiled-nx's base fh2-recompiled, Gabrick75, 57ef969e2; 2026-12-30): every module has room for 16,384 thunks,
+// and XexGetProcedureAddress of another XEX's export took a new one at each call. A game that asks again and again (Forza Horizon 2 asks
+// XMediaFacade's for each frame of a video) used them all, got 0 as the function's address and called it. The function's thunk is given
+// again instead. Kept with the module's table, so it goes when the module does; the kernel modules' exports have had a cache of their
+// own since the start (kernel_module.cpp).
+REXCVAR_DEFINE_BOOL(guest_thunk_reuse, true, "Kernel",
+                    "A function of another module that the game asks for again (XexGetProcedureAddress) gets the address it got before. "
+                    "false: a new address each time; after 16,384 of them the next one is 0, which the game calls")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
 [[gnu::cold]] uint32_t FunctionDispatcher::AllocateThunk(::PPCFunc* func, uint32_t caller_address) {
   std::lock_guard<std::recursive_mutex> lock(dispatch_mutex_);
   auto* mod = FindModuleByAddress(caller_address);
@@ -509,6 +559,11 @@ size_t FunctionDispatcher::RewriteFunctionTable() {
     }
   }
 
+  const bool reuse = func && REXCVAR_GET(guest_thunk_reuse);
+  if (reuse) {
+    if (const auto it = mod->thunks.find(func); it != mod->thunks.end()) return it->second;
+  }
+
   if (mod->next_thunk_address >= mod->thunk_limit) {
     REXLOG_ERROR("Thunk address space exhausted for module at {:08X}", mod->code_base);
     return 0;
@@ -519,6 +574,7 @@ size_t FunctionDispatcher::RewriteFunctionTable() {
     mod->next_thunk_address -= 4;
     return 0;
   }
+  if (reuse) mod->thunks.emplace(func, addr);
   return addr;
 }
 

@@ -19,6 +19,18 @@ struct Left {
   uint64_t depth, stamp, generation;
 };
 
+// Port 2318: a pipeline's depth write, over every RB_DEPTHCONTROL that matters: with the test off none, and never less than what a
+// draw that does not keep the depth (DrawKeepsDepth) needs.
+static int PipelineWrites() {
+  using namespace renut::gpu;
+  int bad = 0;
+  for (uint32_t dc = 0; dc < 0x400; ++dc) {
+    const bool writes = PipelineWritesDepth(dc, true), before = PipelineWritesDepth(dc, false);
+    bad += writes != ((dc & 6u) == 6u) || before != ((dc & 4u) != 0) || (!DrawKeepsDepth(dc) && !writes) || (writes && !before);
+  }
+  return bad;
+}
+
 int main() {
   std::mt19937 rng(1179);
   uint64_t fresh = 1, wrong = 0, kept = 0, drawn = 0, needless = 0, taken = 0;
@@ -81,7 +93,11 @@ int main() {
   std::printf("%llu left in place, %llu drawn out, %llu images taken; %llu wrong, %llu thought changed that were not\n",
               (unsigned long long)kept, (unsigned long long)drawn, (unsigned long long)taken, (unsigned long long)wrong,
               (unsigned long long)needless);
-  const bool ok = !wrong && !needless && kept > 1000 && drawn > 1000 && taken > 1000;
+  bool ok = !wrong && !needless && kept > 1000 && drawn > 1000 && taken > 1000;
   std::puts(ok ? "all passed" : "FAILED");
+  if (const int writes = PipelineWrites()) {
+    std::printf("%d pipelines whose depth write is wrong\n", writes);
+    ok = false;
+  }
   return !ok;
 }

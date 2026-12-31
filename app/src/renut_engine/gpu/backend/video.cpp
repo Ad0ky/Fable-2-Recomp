@@ -71,6 +71,8 @@ bool SsasrPresentComputeOn();
 #include "host_shaders/depth_resolve_ps.spirv.h"
 #include "host_shaders/depth_resolve_float_ps.spirv.h"  // sasrt-nx (2026-11-08)
 #include "host_shaders/depth_resolve_ms_float_ps.spirv.h"  // port 1290
+#include "host_shaders/depth_samples_ms_ps.spirv.h"  // port 2631
+#include "host_shaders/depth_samples_ps.spirv.h"
 #include "host_shaders/present_ps.spirv.h"
 #include "host_shaders/present_lut_ps.spirv.h"  // vivapinata-nx (2026-11-12)
 #include "host_shaders/present_vs.spirv.h"
@@ -80,6 +82,8 @@ bool SsasrPresentComputeOn();
 #include "host_shaders/point_sprite_noclip_gs.spirv.h"    // ilomilo-nx (2026-11-25)
 #include "host_shaders/point_sprite_lean_gs.spirv.h"           // port 1148
 #include "host_shaders/point_sprite_lean_noclip_gs.spirv.h"    // port 1148
+#include "host_shaders/point_sprite_few_gs.spirv.h"            // banjo_gpu1_point_gs
+#include "host_shaders/point_sprite_few_noclip_gs.spirv.h"     // banjo_gpu1_point_gs
 #include "host_shaders/stream_convert_cs.spirv.h"
 #include "host_shaders/fetch_copy_cs.spirv.h"  // sasrt-nx (2026-11-08)
 #include "host_shaders/guest_untile_cs.spirv.h"  // port 1187
@@ -109,7 +113,10 @@ bool SsasrPresentComputeOn();
 #include "host_shaders/depth_resolve_ms_ps.deko3d.h"
 #include "host_shaders/depth_resolve_ps.deko3d.h"
 #include "host_shaders/depth_resolve_float_ps.deko3d.h"  // sasrt-nx (2026-11-08)
+#include "host_shaders/depth_resolve_f24_ps.deko3d.h"  // banjo-nx (2026-12-30)
 #include "host_shaders/depth_resolve_ms_float_ps.deko3d.h"  // port 1290
+#include "host_shaders/depth_samples_ms_ps.deko3d.h"  // port 2631
+#include "host_shaders/depth_samples_ps.deko3d.h"
 #include "host_shaders/present_ps.deko3d.h"
 #include "host_shaders/present_lut_ps.deko3d.h"  // vivapinata-nx (2026-11-12)
 #include "host_shaders/present_vs.deko3d.h"
@@ -119,6 +126,8 @@ bool SsasrPresentComputeOn();
 #include "host_shaders/point_sprite_noclip_gs.deko3d.h"    // ilomilo-nx (2026-11-25)
 #include "host_shaders/point_sprite_lean_gs.deko3d.h"           // port 1148
 #include "host_shaders/point_sprite_lean_noclip_gs.deko3d.h"    // port 1148
+#include "host_shaders/point_sprite_few_gs.deko3d.h"            // banjo_gpu1_point_gs
+#include "host_shaders/point_sprite_few_noclip_gs.deko3d.h"     // banjo_gpu1_point_gs
 #include "host_shaders/stream_convert_cs.deko3d.h"
 #include "host_shaders/fetch_copy_cs.deko3d.h"  // sasrt-nx (2026-11-08)
 #include "host_shaders/guest_untile_cs.deko3d.h"  // port 1187
@@ -150,6 +159,8 @@ bool SsasrPresentComputeOn();
 #include "host_shaders/depth_resolve_ps.dxil.h"
 #include "host_shaders/depth_resolve_float_ps.dxil.h"  // sasrt-nx (2026-11-08)
 #include "host_shaders/depth_resolve_ms_float_ps.dxil.h"  // port 1290
+#include "host_shaders/depth_samples_ms_ps.dxil.h"  // port 2631
+#include "host_shaders/depth_samples_ps.dxil.h"
 #include "host_shaders/present_ps.dxil.h"
 #include "host_shaders/present_lut_ps.dxil.h"  // vivapinata-nx (2026-11-12)
 #include "host_shaders/present_vs.dxil.h"
@@ -159,6 +170,8 @@ bool SsasrPresentComputeOn();
 #include "host_shaders/point_sprite_noclip_gs.dxil.h"    // ilomilo-nx (2026-11-25)
 #include "host_shaders/point_sprite_lean_gs.dxil.h"           // port 1148
 #include "host_shaders/point_sprite_lean_noclip_gs.dxil.h"    // port 1148
+#include "host_shaders/point_sprite_few_gs.dxil.h"            // banjo_gpu1_point_gs
+#include "host_shaders/point_sprite_few_noclip_gs.dxil.h"     // banjo_gpu1_point_gs
 #include "host_shaders/stream_convert_cs.dxil.h"
 #include "host_shaders/fetch_copy_cs.dxil.h"  // sasrt-nx (2026-11-08)
 #include "host_shaders/guest_untile_cs.dxil.h"  // port 1187
@@ -286,6 +299,7 @@ constexpr plume::RenderFormat kSwapChainFormat = plume::RenderFormat::B8G8R8A8_U
     return false;
   }
   s.texture_slot_used.assign(kTextureDescriptorCount, false);
+  s.texture_slot_retired.assign(kTextureDescriptorCount, false);
   s.sampler_slot_used.assign(kSamplerDescriptorCount, false);
   s.texture_slot_used[kNullTextureSlot] = true;
   s.sampler_slot_used[kLinearClampSamplerSlot] = true;
@@ -696,6 +710,11 @@ inline void CompleteRcpTableLocked(VideoState &s, uint32_t slot) {  // port 1443
       CreateHostShader(s.device.get(), RENUT_HOST_SHADER(edram_inherit_dst_ms_ps), "edram_inherit_dst_ms_ps");
   s.edram_inherit_ms_ms_ps =
       CreateHostShader(s.device.get(), RENUT_HOST_SHADER(edram_inherit_ms_ms_ps), "edram_inherit_ms_ms_ps");
+  // Port 2631 (renut_depth_view_of_samples): optional; the pipelines at their first use (render/draw.cpp, few games have such a view).
+  if (REXCVAR_QUERY(bool, renut_depth_view_of_samples)) {
+    s.depth_samples_ps[0] = CreateHostShader(s.device.get(), RENUT_HOST_SHADER(depth_samples_ps), "depth_samples_ps");
+    s.depth_samples_ps[1] = CreateHostShader(s.device.get(), RENUT_HOST_SHADER(depth_samples_ms_ps), "depth_samples_ms_ps");
+  }
   s.depth_resolve_ps[0] =
       CreateHostShader(s.device.get(), RENUT_HOST_SHADER(depth_resolve_ps), "depth_resolve_ps");
   s.depth_resolve_ps[1] = CreateHostShader(s.device.get(), RENUT_HOST_SHADER(depth_resolve_ms_ps),
@@ -721,6 +740,19 @@ inline void CompleteRcpTableLocked(VideoState &s, uint32_t slot) {  // port 1443
       return false;
     }
     s.depth_resolve_pipeline[i]->setName(i ? "renut depth resolve (msaa)" : "renut depth resolve");
+#if defined(PLUME_DEKO3D)
+    if (i == 0 && IsDeko3D() && banjo::renut_gpu::DepthResolveShortOn()) {  // banjo-nx (2026-12-30)
+      s.depth_resolve_f24_ps = CreateHostShader(
+          s.device.get(), HostShaderBlob{nullptr, 0, nullptr, 0, g_depth_resolve_f24_ps_deko3d, sizeof(g_depth_resolve_f24_ps_deko3d)}, "depth_resolve_f24_ps");
+      if (s.depth_resolve_f24_ps) {
+        plume::RenderGraphicsPipelineDesc f24 = desc;
+        f24.pixelShader = s.depth_resolve_f24_ps.get();
+        s.depth_resolve_f24_pipeline = s.device->createGraphicsPipeline(f24);
+      }
+      if (s.depth_resolve_f24_pipeline)
+        s.depth_resolve_f24_pipeline->setName("renut depth resolve (D24FS8)");
+    }
+#endif
     // banjo-nx (2026-10-19, banjo_renut_depth_words_lazy): the depth only (the words target bound, not written).
     desc.renderTargetBlend[1].renderTargetWriteMask = 0;
     s.depth_resolve_float_pipeline[i] = s.device->createGraphicsPipeline(desc);
@@ -798,6 +830,23 @@ inline void CompleteRcpTableLocked(VideoState &s, uint32_t slot) {  // port 1443
       s.point_sprite_lean_noclip_gs = CreateHostShader(
           s.device.get(), RENUT_HOST_SHADER(point_sprite_lean_noclip_gs), "point_sprite_lean_noclip_gs");
   }
+#if defined(PLUME_DEKO3D)
+  // banjo-nx (2026-12-30, banjo_gpu1_point_gs): and which ones they stand for, for the A/B's off half (plume_deko3d_twins.h).
+  if (IsDeko3D() && banjo::renut_gpu::PointFewGsOn()) {
+    s.point_sprite_few_gs = CreateHostShader(s.device.get(), RENUT_HOST_SHADER(point_sprite_few_gs), "point_sprite_few_gs");
+    plume::Deko3DSetUsualShader(s.point_sprite_few_gs.get(), s.point_sprite_gs.get());
+    if (s.point_sprite_noclip_gs) {
+      s.point_sprite_few_noclip_gs =
+          CreateHostShader(s.device.get(), RENUT_HOST_SHADER(point_sprite_few_noclip_gs), "point_sprite_few_noclip_gs");
+      plume::Deko3DSetUsualShader(s.point_sprite_few_noclip_gs.get(), s.point_sprite_noclip_gs.get());
+    }
+  }
+  // banjo-nx (2026-12-30, banjo_gpu1_point_strip): each of them makes the same corners, which a vertex shader can as well (plume_deko3d_point_strip.h).
+  if (IsDeko3D())
+    for (const auto *gs : {&s.point_sprite_gs, &s.point_sprite_noclip_gs, &s.point_sprite_lean_gs, &s.point_sprite_lean_noclip_gs,
+                           &s.point_sprite_few_gs, &s.point_sprite_few_noclip_gs})
+      plume::Deko3DMarkPointSprite(gs->get());
+#endif
 }
 
 // See shaders/host/stream_convert_cs.hlsl.
@@ -1098,6 +1147,7 @@ bool g_slot_played[kFramesInFlight] = {};
       if (s.texture_slot_used[index] && s.texture_slots_in_use)
         --s.texture_slots_in_use;
       s.texture_slot_used[index] = false;
+      s.texture_slot_retired[index] = false;
     }
   }
   s.retired_texture_slots[slot].clear();
@@ -1723,6 +1773,7 @@ uint64_t g_presenting_swap = 0;                    // the guest Swap the frame b
 uint64_t g_slot_swap[kFramesInFlight] = {};        // the guest Swap each slot's frame ends (0: none)
 bool g_gpu_done_noted[kFramesInFlight] = {true, true};
 }  // namespace
+uint64_t PresentingSwap() { return g_presenting_swap; }  // port 2366
 
 // The slot's frame's GPU work is done, the first time that is seen: the latency probe's "input -> GPU done". Seen at
 // the kicks and the presents (a few ms late at most) or at the wait for the slot (exact when the wait blocked).
@@ -2063,6 +2114,8 @@ void SubmitAndAdvance(VideoState &s, plume::RenderCommandSemaphore *wait,
     if (s.device->getCapabilities().queryPools)
       s.timestamps[i] = s.device->createQueryPool(2 * VideoState::kTimedLists);
   }
+
+  ListenForFreedMemory();  // port 2557
 
   // One image beyond the frames in flight, so acquiring never waits on scanout.
   // sa2-nx (2026-10-20, sa2_renut_double_buffer): two images, so a finished frame is shown at the next refresh instead
@@ -2419,8 +2472,18 @@ uint32_t Video::TextureSlotsInUseLocked() {
 
 void Video::FreeTextureSlotLocked(uint32_t slot) {
   auto &s = State();
-  if (slot >= kFirstDynamicTextureSlot && slot < kTextureDescriptorCount)
-    s.retired_texture_slots[s.frame].push_back(slot);
+  if (slot < kFirstDynamicTextureSlot || slot >= kTextureDescriptorCount)
+    return;
+  // Port 2328 (LP2-nx's t38, ramonDias07, 2026-12-30): a slot given back twice was free after its first frame, handed to another texture, and
+  // free again after the second: two textures in one slot, the later one's image seen for both. The second time is refused and told.
+  if (!s.texture_slot_used[slot] || s.texture_slot_retired[slot]) [[unlikely]] {
+    static uint32_t logged = 0;
+    if (logged++ < 16)
+      RGPU_WARN("[renut] bindless texture slot {} given back {}: refused", slot, s.texture_slot_retired[slot] ? "twice" : "unused");
+    return;
+  }
+  s.texture_slot_retired[slot] = true;
+  s.retired_texture_slots[s.frame].push_back(slot);
 }
 
 void Video::RetireLocked(std::unique_ptr<plume::RenderTexture> texture) {

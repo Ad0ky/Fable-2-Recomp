@@ -48,6 +48,7 @@
 #include "host_shaders/cmaa2_corner_ps.deko3d.h"
 #include "host_shaders/cmaa2_corner_vs.deko3d.h"
 #include "host_shaders/cmaa2_edges_cs.deko3d.h"
+#include "host_shaders/cmaa2_edges_gathered_cs.deko3d.h"
 #include "host_shaders/cmaa2_edges_no_blue_ps.deko3d.h"
 #include "host_shaders/cmaa2_edges_ps.deko3d.h"
 #include "host_shaders/cmaa2_edges_shared_cs.deko3d.h"
@@ -72,6 +73,9 @@ REXCVAR_DEFINE_BOOL(renut_cmaa2_compute, true, "Renut",
                     "as rectangles, as in port 2060. The same bits either way");
 REXCVAR_DEFINE_BOOL(renut_cmaa2_edges_shared, true, "Renut",
                     "Port 2068: CMAA2's compute pass of the edges reads each pixel once for a group of 32 blocks, whose threads share it. The same bits either way");
+REXCVAR_DEFINE_BOOL(renut_cmaa2_edges_gathered, true, "Renut",
+                    "Port 2337: with renut_cmaa2_edges_shared, those pixels gathered four at a time, and the steps between them made row by row, in 30 registers for 76. "
+                    "The same bits either way (a 10-bit picture is always read as with this off: a gather from one gives other last bits)");
 REXCVAR_DEFINE_BOOL(renut_cmaa2_corner_colours, true, "Renut",
                     "Port 2067: CMAA2 works out what the pixels at corners of edges take of their neighbours in a compute pass, and draws them once, not twice. "
                     "Where a line of an edge goes over such a pixel the sum is rounded once less (one level of 255 at most)");
@@ -88,7 +92,7 @@ using plume::RenderFormat;
 using plume::RenderTextureLayout;
 
 constexpr RenderFormat kEdges = RenderFormat::R32_UINT, kSum = RenderFormat::R16G16B16A16_FLOAT;
-constexpr uint32_t kFormats = 3;
+constexpr uint32_t kFormats = 4;
 constexpr uint32_t kFoundSlot = 12;  // (of the storage buffers: the passes bind what they read)
 constexpr uint8_t kColour = uint8_t(plume::RenderColorWriteEnable::RED) | uint8_t(plume::RenderColorWriteEnable::GREEN) |
                             uint8_t(plume::RenderColorWriteEnable::BLUE);  // (the target's alpha stays the game's)
@@ -113,10 +117,12 @@ struct Cmaa2 {
   bool no_ready = false;
   std::unique_ptr<plume::RenderShader> colours_cs, ready_vs, ready_ps;
   std::unique_ptr<plume::RenderPipeline> colours_pass, ready_apply[kFormats];
-  // Port 2068: the edges with each pixel read once.
-  bool no_shared = false;
-  std::unique_ptr<plume::RenderShader> shared_cs;
-  std::unique_ptr<plume::RenderPipeline> shared_pass;
+  // The edges with each pixel read once: port 2068, and by gathers (port 2337).
+  struct EdgesForm {
+    bool cannot = false;
+    std::unique_ptr<plume::RenderShader> cs;
+    std::unique_ptr<plume::RenderPipeline> pass;
+  } shared, gathered;
   std::unique_ptr<plume::RenderPipeline> edges_pass[2], shapes_pass, simple_pass, line_pass, apply_pass[kFormats][2];  // (edges: 1 without blue; apply: the cells, the lines)
   cmaa2::Room room;    // what these are made for (port 2061)
   cmaa2::Sizes sizes;  // the picture's, the last time
@@ -134,7 +140,8 @@ struct Cmaa2 {
 } g_cmaa2;
 
 int FormatIndex(RenderFormat f) {
-  return f == RenderFormat::R8G8B8A8_UNORM ? 0 : f == RenderFormat::B8G8R8A8_UNORM ? 1 : f == RenderFormat::R16G16B16A16_FLOAT ? 2 : -1;
+  return f == RenderFormat::R8G8B8A8_UNORM ? 0 : f == RenderFormat::B8G8R8A8_UNORM ? 1 : f == RenderFormat::R16G16B16A16_FLOAT ? 2
+         : f == RenderFormat::R10G10B10A2_UNORM ? 3 : -1;  // port 2356: a composite into a 2_10_10_10 target, as in smaa.cpp
 }
 
 void DropLocked(Picture &p) {
@@ -338,23 +345,33 @@ bool ReadyLocked(VideoState &s, RenderFormat target) {
   return !m.no_ready;
 }
 
-// Port 2068. The first form (compute_pass[0]) where it cannot be made.
-const plume::RenderPipeline *EdgesLocked(VideoState &s) {
-  Cmaa2 &m = g_cmaa2;
-  if (!REXCVAR_GET(renut_cmaa2_edges_shared) || banjo::renut_gpu::g_ab_off_plain == 1365 || m.no_shared)
-    return m.compute_pass[0].get();
-  if (!m.shared_pass) {
-    m.shared_cs = CreateHostShader(s.device.get(), HostShaderBlob{nullptr, 0, nullptr, 0, g_cmaa2_edges_shared_cs_deko3d, sizeof(g_cmaa2_edges_shared_cs_deko3d)}, "cmaa2_edges_shared_cs");
-    if (m.shared_cs)
-      m.shared_pass = s.device->createComputePipeline(plume::RenderComputePipelineDesc(s.stream_convert_layout.get(), m.shared_cs.get(), 8, 4, 1));
-    if (!m.shared_pass || !plume::Deko3DPipelineValid(m.shared_pass.get())) {
-      m.no_shared = true, m.shared_pass.reset();
-      RGPU_WARN("[renut] CMAA2 reads its edges block by block: the pass that shares the reads could not be made");
-      return m.compute_pass[0].get();
+// One of the forms whose 8 x 4 threads share their pixels, made at its first use. Null: it cannot be made.
+const plume::RenderPipeline *EdgesFormLocked(VideoState &s, Cmaa2::EdgesForm &f, const uint8_t *bytes, size_t size, const char *shader, const char *name) {
+  if (!f.pass && !f.cannot) {
+    f.cs = CreateHostShader(s.device.get(), HostShaderBlob{nullptr, 0, nullptr, 0, bytes, size}, shader);
+    if (f.cs)
+      f.pass = s.device->createComputePipeline(plume::RenderComputePipelineDesc(s.stream_convert_layout.get(), f.cs.get(), 8, 4, 1));
+    if (!f.pass || !plume::Deko3DPipelineValid(f.pass.get())) {
+      f.cannot = true, f.pass.reset();
+      RGPU_WARN("[renut] CMAA2: {} could not be made: the form before it finds the edges", shader);
+      return nullptr;
     }
-    m.shared_pass->setName("renut CMAA2 edges, shared reads");
+    f.pass->setName(name);
   }
-  return m.shared_pass.get();
+  return f.pass.get();
+}
+// Port 2337, else port 2068, else the first form (compute_pass[0]). Not 2337 for a 10-bit picture: a gather from one gives other last bits than a read
+// (a PC's GPU: up to 1/65536 off, 2 of 900,000 words of edges another), so it would not be the same picture.
+const plume::RenderPipeline *EdgesLocked(VideoState &s, RenderFormat source) {
+  Cmaa2 &m = g_cmaa2;
+  const plume::RenderPipeline *pass = nullptr;
+  if (REXCVAR_GET(renut_cmaa2_edges_shared) && banjo::renut_gpu::g_ab_off_plain != 1365) {
+    if (REXCVAR_GET(renut_cmaa2_edges_gathered) && banjo::renut_gpu::g_ab_off_plain != 2337 && source != RenderFormat::R10G10B10A2_UNORM)
+      pass = EdgesFormLocked(s, m.gathered, g_cmaa2_edges_gathered_cs_deko3d, sizeof(g_cmaa2_edges_gathered_cs_deko3d), "cmaa2_edges_gathered_cs", "renut CMAA2 edges, gathered");
+    if (!pass)
+      pass = EdgesFormLocked(s, m.shared, g_cmaa2_edges_shared_cs_deko3d, sizeof(g_cmaa2_edges_shared_cs_deko3d), "cmaa2_edges_shared_cs", "renut CMAA2 edges, shared reads");
+  }
+  return pass ? pass : m.compute_pass[0].get();
 }
 
 bool TexturesLocked(VideoState &s, const cmaa2::Sizes &sizes) {
@@ -568,7 +585,7 @@ Cmaa2Result Cmaa2RunLocked(HostSurface *surface) {
       return Cmaa2Result::kCannot;
   }
   const bool ready = points && REXCVAR_GET(renut_cmaa2_corner_colours) && banjo::renut_gpu::g_ab_off_plain != 1364 && ReadyLocked(s, surface->format);  // port 2067
-  const plume::RenderPipeline *const edges_pass = points ? EdgesLocked(s) : nullptr;
+  const plume::RenderPipeline *const edges_pass = points ? EdgesLocked(s, surface->format) : nullptr;
   plume::RenderFramebuffer *const target = surface_slot != kInvalidDescriptor ? TargetLocked(s, surface) : nullptr;
   if (!target)
     return Cmaa2Result::kCannot;

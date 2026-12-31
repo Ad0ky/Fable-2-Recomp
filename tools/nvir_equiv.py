@@ -154,7 +154,7 @@ def parse_ins(body):
         return ins
     if ins.op in ('prebreak', 'precont'):
         return ins
-    if ins.op in ('discard', 'exit', 'join', 'joinat', 'quadon', 'quadpop', 'nop'):
+    if ins.op in ('discard', 'exit', 'join', 'joinat', 'quadon', 'quadpop', 'nop', 'membar', 'bar'):
         return ins
     if ins.op in ('preret', 'ret', 'call', 'precall'):
         raise RuntimeError('a loop or call (' + ins.op + '): not supported')
@@ -368,6 +368,8 @@ def icmp(cc, a, b, signed):
 # run
 
 class Run:
+    rounds = 8  # of a loop; a lane that goes round more often is left out
+
     def __init__(self, prog, inputs):
         self.prog, self.inp = prog, inputs
         self.n = inputs.lanes
@@ -444,6 +446,9 @@ class Run:
             old = np.zeros(self.n, val.dtype)
         self.reg[name] = np.where(mask, val, old)
 
+    def barrier(self):
+        pass  # (every lane is at the same instruction here; aa_fast_forms_test.py's groups share memory)
+
     def exec_bb(self, b, mask, via):
         bb = self.prog['bbs'][b]
         taken = {}
@@ -453,7 +458,10 @@ class Run:
                 p = self.reg.get(ins.pred, np.zeros(self.n, bool))
                 m = m & (~p if ins.pneg else p)
             op = ins.op
-            if op in ('join', 'joinat', 'nop', 'quadon', 'quadpop', 'prebreak', 'precont'):
+            if op in ('join', 'joinat', 'nop', 'quadon', 'quadpop', 'prebreak', 'precont', 'membar'):
+                continue
+            if op == 'bar':  # port 2337: a compute group's threads meet
+                self.barrier()
                 continue
             if op in ('bra', 'break', 'cont'):
                 if ins.pred is None:
@@ -851,9 +859,9 @@ class Run:
             rest, taken = self.exec_bb(b, mask, via)
             succ = bbs[b]['succ']
             for t, v in taken.items():
-                if pos[t] <= pos[b] and v.any():  # round a loop: at most 8 times
+                if pos[t] <= pos[b] and v.any():  # round a loop: at most 'rounds' times
                     trips[t] = trips.get(t, np.zeros(self.n, np.int32)) + v
-                    over = v & (trips[t] > 8)
+                    over = v & (trips[t] > self.rounds)
                     self.alive &= ~over
                     v = v & ~over
                 incoming[t][b] = incoming[t].get(b, np.zeros(self.n, bool)) | v

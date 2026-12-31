@@ -47,8 +47,10 @@ bool HoldPresentAtQueue();
 // The holds so far, their time and the images already late at the present (for the report).
 std::string CadenceReport();
 
-// The renderer presented the image of the guest's 'swap'-th Swap (after Video::Present).
+// The renderer presented the image of the guest's 'swap'-th Swap: called after its fence is counted (Video::PresentCount), by the thread
+// that made the present. Port 2366: that is the command stage's thread for a present in its stream (NotesAtTheQueue).
 void NotePresented(uint64_t swap);
+bool NotesAtTheQueue();
 
 // sa2-nx (2026-10-28, sa2_renut_queue_drain; ketsui-nx's ketsui_renut_queue_drain, passed on by futari-nx): with two
 // swapchain images (pacman_renut_double_buffer) a frame's present waits for the image the display still shows, which it

@@ -101,8 +101,17 @@ echo "==== DKSH cache (generic variants) ===="
 # pipeline's variants too, so the console does not compile them while playing (it drew with generic pipelines until
 # then); the console's own cache (out/console/deko3d_shaders.bin) merged in, its entries kept.
 extra=()
-[ -f out/console/pipeline_list.bin ] && extra+=(--list out/console/pipeline_list.bin)
-[ -f out/console/deko3d_shaders.bin ] && extra+=(--merge out/console/deko3d_shaders.bin)
+# fable2-nx (2026-12-31): --raw-inputs, the same list: its vertex layouts give the raw input constants (1430-1479, pgr3_gpu_raw_vertex_inputs).
+# Without them no variant of the 23 vertex shaders that read raw vertex data was one the game asks for: of the 67 variants the console compiled
+# in a run of 20 minutes the cache of its own list had 12, with them 62. The console's deko3d logs (out/console/*deko3d*.log) name the rest (the
+# point sprites', constant 1600).
+for list in out/console/pipeline_list*.bin; do
+    case "$list" in *_v7_*) continue;; esac  # (a list from before version 9)
+    extra+=(--list "$list" --raw-inputs "$list")
+done
+for log in out/console/*deko3d*.log; do extra+=(--runtime-log "$log"); done
+# fable2-nx (2026-12-31): CACHE_MERGE=0: none of the old cache, after a sync that changed the shaders' text (its entries fit nothing then).
+[ "${CACHE_MERGE:-1}" != 0 ] && [ -f out/console/deko3d_shaders.bin ] && extra+=(--merge out/console/deko3d_shaders.bin)
 echo "variant cache: ${extra[*]:-generic variants only}"
 python3 tools/deko3d_variant_cache.py --generic --glsl "$deko/glsl_opt" --out "$switch_out/deko3d_shaders.bin" \
     --jobs "$JOBS" "${extra[@]}"

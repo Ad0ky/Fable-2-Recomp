@@ -34,7 +34,7 @@ class Wiring(unittest.TestCase):
         self.assertIn('s.hold = !s.hold_at_queue && banjo::display_sync::HoldsPresents();', t)
         self.assertIn('bool HoldsPresents() { return REXCVAR_GET(street12_present_two_refreshes); }',
                       read('app', 'src', 'renut_engine', 'display_sync.cpp'))
-        a = t.index('hold_at_queue] = g_swap_switches;')
+        a = t.index('hold_at_queue, shown] = g_swap_switches;')
         blk = t[a:a + 1700]
         self.assertIn('if (hold)\n      banjo::display_sync::HoldPresentForCadence(swap_ordinal);', blk)
         self.assertIn('Video::Present(image.texture ? &image : nullptr, hold_at_queue ? swap_ordinal : 0);', blk)
@@ -50,7 +50,7 @@ class Wiring(unittest.TestCase):
         self.assertIn('if (args.swap) {', t[b - 200:b])  # (port 1696)
         self.assertLess(b, t.index('if (!args.swap_chain->present(args.image_index, waits, 1))'))
         # the stage's arguments carry it; the overlay-only present passes none
-        self.assertIn('s.fences[submitted].get(), swap};', t)
+        self.assertIn('s.fences[submitted].get(), swap, g_shown_swap};', t)  # port 2366: and whose image it is
         self.assertIn('PresentLocked(s, image.texture ? &image : nullptr, 0, true);', t)  # port 1117: a repaint, not held
         self.assertIn('uint64_t swap;                     // port 957', t)
         v = read(*GPU, 'backend', 'video.h')

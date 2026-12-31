@@ -2,6 +2,7 @@
 //  - a forwarder's id (05..., 0x00..., any outside 01...) is its own target; a retail or system id (01...) and 0 are not;
 //  - only the exact setting "auto" is the automatic one.
 //  - port 2075: an installed title, and the heap taken without a loader.
+//  - port 2510: when a handle of our own is made, and where data aborts reach the program.
 //
 // Build: clang++ -std=c++20 -O2 -static -I sdk/include tools/tests/forwarder_rule_test.cpp -o frt && ./frt
 #include "rex/switch_forwarder_rule.h"
@@ -46,6 +47,13 @@ int main() {
   Check(as_before, "no title: the heap as it was");
   Check(blocks, "a title: whole 2 MB blocks, never less than asked nor more than before");
   Check(room, "a title: 162 MB stay free");
+  Check(NeedsSelfHandle(false, 0xE401) && !NeedsSelfHandle(true, 0xE401) && !NeedsSelfHandle(false, 0) &&
+            !NeedsSelfHandle(false, 0xD401) && !NeedsSelfHandle(false, 0xFFFFFFFF),
+        "a handle of our own: only without a loader, and only when the pseudo-handle was refused");
+  bool faults = true;
+  for (int i = 0; i < 16; ++i)
+    faults &= FaultsReachTheProgram(i & 1, i & 2, i & 4, i & 8) == ((i & 1) || (i & 14) == 14);
+  Check(faults, "data aborts: with a loader, or a title on a real kernel with its handle");
   if (failures == 0) std::printf("forwarder_rule_test: ok\n");
   return failures ? 1 : 0;
 }

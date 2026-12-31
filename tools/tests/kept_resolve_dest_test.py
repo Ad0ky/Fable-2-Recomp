@@ -137,6 +137,7 @@ static void ReportDeviceLost(void *) {}
 static void TransitionTextureLocked(HostTexture *, plume::RenderTextureLayout) {}
 static void BumpTextureBindings(HostTexture &) {}
 static void BumpTexturePage(u32) {}
+static void NoteTextureMemoryLocked(const u32 (&)[6]) {}  // port 2557 (freed_memory_rule_test.cpp)
 static void DepthHandOverForgetLocked(HostTexture &t) { t.handed_from = nullptr; t.held_current = false; }
 static bool ConvertibleResolveFormat(plume::RenderFormat) { return true; }
 static bool SasrtCarryResolveContentLocked(HostTexture *, HostTexture *) { return true; }

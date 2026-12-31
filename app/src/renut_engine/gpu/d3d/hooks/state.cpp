@@ -46,6 +46,9 @@
 #include <rex/cvar.h>
 #include "renut_engine/gpu/d3d/gpu_constants_rule.h"  // port 2022 (tested)
 #include "renut_engine/gpu/occlusion_count_rule.h"  // port 550 (tested)
+#include "renut_engine/gpu/occlusion_box_history.h"  // port 2474 (tested)
+#include "renut_engine/gpu/render/draw.h"            // port 2474: GuestRangeReadable
+#include "renut_engine/gpu/render/vertex_format.h"   // port 2474
 
 // katamari-nx (2026-11-24, the collection screen's columns 2 and 4): the game's viewport and scissor calls as given,
 // and what the device holds after each, for a short window.
@@ -568,6 +571,27 @@ REXCVAR_DEFINE_INT32(renut_occlusion_wait_us, 0, "Renut",
                      "visible. 0: never wait. Off by default: timing, per game")
     .range(0, 100000)
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// Port 2474 (remember-me-nx, mcmxi, 2026-12-17, its rm_occlusion_history, after masseffect-nx's query mode 3 and lp3-nx's boxes; reworked): a
+// count not in yet, answered from what the same box was last seen to be. The renderer is a frame or two behind the game, so in a heavy view most
+// answers come late and read visible: nothing is culled just where it matters. Unreal hands its query objects round (renut_occlusion_last_known
+// cannot help there); the box it draws in the query stays the same (gpu/occlusion_box_history.h). Remember Me, by its author, in Ryujinx: 99,450
+// of 99,587 such answers right, about a quarter fewer draws together with the counts that are in time. Off by default: what comes into sight is
+// drawn a frame or two late, and it needs a port's D3DQuery_Issue hook.
+REXCVAR_DEFINE_INT32(renut_occlusion_box_history, 0, "Renut",
+                     "renut_occlusion_real: a query whose count is not in yet reads hidden when the same box (told by its place and size, not by "
+                     "the query object) had no sample in the last N frames it was asked in (Unreal Engine 3; remember-me-nx: 2). 0: it reads "
+                     "visible. Off by default: a thing that comes into sight can be missing for a frame or two")
+    .range(0, 60)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_INT32(renut_occlusion_box_max_age, 16, "Renut",
+                     "renut_occlusion_box_history: a box's result older than this many frames is not used")
+    .range(1, 600)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_INT32(renut_occlusion_box_camera, 5, "Renut",
+                     "renut_occlusion_box_history: the vertex shader constant that is added to the boxes' places, so that a moving camera does not "
+                     "make every box a new one (Unreal Engine 3's PreViewTranslation: 5). -1: they are the world's own places")
+    .range(-1, 255)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 namespace {
 constexpr u32 kOcclusionPairs = 4096;  // ~100 queries a frame: a pair is handed out again ~40 frames later
@@ -588,6 +612,7 @@ struct OcclusionPair {
   u32 older_count = 0;
   uint64_t begun_ns = 0;  // pgr3-nx: when the newest pair's BEGIN was issued (steady clock), for OcclusionLatest
   u32 serial = 0;  // port 1089: this BEGIN's number
+  uint64_t box = 0;  // port 2474: the key of the boxes drawn in it (0: none kept)
 };
 std::unordered_map<u32, OcclusionPair> g_occlusion_queries;  // by query object; g_occlusion_mutex
 u32 g_occlusion_next = 0;
@@ -636,6 +661,209 @@ void OcclusionReportLocked(u32 index) {
 }
 }  // namespace
 
+// Port 2474: the open query's boxes. The thread that issues it draws them; the word names its device to the draws' hooks, which else read
+// nothing of this (d3d/hooks/draw.cpp; the short ways of a plain draw are shut meanwhile: PlainDrawsWhileRecording).
+std::atomic<u32> g_occlusion_boxes_device{0};
+bool OcclusionPairCount(const volatile uint64_t *words, u32 pair, u32 &samples, bool &in);  // (below)
+namespace {
+struct OpenOcclusionBoxes {
+  u32 query = 0, device = 0;
+  OcclusionBoxKey key;
+  float camera[3] = {};
+  // A Begin*Vertices draw's vertices, which the game writes after the call and which stay until the next.
+  const u8 *later = nullptr;
+  u32 later_count = 0, later_stride = 0;
+  void TakeLater() {
+    if (later)
+      key.AddVertices(later, later_count, later_stride, camera);
+    later = nullptr;
+  }
+};
+thread_local OpenOcclusionBoxes t_occlusion_boxes;
+struct OcclusionBoxes {
+  std::mutex mutex;  // (taken before g_occlusion_mutex, never behind it)
+  OcclusionBoxHistory history;
+  OcclusionBoxesWaiting waiting;
+  u32 folded_frame = 0;
+  uint64_t hidden = 0, right = 0, wrong = 0;  // answers from the history; what the GPU said of them later
+  u32 guessed[kOcclusionPairs] = {};          // the serial + 1 of the pair's BEGIN that was answered so
+};
+OcclusionBoxes *BoxesKept() {
+  static OcclusionBoxes *const kept =
+      REXCVAR_GET(renut_occlusion_box_history) > 0 && RealOcclusionOn() ? new OcclusionBoxes : nullptr;
+  return kept;
+}
+u32 OcclusionBoxAge() {
+  static const u32 age = u32(REXCVAR_GET(renut_occlusion_box_max_age));
+  return age;
+}
+u32 SwapsOf(u32 device_va) {
+  const native::Device d = native::ReadDevice(device_va);
+  return d ? d.W(d3d::kDeviceOffsetSwapCount) : 0;
+}
+
+// The boxes of a draw without indices as Unreal's later versions make them (lp3-nx's find): 36 vertices each of one cube, placed by the
+// vertex shader with POSITION1 (the middle) and POSITION2 (the size) of vertex number 'box'. Whatever is not so has no key.
+void AddStreamBoxes(OpenOcclusionBoxes &open, const native::Device &d, const DrawCall &call) {
+  constexpr u32 kVertices = 36, kMostBoxes = 32;
+  const u32 boxes = call.count / kVertices, first = call.start_vertex / kVertices;
+  if (call.indexed || call.tessellation || call.count % kVertices || call.start_vertex % kVertices || !boxes || boxes > kMostBoxes)
+    return open.key.Spoil();
+  // The device's own declaration, or the one the shader was bound with, and then its strides.
+  u32 strides[d3d::kMaxStreams] = {};
+  const u32 declaration_va = d.W(d3d::kDeviceOffsetVertexDeclaration);
+  const VertexDeclarationRecord *const declaration =
+      declaration_va ? FindRecord<VertexDeclarationRecord>(declaration_va, RecordKind::VertexDeclaration)
+                     : BindingDeclaration(LastBindingOf(d.W(d3d::kDeviceOffsetVertexShader)), strides);
+  if (!declaration)
+    return open.key.Spoil();
+  const GuestVertexElement *middle = nullptr, *size = nullptr;
+  for (const GuestVertexElement &e : declaration->elements) {
+    if (e.Usage != 0)  // D3DDECLUSAGE_POSITION
+      continue;
+    if (e.UsageIndex == 1 && !middle)
+      middle = &e;
+    else if (e.UsageIndex == 2 && !size)
+      size = &e;
+  }
+  const u8 *at[2] = {};
+  u32 step[2] = {}, endian[2] = {};
+  for (u32 k = 0; k < 2; ++k) {
+    const GuestVertexElement *const e = k ? size : middle;
+    if (!e)
+      return open.key.Spoil();
+    const DeclType type = DeclType::Decode(BoundDeclType(u32(e->Type)));
+    const u32 stream = u32(e->Stream);
+    // Three or four floats, x, y, z in their order.
+    if ((type.format != 57 && type.format != 38) || type.swizzle[0] != 0 || type.swizzle[1] != 1 || type.swizzle[2] != 2 || stream >= d3d::kMaxStreams)
+      return open.key.Spoil();
+    const u32 fetch = native::off::VertexFetch + 8 * d3d::StreamFetchIndex(stream);
+    const u32 base = d.W(fetch) & ~3u, words = d.W(fetch + 4), bytes = words & 0x3FFFFFCu;
+    step[k] = strides[stream] ? strides[stream] : u32(d.B(native::off::StreamStrides + stream)) * 4;
+    endian[k] = words & 3;
+    uint64_t begin = 0, end = 0;
+    if (!OcclusionBoxPlace(base, bytes, step[k], u32(e->Offset), first, begin) ||
+        !OcclusionBoxPlace(base, bytes, step[k], u32(e->Offset), first + boxes - 1, end))
+      return open.key.Spoil();
+    // Through the buffer's own address, where the game wrote it, as GetStreamSource (render/draw.cpp).
+    const u8 *data = GuestPhysicalPtr<const u8>(base & 0x1FFFFFFFu);
+    const auto *const vb = GuestPtr<const d3d::VertexBuffer>(d.W(native::off::StreamSources + 4 * stream));
+    if (vb && GuestRangeReadable(reinterpret_cast<const u8 *>(vb), sizeof(d3d::VertexBuffer))) {
+      const u32 cpu = u32(vb->Format.dword[0]) & ~3u, gpu = d3d::CpuToGpuAddress(cpu);
+      if (cpu >= 0x20000000u && base >= gpu && base - gpu < (u32(vb->Format.dword[1]) & 0x3FFFFFCu) &&
+          uint64_t(cpu) + (base - gpu) + end + 12 <= 0x100000000ull)
+        data = GuestPtr<const u8>(cpu + (base - gpu));
+    }
+    if (!data || !GuestRangeReadable(data + begin, size_t(end - begin) + 12))
+      return open.key.Spoil();
+    at[k] = data + begin;
+  }
+  for (u32 i = 0; i < boxes; ++i) {
+    float m[3], s[3];
+    if (!OcclusionBoxFloats(at[0] + size_t(i) * step[0], endian[0], m) || !OcclusionBoxFloats(at[1] + size_t(i) * step[1], endian[1], s))
+      return open.key.Spoil();
+    open.key.AddBox(m, s, open.camera);
+  }
+}
+
+// The counts that have come in since, into the boxes' history; under kept.mutex.
+void FoldOcclusionBoxes(OcclusionBoxes &kept, const volatile uint64_t *words) {
+  static const bool memo_on = REXCVAR_GET(renut_occlusion_memo);
+  u32 next;
+  {
+    std::lock_guard lock(g_occlusion_mutex);
+    next = g_occlusion_next;
+  }
+  using Query = OcclusionBoxesWaiting::Query;
+  kept.waiting.TakeReady(
+      [&](const Query &q, u32 &samples) {
+        if (memo_on && OcclusionMemoOf(g_occlusion_memo[q.pair].load(std::memory_order_relaxed), q.serial, samples))
+          return true;
+        bool in = false;
+        if (OcclusionPairCount(words, q.pair, samples, in))
+          return true;
+        samples = 1;  // (in, but the counter went back: seen)
+        return in;
+      },
+      // Its pair is handed out again soon, or a list without its reports was dropped: do not hold up the rest.
+      [&](const Query &q) { return next - q.serial >= kOcclusionPairs / 2; },
+      [&](const Query &q, u32 samples) {
+        kept.history.Fold(q.key, q.frame, samples, OcclusionBoxAge());
+        if (kept.guessed[q.pair] == q.serial + 1)
+          ++(samples ? kept.wrong : kept.right);
+      });
+}
+
+// BEGIN and END of 'query': after the pair is made, before its END report is queued.
+void OpenOcclusionBoxesOf(OcclusionBoxes &kept, u32 query, u32 device_va, const volatile uint64_t *words) {
+  const native::Device d = native::ReadDevice(device_va);
+  OpenOcclusionBoxes &open = t_occlusion_boxes;
+  open = {};
+  if (!d)
+    return;
+  open.query = query, open.device = device_va;
+  g_occlusion_boxes_device.store(device_va, std::memory_order_relaxed);
+  PlainDrawsWhileRecording(device_va, true);
+  const u32 frame = SwapsOf(device_va);
+  std::lock_guard lock(kept.mutex);
+  if (kept.folded_frame != frame) {
+    kept.folded_frame = frame;
+    FoldOcclusionBoxes(kept, words);
+  }
+}
+uint64_t CloseOcclusionBoxesOf(u32 query, u32 device_va) {
+  OpenOcclusionBoxes &open = t_occlusion_boxes;
+  // (another thread's query opened meanwhile, or another query of this one: its draws were not all noted)
+  const bool whole = open.device == device_va && open.query == query && OcclusionBoxesOpen(device_va);
+  if (open.device == device_va && OcclusionBoxesOpen(device_va))
+    g_occlusion_boxes_device.store(0, std::memory_order_relaxed);
+  if (open.device)
+    PlainDrawsWhileRecording(open.device, false);
+  if (whole)
+    open.TakeLater();
+  const uint64_t key = whole ? open.key.Value() : 0;
+  open.device = open.query = 0;
+  return key;
+}
+
+// Whether a query whose count is not in reads hidden.
+bool HiddenByOcclusionBox(OcclusionBoxes &kept, const OcclusionPair &q, const volatile uint64_t *words, u32 device_va) {
+  static const u32 after = u32(REXCVAR_GET(renut_occlusion_box_history));
+  if (!q.box)
+    return false;
+  std::lock_guard lock(kept.mutex);
+  FoldOcclusionBoxes(kept, words);
+  if (!kept.history.Hidden(q.box, SwapsOf(device_va), after, OcclusionBoxAge()))
+    return false;
+  if (kept.guessed[q.pair] != q.serial + 1) {
+    kept.guessed[q.pair] = q.serial + 1;
+    ++kept.hidden;
+  }
+  return true;
+}
+}  // namespace
+
+void NoteOcclusionDraw(u32 device_va, const DrawCall &call, bool written_later) {
+  OpenOcclusionBoxes &open = t_occlusion_boxes;
+  const native::Device d = native::ReadDevice(device_va);
+  if (open.device != device_va || !d)
+    return;
+  open.TakeLater();
+  static const int32_t camera = REXCVAR_GET(renut_occlusion_box_camera);
+  if (camera >= 0) {
+    const u8 *const at = d.bytes + offsetof(d3d::Device, m_Constants) + offsetof(d3d::Constants, VertexShaderF) + size_t(camera) * 16;
+    if (!OcclusionBoxFloats(at, 2, open.camera))
+      return open.key.Spoil();
+  }
+  if (!call.up_vertices)
+    return AddStreamBoxes(open, d, call);
+  if (written_later) {
+    open.later = call.up_vertices, open.later_count = call.up_vertex_count, open.later_stride = call.up_stride;
+    return;
+  }
+  open.key.AddVertices(call.up_vertices, call.up_vertex_count, call.up_stride, open.camera);
+}
+
 // D3DQuery_Issue(query, flags), on the game's thread, after the game's own: BEGIN (flags bit 2) hands the query a pair
 // and queues its first report, END (bit 1) its second; the draws between went into the stream in between (the deferred
 // Begin*Vertices ones are flushed first).
@@ -665,6 +893,10 @@ void NoteOcclusionIssue(u32 query, u32 flags) {
     return;
   }
   FlushDeferredVertices(device_va);
+  // Port 2474: the boxes drawn since the BEGIN (their vertices stay in the scratch memory until the next Begin*Vertices).
+  OcclusionBoxes *const boxes = BoxesKept();
+  const uint64_t box = boxes && !(flags & 2) ? CloseOcclusionBoxesOf(query, device_va) : 0;
+  OcclusionBoxesWaiting::Query waits;
   u32 index;
   {
     std::lock_guard lock(g_occlusion_mutex);
@@ -694,8 +926,17 @@ void NoteOcclusionIssue(u32 query, u32 flags) {
       if (it == g_occlusion_queries.end() || it->second.ended)
         return;
       it->second.ended = true;
+      it->second.box = box;
+      waits = {box, it->second.pair, it->second.serial, 0};
       index = it->second.pair * 2 + 1;
     }
+  }
+  if (boxes && (flags & 2)) {  // port 2474
+    OpenOcclusionBoxesOf(*boxes, query, device_va, words);
+  } else if (boxes && box) {
+    waits.frame = SwapsOf(device_va);
+    std::lock_guard lock(boxes->mutex);
+    boxes->waiting.Put(waits);
   }
   const bool begin = (flags & 2) != 0;
   render_thread::Queue([index, begin] {
@@ -939,16 +1180,24 @@ u32 OcclusionSamples(u32 query, u32 fallback) {
       g_occlusion_counts[samples ? 0 : 1].fetch_add(1, std::memory_order_relaxed);
     } else {
       g_occlusion_counts[2].fetch_add(1, std::memory_order_relaxed);
+      if (OcclusionBoxes *const boxes = BoxesKept(); boxes && HiddenByOcclusionBox(*boxes, q, words, QueryBe(GuestPtr<const u8>(query))))
+        in = true, samples = 0;  // port 2474
       for (u32 i = 0; last_known && !in && i < q.older_count; ++i)  // port 1090: the newest that is in
         OcclusionPairCount(words, q.older[i], samples, in);
     }
   }
   static std::atomic<uint32_t> calls{0};
-  if ((calls.fetch_add(1, std::memory_order_relaxed) + 1) % 5000 == 0)
+  if ((calls.fetch_add(1, std::memory_order_relaxed) + 1) % 5000 == 0) {
     RGPU_INFO("[renut] occlusion queries (renut_occlusion_real), so far: {} answered with the GPU's count ({} of them 0 "
               "samples: culled), {} not in yet (visible), {} without a pair (visible)",
               g_occlusion_counts[0].load() + g_occlusion_counts[1].load(), g_occlusion_counts[1].load(),
               g_occlusion_counts[2].load(), g_occlusion_counts[3].load());
+    if (OcclusionBoxes *const boxes = BoxesKept()) {  // port 2474
+      std::lock_guard lock(boxes->mutex);
+      RGPU_INFO("[renut] renut_occlusion_box_history: {} of those not in yet read hidden; the GPU's counts since: {} right, {} wrong", boxes->hidden,
+                boxes->right, boxes->wrong);
+    }
+  }
   return samples;
 }
 
@@ -1073,7 +1322,8 @@ REXCVAR_DEFINE_INT32(renut_occlusion_query_batches, 1, "Renut",
 // function, as before. One line in the hook list: RENUT_GPU_LOAD_SHADER_CONSTANTS_HOOK(sub_8260C7D0); (NieR's address;
 // the base registers none: Katamari does not call it).
 REXCVAR_DEFINE_BOOL(renut_gpu_load_shader_constants, true, "Renut",
-                    "A port's D3DDevice_GpuLoadShaderConstantF4Pointer (RENUT_GPU_LOAD_SHADER_CONSTANTS_HOOK) copies "
+                    "A port's D3DDevice_GpuLoadShaderConstantF4Pointer (RENUT_GPU_LOAD_SHADER_CONSTANTS_HOOK) or "
+                    "D3DDevice_GpuLoadShaderConstantF4 (RENUT_GPU_LOAD_SHADER_CONSTANTS_ADDRESS_HOOK, port 2478) copies "
                     "the constants into the device as SetShaderConstantF does (nier-nx). false: the game's own "
                     "function, whose ring packet Renut does not read")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
@@ -1083,26 +1333,56 @@ bool GpuLoadShaderConstantsOn() {
   const bool on = ::rex::LatchedFlag(on_slot, [] { return bool(REXCVAR_GET(renut_gpu_load_shader_constants)); });
   return on;
 }
-void GpuLoadShaderConstantF4Pointer(u32 device_va, u32 pixel, u32 start, u32 count, u32 buffer_va, u32 offset) {
+// 'count' constants at 'data_va' into the device's registers from 'start', marked as SetShaderConstantF marks them. False: none.
+static bool LoadShaderConstants(u32 device_va, u32 pixel, u32 start, u32 count, u32 data_va) {
   auto *device = GuestPtr<d3d::Device>(device_va);
-  const auto *buffer = GuestPtr<const be_u32>(buffer_va);
-  if (!device || !buffer || !count || start >= 256)
-    return;
-  count = std::min(count, 256u - start);
-  const u32 data_va = u32(buffer[6]) + offset * 16;
   const auto *data = GuestPtr<const u8>(data_va);
-  if (!data)
-    return;
+  count = d3d::GpuConstantsThatFit(start, count);
+  if (!device || !data || !count)
+    return false;
   auto *registers = pixel ? device->m_Constants.PixelShaderF : device->m_Constants.VertexShaderF;
   std::memcpy(registers[start], data, size_t(count) * 16);
   const uint64_t mask = d3d::FloatConstantGroups(start, count);
   device->m_Pending[pixel ? 1 : 0] = uint64_t(device->m_Pending[pixel ? 1 : 0]) | mask;
+  return true;
+}
+void GpuLoadShaderConstantF4Pointer(u32 device_va, u32 pixel, u32 start, u32 count, u32 buffer_va, u32 offset) {
+  const auto *buffer = GuestPtr<const be_u32>(buffer_va);
+  const u32 data_va = buffer ? u32(buffer[6]) + offset * 16 : 0;
+  if (!buffer || !LoadShaderConstants(device_va, pixel, start, count, data_va))
+    return;
   static uint32_t logged = 0;
   if (logged++ < 4)
     RGPU_INFO("[renut] GpuLoadShaderConstantF4Pointer: {} constants {}-{} from {:08X} (renut_gpu_load_shader_constants)",
               pixel ? "pixel" : "vertex", start, start + count - 1, data_va);
 }
+// Port 2478 (saintsrow-nx, youlaX, 2026-12-20): the same by address, D3DDevice_GpuLoadShaderConstantF4(device, pixel, start, data,
+// count): "skinning bones loaded by the GPU from memory". Every skinned character of Saints Row (192 registers from c52) drew
+// with the constants before: spikes across the screen. The registers are copied when the game asks; the 360's GPU reads the
+// memory a little later, when it comes to the packet. Data that is not there is left alone (the peer read it unasked).
+void GpuLoadShaderConstantF4(u32 device_va, u32 pixel, u32 start, u32 data_va, u32 count) {
+  const u32 fit = d3d::GpuConstantsThatFit(start, count);
+  const auto *data = GuestPtr<const u8>(data_va);
+  const bool loaded = data && fit && GuestRangeReadable(data, size_t(fit) * 16) &&
+                      LoadShaderConstants(device_va, pixel, start, fit, data_va);
+  static std::atomic<uint32_t> logged{0};
+  if (logged.load(std::memory_order_relaxed) < 4 && logged.fetch_add(1, std::memory_order_relaxed) < 4)
+    RGPU_INFO("[renut] GpuLoadShaderConstantF4: {} {} constants from c{} at {:08X}{} (renut_gpu_load_shader_constants)", count,
+              pixel ? "pixel" : "vertex", start, data_va, loaded ? "" : ": NOT taken (no such registers or memory)");
+}
 }  // namespace renut::gpu::native
+// One line in the hook list, at the game's own address: RENUT_GPU_LOAD_SHADER_CONSTANTS_ADDRESS_HOOK(sub_825DAE10); (Saints Row's,
+// XDK 2.0.3215; the base registers none: Katamari does not call it).
+#define RENUT_GPU_LOAD_SHADER_CONSTANTS_ADDRESS_HOOK(subroutine)                                                   \
+  REX_IMPORT(__imp__##subroutine, renut_gpu_load_address_original_##subroutine, void(u32, u32, u32, u32, u32));    \
+  static void renut_gpu_load_address_##subroutine(u32 device, u32 pixel, u32 start, u32 data, u32 count) {         \
+    if (::renut::gpu::native::GpuLoadShaderConstantsOn()) {                                                         \
+      ::renut::gpu::native::GpuLoadShaderConstantF4(device, pixel, start, data, count);                             \
+      return;                                                                                                       \
+    }                                                                                                               \
+    renut_gpu_load_address_original_##subroutine(device, pixel, start, data, count);                                \
+  }                                                                                                                 \
+  BANJO_RENUT_HOOK(subroutine, renut_gpu_load_address_##subroutine)
 #define RENUT_GPU_LOAD_SHADER_CONSTANTS_HOOK(subroutine)                                                           \
   REX_IMPORT(__imp__##subroutine, renut_gpu_load_constants_original_##subroutine,                                 \
              void(u32, u32, u32, u32, u32, u32));                                                                \

@@ -50,6 +50,25 @@ void SmartNap(SmartNapState& state, std::atomic<uint32_t>& progress, std::atomic
 // switch_yield_backoff_exempt sleeps at its quick yield number `in_a_row` after all. 0: never.
 inline bool ExemptYieldSleeps(uint32_t in_a_row, uint32_t limit) { return limit != 0 && in_a_row > limit; }
 
+// Port 2550 (itsv1eds's watchdogs-nx, 2026-12-25; switch_yield_long_run_ms): a run of yields told by time, not by their number. A polling
+// loop that does some work between two looks (it tries to run a job, then asks again) takes longer than the 20 us within which
+// switch_yield_backoff counts yields as one run, so it never looked like polling; and Horizon's yield passes a core on to threads of the
+// same priority alone. With what it waits for on a thread of lower priority on its core, neither ever gets on. So: yields no more than
+// `gap` apart are one run, and a run longer than `longer` sleeps once in every `every`. The caller keeps `state` per thread, sleeps when
+// told to and then calls Slept with the time after any sleep. All in the caller's own ticks.
+struct LongYieldRun {
+  uint64_t from = 0;
+  uint64_t slept = 0;
+  void Slept(uint64_t now) { slept = now; }
+};
+inline bool LongYieldRunSleeps(LongYieldRun& state, uint64_t previous, uint64_t now, uint64_t gap, uint64_t longer, uint64_t every) {
+  if (now - previous > gap) {  // the first of a run (and a thread's first of all, with nothing before it)
+    state.from = state.slept = now;
+    return false;
+  }
+  return longer != 0 && now - state.from > longer && now - state.slept > every;
+}
+
 // Port 1006 (Enslaved-NX, BlackDes1, 2026-12-26; thread_self_close_min_age_ms): how long a thread that closes its own handle
 // waits first, so that it is at least min_age_ms old by then. 0: not at all; never more than min_age_ms, whatever the clock says.
 inline std::chrono::microseconds SelfCloseWait(std::chrono::microseconds age, uint32_t min_age_ms) {

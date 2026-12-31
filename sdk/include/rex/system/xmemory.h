@@ -77,6 +77,10 @@ inline T GuestPtr(u8* base, u32 guest_address) noexcept {
 
 class Memory;
 
+// Port 2557 (watchdogs-nx, BanhMi93P): 'hook' is called with each piece of physical memory the game has freed (its physical address
+// and size), on the thread that freed it, none of the heaps' locks held. One (the renderer's); null: none.
+void SetPhysicalFreeHook(void (*hook)(uint32_t physical_address, uint32_t size));
+
 // banjo-nx (2026-10-19, CPU proposal 1): the store cards (tools/store_cards.py). A byte per 4 KB guest page at the guest
 // address of its page number (the first MB of the guest window, which Memory::Initialize keeps for them): every guest
 // store outside the stack zeroes its page's card, and so do the host writers of guest memory (MarkStoreCards: the CRT
@@ -487,6 +491,9 @@ class PhysicalHeap : public BaseHeap {
     // callbacks.
     uint64_t notify_on_invalidation;
   };
+  // Port 2557: Release but for its hook; 'freed_size': the region's bytes.
+  bool ReleaseRegion(uint32_t base_address, uint32_t* out_region_size, uint32_t& freed_size);
+
   // Protected by global_critical_region. Flags for each 64 system pages,
   // interleaved as blocks, so bit scan can be used to quickly extract ranges.
   std::vector<SystemPageFlagsBlock> system_page_flags_;

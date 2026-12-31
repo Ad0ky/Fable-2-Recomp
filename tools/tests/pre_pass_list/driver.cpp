@@ -7,6 +7,21 @@
 #include <array>
 #include <random>
 #include "gpu.h"
+// banjo-nx (2026-12-30): fresh memory is full of one byte, of the environment's choice: what is read before it was written says the same in every run,
+// and another thing with another byte. (Memory as the system gives it made plain_draws_test.py fail once in some hundred runs.)
+static int FreshByte() { static const int byte = [] { const char *e = getenv("FRESH_BYTE"); return e ? atoi(e) : 0xA5; }(); return byte; }
+void *operator new(size_t n) { void *const p = malloc(n ? n : 1); if (!p) abort(); return memset(p, FreshByte(), n); }
+void *operator new(size_t n, std::align_val_t a) { void *const p = _aligned_malloc(n ? n : 1, size_t(a)); if (!p) abort(); return memset(p, FreshByte(), n); }
+void *operator new[](size_t n) { return operator new(n); }
+void *operator new[](size_t n, std::align_val_t a) { return operator new(n, a); }
+void operator delete(void *p) noexcept { free(p); }
+void operator delete[](void *p) noexcept { free(p); }
+void operator delete(void *p, size_t) noexcept { free(p); }
+void operator delete[](void *p, size_t) noexcept { free(p); }
+void operator delete(void *p, std::align_val_t) noexcept { _aligned_free(p); }
+void operator delete[](void *p, std::align_val_t) noexcept { _aligned_free(p); }
+void operator delete(void *p, size_t, std::align_val_t) noexcept { _aligned_free(p); }
+void operator delete[](void *p, size_t, std::align_val_t) noexcept { _aligned_free(p); }
 #include PLUME_COMMANDS
 namespace plume {
 static std::string g_said;
@@ -38,6 +53,7 @@ Deko3DQueryPool::Deko3DQueryPool(Deko3DDevice *d, uint32_t n) : device(d), resul
 Deko3DQueryPool::~Deko3DQueryPool() {}
 void Deko3DQueryPool::queryResults() {}
 bool Deko3DQueryPool::queryResults(uint32_t) { return true; }
+void Deko3DDevice::retire(const Deko3DImageAlloc &, DkMemBlock) {}  // (plume_deko3d_repeat.inl's check: no list here has it on)
 DkMemBlock Deko3DDevice::makeBlock(uint32_t size, uint32_t, const char *what, bool) { return reinterpret_cast<DkMemBlock>(gpu::Make(size, !strcmp(what, "pre-pass") ? 2 : !strncmp(what, "command memory", 14) ? 1 : 0)); }
 DkMemBlock Deko3DDevice::makeIsolatedBlock(uint32_t, uint32_t, const char *, const void **) { return nullptr; }
 void Deko3DDevice::destroyBlock(DkMemBlock) {}
@@ -48,6 +64,10 @@ bool Deko3DDevice::findBuffer(DkGpuAddr a, DkGpuAddr &base, uint32_t &size, cons
 void Deko3DDevice::noteSubmission(const DkFence *) {}
 void Deko3DDevice::checkGuards() {}
 void Deko3DDevice::collectRetired() {}
+#if __has_include("plume_deko3d_retire_rule.h")
+void Deko3DDevice::listBegins(uint64_t &) {}  // port 2449
+void Deko3DDevice::listGoes(uint64_t) {}
+#endif
 bool Deko3DTexelStepSize(uint32_t w, uint32_t h, uint32_t c, uint32_t hs, uint32_t out[2]) { out[0] = w * 3 + c; out[1] = h * 5 + hs; return true; }
 uint32_t Deko3DRcpTableBits(uint32_t n) { return n * 2654435761u; }
 #include PLUME_FACTS  // (plume_deko3d.cpp's givePrePassFacts, cut out of it)
@@ -65,6 +85,7 @@ static const char *const g_names[12] = {"vertex shader", "its constants", "raste
 static std::string Differs(const gpu::Drawn &a, const gpu::Drawn &b, int parts) { std::string s; for (int k = 0; k < parts; k++) if (a.part[k] != b.part[k]) s += std::string(" ") + g_names[k] + ";"; return s; }
 enum Mode { kOff, kOn, kCheck };
 static bool g_plain = false;  // (all three without it: the test itself is the same each time)
+static int g_plainDraws = -1;  // Deko3DOptions::plainDraws (banjo-nx, 2026-12-30): 0, 1, 2: every other frame; -1: with every second seed's pre-pass
 
 struct Item {  // a draw of the game's: the same in every frame but for its constants
     uint32_t pipeline, count, first, instances, seed, streams; int32_t base; bool indexed, moves, ownBias;
@@ -174,6 +195,7 @@ static void Frames(uint32_t seed, Mode mode, uint32_t frames, bool halves, Trace
     Deko3DOptions o; o.mergeBarriers = o.leanBarriers = o.depthCompression = o.depthResolve = o.stripRestart = o.bindlessTracked = o.trackedImageInvalidate = o.trackedTargetWait = o.trackedReadWait = o.sameTargetsKept = true;
     o.leanBarrierSkip = o.preciseDepthResolve = o.vsInputMask = o.srgbRegisterKept = o.blendWordsNeeded = o.dataOnlyInvalidate = o.sunkClears = o.ownWords = o.stateWords = true; o.settledDraws = uint8_t(made() % 2); o.cachedCommands = made() % 2; o.commandSpares = false;
     o.depthResolveLazy = made() % 2; if (g_plain) mode = kOff; o.prePass = o.prePassOn = mode != kOff; o.prePassCheck = mode == kCheck; const float least[] = {0.02f, 0.2f, 1.0f, 4.0f}; o.prePassLeast = least[made() % 4];
+    o.plainDraws = g_plainDraws < 0 ? seed / 2 % 2 && mode != kOff : g_plainDraws != 0;
     g_deko3dOptions = o; g_deko3dAblate = 0; g_deko3dTrace = false; Deko3DSetVertexBufferDedupe(true); Deko3DSetTextureSkip(true);
     static World *w; w = new World; w->Build(made, seed % 2);  // (kept: the marks' epochs run on)
 
@@ -204,6 +226,7 @@ static void Frames(uint32_t seed, Mode mode, uint32_t frames, bool halves, Trace
         Rng r(seed * 1000 + frame / 3 % 4);  // (a frame is much like the one before it, and now and then another)
         Rng motion(seed * 1000 + frame);
         if (halves) g_deko3dOptions.prePassOn = mode != kOff && frame / 6 % 2 == 0;
+        if (g_plainDraws == 2) g_deko3dOptions.plainDraws = frame % 2;
         bound = r() % w->fb.size(); begin(r);
         const uint32_t views = 1 + r() % 4;
         bool query = false; uint32_t queries = 0; std::vector<uint32_t> used;
@@ -248,7 +271,8 @@ static void Frames(uint32_t seed, Mode mode, uint32_t frames, bool halves, Trace
                 { Rng own(i.seed + (i.moves ? motion() % 3 : 0)); uint32_t v[128]; for (auto &x : v) x = own(); const uint32_t offset = 64 * (own() % 60), bytes = 64 * (1 + own() % 4);
                   push(r, w->floats[0], 4352, 0, v, 64); if (own() % 3 == 0) push(r, w->floats[0], 4352, offset, v + 16, bytes); if (own() % 2) push(r, w->floats[1], 4352, 0, v, 128); if (frame >= late && own() % 4 == 0) push(r, w->shared, 2048, 16 * (own() % 90), v + 32, 16 * (1 + own() % 5)); }
                 if (i.streams != 4) { RenderVertexBufferView s; RenderInputSlot is; s.buffer = RenderBufferReference(w->buf[i.streams].get(), 128 * (i.seed % 16)); s.size = 2048; is.index = i.streams % 3; is.stride = 16; cl->setVertexBuffers(i.streams % 3, &s, 1, &is); }
-                if (i.indexed) cl->drawIndexedInstanced(i.count, i.instances, i.first, i.base, 0); else cl->drawInstanced(i.count, i.instances, i.first, 0);
+                const uint32_t firstInstance = i.seed % 29 == 0 ? 2 : 0; const int32_t base = i.seed % 5 == 0 ? i.base * 70000 - 9 : i.base;
+                if (i.indexed) cl->drawIndexedInstanced(i.count, i.instances, i.first, base, firstInstance); else cl->drawInstanced(i.count, i.instances, i.first, firstInstance);
             }
         }
         if (query) Deko3DReportCounter(cl, w->pool.get(), queries * 2 + 1, DkCounter_SamplesPassed), queries++;
@@ -266,6 +290,12 @@ static void Frames(uint32_t seed, Mode mode, uint32_t frames, bool halves, Trace
 
 int main(int argc, char **argv) {
     const uint32_t first = argc > 1 ? atoi(argv[1]) : 1, last = argc > 2 ? atoi(argv[2]) : 20, frames = 36; g_plain = argc > 3;
+    if (argc > 6) {  // SEED SEED - PLAIN MODE FILE: one seed's words (plain_draws_test.py)
+        g_plain = false; g_plainDraws = atoi(argv[4]); gpu::kept = fopen(argv[6], "wb"); Trace t; Frames(first, Mode(atoi(argv[5])), 12, false, t); fclose(gpu::kept);
+        const Deko3DStats &s = GetDeko3DStats();
+        printf("%llu %llu %llu %llu %llu\n", (unsigned long long)t.drawn.size(), (unsigned long long)s.plainDraws, (unsigned long long)s.plainBases, (unsigned long long)s.plainInstanced, (unsigned long long)s.plainUnknown);
+        return 0;
+    }
     uint64_t draws = 0, joined = 0, shaded[2] = {}, checked = 0, refused = 0, looks = 0, closes = 0; int wrong = 0;
     for (uint32_t seed = first; seed <= last && wrong < 5; seed++) {
         Trace t[3]; for (int m = 0; m < 3; m++) Frames(seed, Mode(m), frames, seed % 3 == 0, t[m]);

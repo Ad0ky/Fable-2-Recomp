@@ -125,6 +125,35 @@ int main() {
       Expect(drawsDone == 0, "without turns none of the ten in a minute (what the port is for)");
   }
   Expect(plume::Deko3DDrawsRestNs(4000) == 1000 && plume::Deko3DDrawsRestNs(40'000'000'000ull) == 1'000'000'000ull, "the short rest");
+  // Port 2237: the share of a core. Compiles of all lengths for draws and urgent ones, always more to do: what the thread works is the
+  // share of the whole time, not more (the last rest runs out), and both kinds get their turns.
+  for (const int share : {1, 5, 20, 50, 79}) {
+    std::vector<Job *> queue{&urgent, &draw, &urgent, &draw};
+    uint64_t now = 0, rest = 0, drawsRest = 0, worked = 0;
+    bool drawsTurn = false;
+    int kinds_done[2] = {};
+    for (int k = 0; k < 400;) {
+      const Deko3DCompilePick p = Deko3DPickCompile(queue, true, false, drawsTurn, rest, drawsRest, now);
+      if (p.index == Deko3DCompilePick::None) {
+        now += p.restNs;
+        continue;
+      }
+      drawsTurn = p.tookTurn ? !p.draws : drawsTurn;
+      const uint64_t ns = 20'000'000ull + uint64_t(k * 7919 % 480) * 1'000'000ull;
+      now += ns, worked += ns;
+      drawsRest = now + plume::Deko3DDrawsRestNs(ns, share);
+      rest = std::min<uint64_t>(std::max(rest, now) + ns * uint64_t(100 - share) / uint64_t(share), now + 60'000'000'000ull);
+      ++kinds_done[p.draws];
+      ++k;
+    }
+    now = std::max(now, drawsRest);
+    const double took = 100.0 * double(worked) / double(now);
+    Expect(took <= share + 0.01 && took >= share - 0.01, "the compiles take the share of a core, no more and no less");
+    Expect(kinds_done[0] == 200 && kinds_done[1] == 200, "the share: both kinds in turn");
+  }
+  Expect(plume::Deko3DDrawsRestNs(1'000'000, 20) == 4'000'000 && plume::Deko3DDrawsRestNs(1'000'000, 0) == 99'000'000 &&
+             plume::Deko3DDrawsRestNs(40'000'000'000ull, 20) == 60'000'000'000ull && plume::Deko3DDrawsRestNs(4000, 80) == 1000,
+         "the share's rest");
   std::printf("compile_order_test: %s\n", bad ? "FAILED" : "OK");
   return bad ? 1 : 0;
 }

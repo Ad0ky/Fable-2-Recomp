@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Port 2210: render/view_cull.inl leaves no draw out while somebody counts them: an occlusion query, the tile twin, or TAA / FSR 3.1, which find the
-scene's camera by the draws of a frame. Counted() is compiled as it stands and asked in every state; both places that leave a draw out ask it first."""
+scene's camera by the draws of a frame. Counted() is compiled as it stands and asked in every state; both places that leave a draw out ask it first, and the
+place that leaves out some of a draw's triangles (2026-12-30, banjo_gpu7_index_ranges): the last two through AsRecorded()."""
 import os
 import re
 import subprocess
@@ -24,16 +25,19 @@ def body(text, head):
 
 
 def asks_first(text):
-    """In both functions Counted() comes before the first thing that can end in a draw left out."""
-    for head, out in (('bool Outside(', 'Pass &pass ='), ('bool LeftOutAsRecorded(', '++s.recorded_out')):
+    """In the three functions Counted() comes before the first thing that can end in a draw left out."""
+    asked, by_name = 'if (Counted())', 'if (const NotAsRecorded why = AsRecorded('
+    for head, ask, out in (('bool Outside(', asked, 'Pass &pass ='), ('NotAsRecorded AsRecorded(', asked + '\n    return kNotQuery;', 'kNotCount : kNotMemory'),
+                           ('bool LeftOutAsRecorded(', by_name, '++s.recorded_out'), ('void InPart(', by_name, 'range_cull::g_draw = &cut')):
         b = body(text, head)
-        if 'if (Counted())' not in b or b.index('if (Counted())') > b.index(out):
+        if ask not in b or b.index(ask) > b.index(out):
             return False
-    return True
+    return body(text, 'bool LeftOutAsRecorded(').count('why != kNotCount)\n    return no(why);') == 1
 
 
-check(asks_first(SRC), 'both places ask Counted() before a draw can be left out')
-check(not asks_first(SRC.replace('if (Counted())', 'if (false)', 1)), 'noticed: one of the two no longer asks')
+check(asks_first(SRC), 'every place asks Counted() before a draw, or some of it, can be left out')
+check(not asks_first(SRC.replace('if (Counted())', 'if (false)', 1)), 'noticed: one of them no longer asks')
+check(not asks_first(SRC.replace('if (Counted())\n    return kNotQuery;', '')), 'noticed: what was recorded is not asked')
 counted = body(SRC, 'inline bool Counted()')
 PROGRAM = """#include <cstdio>
 static bool key;

@@ -422,6 +422,8 @@ The work, in order
        tools/cold_callers.py (a [[gnu::cold]] call on every path makes the caller cold too, 1566).
      - A game made of DLLs may link Direct3D twice (a loader's copy and the game's), each with its own functions, globals and
        import slots: hook both, and look for the device the game makes after it releases the first (Mafia II, port 1183).
+     - The game stands still with every core busy, and goes on after HOME was pressed: waiting loops that hold all cores while the thread
+       they wait for stands ready. python tools/poll_loops.py --gen app/generated --show, then "ADDRESS rest" in app/spin_waits.txt (port 2554).
      - A guest thread that is busy in a profile and only reads one word: python tools/spin_waits.py --gen app/generated --census,
        then its first address in app/spin_waits.txt (port 1188). Two or more guest threads at 50-100 % while the game loads, and long
        stretches without a picture: worker threads that call their job function for ever (port 2115: the list's second form). Stutter with idle cores: renut_wait_trace_s = 60 writes one
@@ -640,6 +642,10 @@ The work, in order
         XenosRecomp now prints "renut_vertex_input_without_location: COLOR3") or COLOR2-4 interpolators: the port
         switches RENUT_VERTEX_INPUTS_COLORS and RENUT_INTERPOLATOR_COLOR2_4 (port 609, off), then the package and the
         DKSH cache made again.
+      - Logos, menus or the HUD missing on the Switch only, the PC build right: compare the depth of one such draw on both (a
+        frame capture). A result a hair under 0 is clipped by the near plane: -DRENUT_RSQRT_ONE_STEP=OFF if it is on (port 2241).
+        If it is off: a trial build with -DSASRT_VMX_FUSED_MADD=OFF. A point right on the near plane (z * m33 + m43) has the
+        depth 0 with the PC's two roundings, and up to 4e-9 to either side of 0 with one, the 360's and the Switch's (port 2242).
       - A stall dump of the watchdog (banjo_stall_watch_seconds) now names a waited critical section's owner (port 592):
         "a critical section: lock count, recursion, owner KTHREAD 0x... (name)". Theft4-NX's 1-8 s freezes were a
         compile's priority lent by a thread that draws nothing (port 591 fixes that one).
@@ -698,7 +704,11 @@ The work, in order
       - Materials, skies or effects with stale or zero constants, and the game calls the XDK's
         D3DDevice_GpuLoadShaderConstantF4Pointer (find it in the code: a LOAD_ALU_CONSTANT packet, 0xC0022F00, built
         from a constant buffer): one line in the hook list, RENUT_GPU_LOAD_SHADER_CONSTANTS_HOOK(sub_<address>);
-        (port 629).
+        (port 629). The form without a buffer, D3DDevice_GpuLoadShaderConstantF4(device, pixel, start, data, count), which games
+        use for bones (characters drawn as spikes): RENUT_GPU_LOAD_SHADER_CONSTANTS_ADDRESS_HOOK(sub_<address>); (port 2478).
+      - The world black or missing while menus and effects draw, in a game that records command buffers: its own function
+        D3DDevice_QueryBufferSpace(device, used, free) may answer that no room is left in the pool the game keeps for
+        packets, which Renut does not write: one line, RENUT_QUERY_BUFFER_SPACE_HOOK(sub_<address>); (port 2479).
       - An achievement with ID 0 in the title data: listed and unlocked now (port 632).
    q. The checks of ports 639-656 (2026-12-09; pgr4-nx's second render-thread round, PGR4). Write each line's numbers
       and verdict in the table.

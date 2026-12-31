@@ -38,7 +38,7 @@ lsfg = read('app', 'src', 'renut_engine', 'gpu', 'backend', 'lsfg_present.cpp')
 keys = next((t for t in (open(p, encoding='utf-8', errors='replace').read() for p in sorted(glob.glob(os.path.join(ROOT, 'app', 'src', '*_keys.cpp'))) + glob.glob(os.path.join(ROOT, 'app', 'src', 'renut_engine', 'frameHooks.cpp'))) if 'if (fps != k.fps)' in t), '')  # (a port has its own: rr6_keys.cpp, banjo-nx's frameHooks.cpp)
 planned = lsfg[lsfg.index('uint32_t Planned('):lsfg.index('bool Active()')]
 check(planned.count('g_renut_lsfg_hold_fps.store(0') == planned.count('return 0;') >= 4, '742: a way out keeps the hold')
-check('const bool held = hold_ns > 0 && st.gen != nullptr;' in lsfg, '742: held without a generator')
+check('const bool held = hold_ns > 0 && st.gen != nullptr && !images.still;' in lsfg, '742: held without a generator')  # (port 2282: nor a movie)
 check('held > 0 && (fps <= 0 || fps > held)' in keys, '742: a lower cap must stay')
 
 # 743: a provisional answer ages out, a new generation ends it, the verify mode never keeps one.

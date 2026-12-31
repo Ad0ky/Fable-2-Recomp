@@ -3892,6 +3892,96 @@ def pass_expparts(text):
     return insert_globals(text, EXPPARTS_DECL)
 
 
+# ---------------------------------------------------------------------------------------------------------------------
+# pass: pointstrip - a point sprite as an instance of a four-corner strip (banjo-nx, 2026-12-30, banjo_gpu1_point_strip, constant 915)
+
+POINTSTRIP_DECL = """#ifndef SPIRV_CROSS_CONSTANT_ID_915
+#define SPIRV_CROSS_CONSTANT_ID_915 0u
+#endif
+const uint g_banjoPointStrip = SPIRV_CROSS_CONSTANT_ID_915;
+#if SPIRV_CROSS_CONSTANT_ID_915 == 0u
+invariant gl_Position;
+#endif
+"""
+# the point coordinate's location: the position before the corner until main's last line
+POINTSTRIP_OUT = """#if SPIRV_CROSS_CONSTANT_ID_915 != 0u
+layout(location = %s) invariant out vec4 dk_position;
+#define DK_POSITION dk_position
+vec2 out_var_POINTCOORD;
+#else
+#define DK_POSITION gl_Position
+layout(location = %s) out vec2 out_var_POINTCOORD;
+#endif
+"""
+POINTSTRIP_OUT_RE = re.compile(r'^layout\(location = (\d+)\) out vec2 out_var_POINTCOORD;\n', re.M)
+POINTSTRIP_SIZE_RE = re.compile(r'^    if \(\(g_banjoVsOutputs & (\d+)u\) != 0u\) \{ out_var_POINTSIZE = (.*); \}$', re.M)
+
+
+_POINTSTRIP_LIST_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'pointstrip_shaders.txt')
+
+
+def _pointstrip_list():
+    try:
+        with open(_POINTSTRIP_LIST_PATH, encoding='utf-8') as lines:
+            return frozenset(w[0].upper() for w in (ln.split('#')[0].split() for ln in lines) if w)
+    except OSError:
+        return frozenset()
+
+
+_POINTSTRIP = _pointstrip_list()
+
+
+def pass_pointstrip(text, name=None):
+    """Renut draws the Xenos's point sprites through a geometry shader (shaders/host/point_sprite_gs.hlsl), whose stage alone costs the Switch
+    some 60 ns a point, also for one that is dead: Nuts & Bolts draws 36,700 a frame, 27,900 of them dead. With constant 915 = 1 the vertex
+    shader makes the corner itself: the draw is a strip of four vertices with an instance a point (plume_deko3d.cpp makes that pipeline, the
+    attributes go on by instance), so the corner is the vertex's number and the point's the instance's, and what the geometry shader did with the
+    size is done here, operation by operation (tools/tests/point_strip_test.py runs both). A dead point's corners are one place outside the
+    view: no triangle. The invariance of gl_Position reaches back to all it is made of (Mesa's propagate_invariance: none of it fused): the size
+    would come under it, and the colour and coordinates that share its terms, and round otherwise than today; so the position before the corner
+    is an invariant output of its own (only an output can be: 'precise' reaches further than 'invariant'), in the place of the point coordinate,
+    which is written over it at the end, and gl_Position is not invariant. Such a draw has one instance as the game made it, so the shader's own
+    instance number is 0. Only the listed vertex shaders (tools/pointstrip_shaders.txt). 915 = 0 (the default): the code as before."""
+    if not name or name.upper() not in _POINTSTRIP:
+        return text
+    size, coord, span = POINTSTRIP_SIZE_RE.findall(text), POINTSTRIP_OUT_RE.findall(text), main_span(text)
+    if ('SPIRV_CROSS_CONSTANT_ID_915' in text or text.count('\ninvariant gl_Position;\n') != 1 or len(size) != 1 or len(coord) != 1 or not span or
+            'g_UboShared.v[' not in text or 'gl_BaseInstance' in text):
+        return text
+    # A number read outside main (a helper's) would stay the corner's; an early way out would leave the corner unmade.
+    if re.search(r'\bgl_(?:VertexID|InstanceID)\b', text[:span[0]] + text[span[1]:]) or re.search(r'\breturn\b', text[span[0]:span[1]]):
+        return text
+    vertices = re.search(r'\{\s*uvec4 v\[(\d+)\];\s*\} g_UboShared;', text)
+    if not vertices or int(vertices.group(1)) < 84:
+        return text
+    a, b = span
+    if 'RWByteAddressBuffer' in text:  # (an export would be written once a corner)
+        return text
+    body = text[a:b]
+    for name, to in (('gl_VertexID', 'dk_point'), ('gl_InstanceID', 'dk_instance'), ('gl_Position', 'DK_POSITION')):
+        body = re.sub(r'\b' + name + r'\b', to, body)
+    body = ('\n    int dk_point = (g_banjoPointStrip != 0u) ? (gl_InstanceID + gl_BaseInstance) : gl_VertexID;'
+            '\n    int dk_instance = (g_banjoPointStrip != 0u) ? 0 : gl_InstanceID;' + body.rstrip('\n') + f'''
+#if SPIRV_CROSS_CONSTANT_ID_915 != 0u
+    {{
+        float dk_ps = {size[0][1]};
+        vec4 dk_pp = dk_position;
+        vec4 dk_pr = uintBitsToFloat(g_UboShared.v[82u]);
+        vec2 dk_pv = uintBitsToFloat(g_UboShared.v[83u].xy);
+        vec2 dk_pz = mix(dk_pr.xy, vec2(dk_ps), bvec2(dk_ps > 0.0));
+        dk_pz = mix(dk_pz, min(dk_pz, vec2(dk_pr.w)), bvec2(dk_pr.w > 0.0));
+        vec2 dk_ph = (max(dk_pz, vec2(dk_pr.z)) / dk_pv) * dk_pp.w;
+        dk_pp.xy += mix(-dk_ph, dk_ph, bvec2((gl_VertexID & 1) != 0, (gl_VertexID & 2) == 0));  // (a choice, not a product: nothing to fuse)
+        gl_Position = mix(dk_pp, vec4(2.0, 2.0, 2.0, 1.0), bvec4(dk_ps < 0.0));
+        dk_position = vec4(float(gl_VertexID & 1), float(gl_VertexID >> 1), 0.0, 0.0);  // the point coordinate
+    }}
+#endif
+''')
+    text = text[:a] + body + text[b:]
+    text = text.replace('\ninvariant gl_Position;\n', '\n' + POINTSTRIP_DECL)
+    return POINTSTRIP_OUT_RE.sub(lambda m: POINTSTRIP_OUT % (m.group(1), m.group(1)), text)
+
+
 def pass_vskill(text, stage=None):
     """vivapinata-nx (2026-11-03): the XDK's vertex kill (oPts.z) drops a primitive only when all its vertices are killed
     (PA_CL_CLIP_CNTL.vtx_kill_or off; the SDK's translators do the same). XenosRecomp's SPIR-V has only the NaN position,
@@ -6692,6 +6782,33 @@ def pass_mbhalf(text, name=None):
     return out[:at + 1] + decl + out[at + 1:]
 
 
+# banjo-nx (2026-12-30, GPU time; A/B 4424): the pixel shaders of passes that draw over a whole target without writing its alpha, and which texture
+# was resolved from that target right before: {hash: its binding}. N&B's last composite (render/draw.cpp AlphaKeptTakeLocked has the same pair).
+_ALPHA_TEXEL = {'981A6A58F2ABFA42': 4}
+
+
+def pass_alphatexel(text, name=None):
+    """banjo-nx (2026-12-30; listed shaders only, no constant of its own): an alpha that the draw leaves out (constant 901, bit 3: it was 0, and
+    nothing received it) is the alpha of the texel that the shader has sampled from the listed binding anyway. With the colour mask as the game
+    sets it nothing changes. The renderer opens the mask for alpha where the target was given another image, and the target then has the alpha it
+    would have had: no copy of it is needed first. The line '// dk-alphatexel N' tells the renderer that the shader does this."""
+    slot = _ALPHA_TEXEL.get(name.upper()) if name else None
+    if slot is None or '// dk-alphatexel' in text:
+        return text
+    texel = re.findall(r'\n    vec4 (\w+) = texture\(dk_tex_b%d, DK_IN_in_var_TEXCOORD0\.xy\);\n' % slot, text)  # (four spaces: main's own body)
+    if len(texel) != 1:
+        return text
+    v = texel[0]
+    if len(re.findall(r'\b%s(?:\.\w+|\[[^\]]*\])*\s*(?:[-+*/]?=(?!=)|\+\+|--)' % v, text)) != 1:
+        return text  # written again: not the texel any more
+    out = [m for m in re.finditer(r'\n    out_var_SV_Target0 = mix\([^\n]*;\n', text)]
+    if len(out) != 1 or out[0].start() < text.index('vec4 %s = texture' % v) or 'const uint g_banjoOutputTrim' not in text:
+        return text
+    at = out[0].end()
+    return (text[:at] + '    // dk-alphatexel %d\n    if (((g_banjoOutputTrim >> 0u) & 8u) != 0u)\n    {\n        out_var_SV_Target0.w = %s.w;\n    }\n' % (slot, v) +
+            text[at:])
+
+
 _RAWVIN_HELPERS = """uint dk_rw(uint i)
 {
     uvec4 v = (i < 16u) ? ((i < 8u) ? ((i < 4u) ? dk_raw0 : dk_raw1) : ((i < 12u) ? dk_raw2 : dk_raw3)) : ((i < 24u) ? ((i < 20u) ? dk_raw4 : dk_raw5) : ((i < 28u) ? dk_raw6 : dk_raw7));
@@ -6739,15 +6856,15 @@ vec4 dk_vin(uint s)
             r = r.zyxw;
         }
     }
-    else if (f == 20u)
+    else if (f == 20u || f == 23u)
     {
         vec4 u = vec4(uvec4(a & 1023u, (a >> 10u) & 1023u, (a >> 20u) & 1023u, a >> 30u));
-        r = vec4(dk_rn(u, RN1023).xyz, dk_rn(u, RN3).w);
+        r = (f == 23u) ? u : vec4(dk_rn(u, RN1023).xyz, dk_rn(u, RN3).w);
     }
     else
     {
         vec4 i = vec4(ivec4(int(a << 22u) >> 22, int(a << 12u) >> 22, int(a << 2u) >> 22, int(a) >> 30));
-        r = max(vec4(dk_rn(i, RN511).xyz, i.w), vec4(-1.0));
+        r = (f == 22u) ? i : max(vec4(dk_rn(i, RN511).xyz, i.w), vec4(-1.0));
     }
     return r;
 }
@@ -6887,10 +7004,12 @@ PASSES = [
     ('nan7e3', pass_nan7e3),  # port 538 (pgr3-nx): after clamp7e3
     ('jumpsel', pass_jumpsel),  # pgr3-nx (2026-12-15): the jump counters' tests, no constant
     ('mbhalf', pass_mbhalf),  # pgr3-nx (2026-12-03): the motion blur's half taps, constant 1420 (0: as before)
+    ('alphatexel', pass_alphatexel),  # banjo-nx (2026-12-30): a listed composite's left-out alpha is a texel's (A/B 4424), no constant
     ('pwl_exact', pass_pwl_exact),  # watchdogs-nx 3c02292f: bit-exact PWL decode / encode (RENUT_GLSL_PWL_EXACT=0: off)
     ('dmc_pwl_fast', pass_dmc_pwl_fast),  # dmc_devil-nx: DMC_GLSL_PWL_FAST=1 only (NOT exact), no constant
     ('rawvin', pass_rawvin),  # pgr3-nx (2026-12-15): vertex elements out of raw 16-byte inputs, constants 1430-1461
     ('invariant', pass_invariant),  # dishonored-nx (2026-10-30; port 100): vertex shaders, no constant
+    ('pointstrip', pass_pointstrip),  # banjo-nx (2026-12-30): point sprites without a geometry shader, constant 915; after invariant, whose line it takes
 ]
 # banjo-nx (2026-10-21): scaled targets (648p / 900p): scale1 and fragscale (1x only) are not in the default.
 # Port 538: selconst (exact, +0.63 % pixel code on PGR3) and negabs (not exact where uam folds 0 * c) are not either.
@@ -6916,10 +7035,12 @@ STAGE_OF['expflat'] = 'vert'  # port 1143 (cars2-nx)
 STAGE_OF['pcfgather'] = 'frag'  # port 1173 (mf2_nx): the conversion words are the pixel shader's
 STAGE_OF['maskgate'] = 'frag'  # port 1182 (mf2_nx)
 STAGE_OF['rawvin'] = 'vert'  # pgr3-nx (2026-12-15)
+STAGE_OF['pointstrip'] = 'vert'  # banjo-nx (2026-12-30)
 STAGE_OF['invariant'] = 'vert'  # dishonored-nx (port 100)
 STAGE_OF['f2pcfgather'] = 'frag'  # fable2-nx
 STAGE_OF['clamp7e3'] = 'frag'  # dishonored-nx (port 106)
 STAGE_OF['jumpsel'] = 'frag'  # pgr3-nx (2026-12-15)
+STAGE_OF['alphatexel'] = 'frag'  # banjo-nx (2026-12-30)
 STAGE_OF['mbhalf'] = 'frag'  # pgr3-nx (2026-12-03)
 STAGE_OF['twinsel'] = 'frag'  # banjo-nx (2026-11-23)
 STAGE_OF['rcpzero'] = 'frag'  # S4ep2-XBLA-nx
@@ -6970,7 +7091,7 @@ def optimise(text, passes=DEFAULT, stage=None, name=None):
                 text = fn(text, stage)
             else:
                 text = fn(text, name) if fn in (pass_gpr32, pass_mingprs, pass_lightbranch, pass_maskgate, pass_nullps, pass_skinonce, pass_nofxaa,
-                                                pass_noearly, pass_twinsel, pass_mbhalf) else fn(text)
+                                                pass_noearly, pass_twinsel, pass_mbhalf, pass_alphatexel, pass_pointstrip) else fn(text)
     return text
 
 

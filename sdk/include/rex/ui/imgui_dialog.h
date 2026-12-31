@@ -54,6 +54,10 @@ class ImGuiDialog {
   // at every present: ~0.2 ms a frame of the UI thread). A dialog that draws only sometimes answers false otherwise.
   virtual bool WantsFrame() const { return true; }
 
+  // Port 2331 (ui_passive_overlay_ms): whether the dialog only shows something small that need not move at every frame, and takes no input
+  // (the FPS counter). While no other dialog wants a frame, one is built some ten times a second and the last one stays on screen.
+  virtual bool OnlyShows() const { return false; }
+
  protected:
   ImGuiDialog(ImGuiDrawer* imgui_drawer);
 

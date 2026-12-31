@@ -6,6 +6,8 @@
 // (dishonored_renut_clamp_7e3, constant 990) leaves alone, reads back clamped here.
 // g_Push.param0: 2^bias when the host target holds the colour without the target's exponent bias, else 1
 // (blur_renut_target_bias_rgb on: it holds the biased colour, as the EDRAM does). Alpha: 0 to 1, NaN 0.
+// g_Push.param1 (port 2335, td-nx): the resolve's own 2^exponent bias, after the clamp; negative: its size, and what comes out
+// is held to 0 to 1, as a texture of unsigned fractions (k_8_8_8_8) stores it. 0: 1.
 // As resolve_copy_ps otherwise: the destination pixel plus g_Push.translate is the source texel.
 #include "utility.hlsli"
 
@@ -14,5 +16,7 @@ float4 main(float4 position : SV_Position) : SV_Target0
     const int2 texel = int2(position.xy) + int2(g_Push.translate);
     const float4 c = g_Textures[NonUniformResourceIndex(g_Push.textureIndex)].Load(int3(texel, 0));
     const float3 rgb = select(isnan(c.rgb), float3(0.0, 0.0, 0.0), c.rgb * g_Push.param0);
-    return float4(clamp(rgb, 0.0, 31.875), select(isnan(c.a), 0.0, saturate(c.a)));
+    const float4 held = float4(clamp(rgb, 0.0, 31.875), select(isnan(c.a), 0.0, saturate(c.a)));
+    const float4 stored = held * (g_Push.param1 == 0.0 ? 1.0 : abs(g_Push.param1));
+    return g_Push.param1 < 0.0 ? saturate(stored) : stored;
 }

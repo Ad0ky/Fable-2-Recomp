@@ -353,6 +353,7 @@ function(renut_gpu_setup TARGET)
         ${RENUT_GPU_DIR}/render/format.cpp
         ${RENUT_GPU_DIR}/render/gpu_untile.cpp  # port 1187 (mf2_nx): renut_gpu_untile
         ${RENUT_GPU_DIR}/render/cpu_spike.cpp  # port 1190 (mf2_nx): renut_diag_cpu_spike_ms
+        ${RENUT_GPU_DIR}/render/cpu_read_watch.cpp  # port 2453 (fc4-nx): renut_diag_cpu_reads
         ${RENUT_GPU_DIR}/render/graphics_options.cpp
         ${RENUT_GPU_DIR}/render/pipeline.cpp
         ${RENUT_GPU_DIR}/render/shader_library.cpp
@@ -364,6 +365,7 @@ function(renut_gpu_setup TARGET)
         ${RENUT_GPU_DIR}/render/fsr3_original.cpp
         ${RENUT_GPU_DIR}/render/fsr3_record.cpp
         ${RENUT_GPU_DIR}/render/fsr3_scene.cpp
+        ${RENUT_GPU_DIR}/render/flat_frame.cpp  # port 2281
         ${RENUT_GPU_DIR}/render/taa.cpp
         ${RENUT_GPU_DIR}/render/cmaa2.cpp
         ${RENUT_GPU_DIR}/render/fxaa.cpp  # pgr4-nx (2026-12-11, FXAA: renut_aa_handheld / _docked)
@@ -384,7 +386,10 @@ function(renut_gpu_setup TARGET)
     renut_host_shader(${TARGET} depth_resolve_ps ps_6_0)
     renut_host_shader(${TARGET} depth_resolve_ms_ps ps_6_0)
     renut_host_shader(${TARGET} depth_resolve_float_ps ps_6_0)  # sasrt-nx (2026-11-08, sasrt_gpu_depth_resolve_float_ps)
+    renut_deko3d_host_shader(${TARGET} depth_resolve_f24_ps ps_6_0)  # banjo-nx (2026-12-30, banjo_gpu1_depth_resolve_short)
     renut_host_shader(${TARGET} depth_resolve_ms_float_ps ps_6_0)  # port 1290 (renut_depth_resolve_ms_float_ps)
+    renut_host_shader(${TARGET} depth_samples_ps ps_6_0)  # port 2631 (renut_depth_view_of_samples)
+    renut_host_shader(${TARGET} depth_samples_ms_ps ps_6_0)
     renut_host_shader(${TARGET} texture_mip_ps ps_6_0)
     renut_host_shader(${TARGET} resolve_copy_ps ps_6_0)  # banjo-nx (2026-10-18)
     renut_host_shader(${TARGET} stencil_from_colour_ps ps_6_0)  # port 550 (fnxf_xiii-2): renut_edram_stencil
@@ -408,27 +413,34 @@ function(renut_gpu_setup TARGET)
     renut_host_shader(${TARGET} resolve_clamp_scaled_ps ps_6_0)  # asura-nx (asura_renut_fixed16_bias)
     renut_host_shader(${TARGET} s4ep2_resolve_7e3_ps ps_6_0)  # S4ep2-XBLA-nx (s4ep2_resolve_clamp_7e3)
     renut_host_shader(${TARGET} depth_restore_ps ps_6_0)  # sasrt-nx (2026-10-20): the EDRAM depth restore
+    renut_host_shader(${TARGET} depth_restore_pair_ps ps_6_0 depth_restore_ps.hlsl)  # port 2435 (fc4-nx)
     renut_host_shader(${TARGET} restore_select_vs vs_6_0)  # port 1263 (MPayne3-nx): renut_restore_stencil_adaptive
     renut_host_shader(${TARGET} restore_stencil_cs cs_6_0)  # port 1263
     renut_host_shader(${TARGET} blend_probe_ps ps_6_0)  # port 1543: renut_diag_blend_exact
     renut_host_shader(${TARGET} unseen_range_ps ps_6_0)  # port 1538: renut_unseen_passes
     renut_host_shader(${TARGET} unseen_tiles_vs vs_6_0)
     renut_host_shader(${TARGET} lsfg_light_ps ps_6_0)  # port 1210 (fh1-nx): the generated frame of LSFG's light form
+    renut_deko3d_host_shader(${TARGET} lsfg_flat_light_ps ps_6_0)  # ports 2281 and 2283: the same with the real picture's 2D over it
+    renut_host_shader(${TARGET} lsfg_seen_ps ps_6_0)  # port 2283: how much of the scene the 2D leaves to be seen
     # pgr4-nx (2026-12-11, SMAA cheaper at the same quality): on the deko3d back end these read the push's textures as
     # BOUND ones (render/bound_textures.h: every draw of them binds the push's slots, render/smaa.cpp's Draw and
     # render/fxaa.cpp): uam's short texture forms, 15-18 % fewer instructions, the same samples.
     set(RENUT_DEKO3D_BOUND_HOST_SHADERS smaa_edge_ps smaa_edge_quad_ps smaa_edge_quad_rows_ps smaa_weights_ps smaa_weights_high_ps smaa_blend_ps
+        smaa_weights_both_ps smaa_weights_high_both_ps smaa_edge_short_ps
         fxaa_ps fxaa_inplace_ps fxaa_upscale_ps smaa_upscale_ps fxaa_mark_ps)
     # banjo-nx (2026-10-21, banjo_renut_smaa): SMAA 1x (render/smaa.cpp; app/thirdparty/smaa, MIT).
     renut_host_shader(${TARGET} smaa_vs vs_6_0)
     renut_host_shader(${TARGET} smaa_edge_ps ps_6_0)
     renut_host_shader(${TARGET} smaa_weights_ps ps_6_0)
     renut_host_shader(${TARGET} smaa_weights_high_ps ps_6_0)
+    renut_host_shader(${TARGET} smaa_weights_both_ps ps_6_0)  # port 2338
+    renut_host_shader(${TARGET} smaa_weights_high_both_ps ps_6_0 smaa_weights_both_ps.hlsl)  # port 2338
     renut_host_shader(${TARGET} smaa_blend_ps ps_6_0)
     renut_host_shader(${TARGET} smaa_edge_ref_ps ps_6_0)
     renut_host_shader(${TARGET} smaa_edge_quad_ps ps_6_0)  # sasrt-nx (2026-12-03, sasrt_gpu_smaa_quad_edges)
     renut_host_shader(${TARGET} smaa_edge_quad_rows_ps ps_6_0)  # pgr3-nx (2026-12-15, pgr3_gpu_smaa_quad_rows)
     renut_host_shader(${TARGET} smaa_edge_quad_verify_ps ps_6_0)  # sasrt-nx (2026-12-03, its diagnostic)
+    renut_host_shader(${TARGET} smaa_edge_short_ps ps_6_0)  # port 2339
     # banjo-nx (2026-10-21, internal resolution): the 3D image scaled to the display's resolution (render/ui_scale.cpp).
     renut_host_shader(${TARGET} ui_upscale_ps ps_6_0)
     renut_host_shader(${TARGET} ui_upscale_bicubic_ps ps_6_0)
@@ -457,7 +469,8 @@ function(renut_gpu_setup TARGET)
     renut_deko3d_host_shader(${TARGET} fsr3_moved_cs cs_6_0)
     foreach(stem cmaa2_edges_cs cmaa2_shapes_cs cmaa2_zs_cs  # port 2065
                  cmaa2_colours_cs  # port 2067
-                 cmaa2_edges_shared_cs)  # port 2068
+                 cmaa2_edges_shared_cs  # port 2068
+                 cmaa2_edges_gathered_cs)  # port 2337
         renut_deko3d_host_shader(${TARGET} ${stem} cs_6_0)
     endforeach()
     # Port 1866 (TAA; renut_aa_handheld / _docked)
@@ -489,6 +502,9 @@ function(renut_gpu_setup TARGET)
     # Port 1148 (gracemeria-nx, renut_point_lean_gs): the point sprites with the fog and the point coordinate alone.
     renut_host_shader(${TARGET} point_sprite_lean_gs gs_6_0 point_sprite_gs.hlsl ../../../../../thirdparty/reblue-XenosRecomp/XenosRecomp/renut_interpolators.h)
     renut_host_shader(${TARGET} point_sprite_lean_noclip_gs gs_6_0 point_sprite_gs.hlsl ../../../../../thirdparty/reblue-XenosRecomp/XenosRecomp/renut_interpolators.h)
+    # banjo-nx (2026-12-30, banjo_gpu1_point_gs): the point sprites with TEXCOORD0, TEXCOORD1, COLOR0 and the point coordinate alone.
+    renut_host_shader(${TARGET} point_sprite_few_gs gs_6_0 point_sprite_gs.hlsl ../../../../../thirdparty/reblue-XenosRecomp/XenosRecomp/renut_interpolators.h)
+    renut_host_shader(${TARGET} point_sprite_few_noclip_gs gs_6_0 point_sprite_gs.hlsl ../../../../../thirdparty/reblue-XenosRecomp/XenosRecomp/renut_interpolators.h)
     renut_host_shader(${TARGET} stream_convert_cs cs_6_0)
     renut_host_shader(${TARGET} fetch_copy_cs cs_6_0)  # sasrt-nx (2026-11-08, sasrt_gpu_fetch_copy_compute)
     renut_host_shader(${TARGET} texel_readback_cs cs_6_0)  # sasrt-nx (2026-11-08, sasrt_gpu_texel_readback_compute)

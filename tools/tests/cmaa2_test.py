@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Ports 2060 to 2069 (CMAA2): its shaders compiled as C++ and run on made pictures against Intel's algorithm written out pixel by pixel (cmaa2_test.cpp: the edges and
+"""Ports 2060 to 2069, 2337 (CMAA2): its shaders compiled as C++ and run on made pictures against Intel's algorithm written out pixel by pixel (cmaa2_test.cpp: the edges and
 the shapes must be the same ones, the colours within 0.02 levels of 255); forms broken on purpose must be seen; then what the shaders, render/cmaa2.cpp, the
 keys, the fallback to SMAA and the menu must agree on.
   python tools/tests/cmaa2_test.py   (clang++ in the PATH)"""
-import os, re, subprocess, sys, tempfile
+import concurrent.futures, os, re, subprocess, sys, tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
@@ -21,7 +21,7 @@ def check(ok, what):
 host = lambda n: read(*GPU, 'shaders', 'host', n)
 common = host('cmaa2_common.glsli')
 PIXEL, VERTEX = ('edges_ps', 'shapes_ps', 'simple_ps', 'corner_ps', 'ready_ps', 'line_ps', 'apply_ps'), ('blocks_vs', 'corner_vs', 'ready_vs', 'lines_vs')
-COMPUTE = ('edges_cs', 'edges_shared_cs', 'shapes_cs', 'zs_cs', 'colours_cs')  # (port 2065; edges_shared 2068, colours 2067)
+COMPUTE = ('edges_cs', 'edges_shared_cs', 'edges_gathered_cs', 'shapes_cs', 'zs_cs', 'colours_cs')  # (port 2065; edges_shared 2068, edges_gathered 2337, colours 2067)
 text = {n: host('cmaa2_%s.deko3d.glsl' % n) for n in PIXEL + VERTEX + COMPUTE + ('whole_vs', 'edges_no_blue_ps')}
 text = {n: t.replace('//#include "cmaa2_edges.glsli"', host('cmaa2_edges.glsli')).replace('//#include "cmaa2_shapes.glsli"', host('cmaa2_shapes.glsli'))
             .replace('//#include "cmaa2_corner.glsli"', host('cmaa2_corner.glsli')) for n, t in text.items()}  # (as the build puts it together)
@@ -53,7 +53,8 @@ check(brightness(text['edges_ps']) == {0: 0.299, 1: 0.587, 2: 0.114}, "Intel's b
 def run(texts, pictures=48):
     parts = brightness(texts['edges_ps'])
     texts = {**texts, 'edges_cs': re.sub(r'#define FOUR\(.*', re.search(r'#define FOUR\(.*', texts['edges_ps'])[0], texts['edges_cs']),
-             'edges_shared_cs': texts['edges_shared_cs'].replace('c.g * 0.587 + c.r * 0.299 + c.b * 0.114', ' + '.join('c.%s * %r' % ('rgb'[c], parts[c]) for c in (1, 0, 2) if c in parts))}
+             'edges_shared_cs': texts['edges_shared_cs'].replace('c.g * 0.587 + c.r * 0.299 + c.b * 0.114', ' + '.join('c.%s * %r' % ('rgb'[c], parts[c]) for c in (1, 0, 2) if c in parts)),
+             'edges_gathered_cs': texts['edges_gathered_cs'].replace('g * 0.587 + r * 0.299 + b * 0.114', ' + '.join('%s * %r' % ('rgb'[c], parts[c]) for c in (1, 0, 2) if c in parts))}
     names = re.findall(r'^    (u?vec4) (\w+);', common, re.M)
     head = '#include "cmaa2_shaders.h"\n#define CMAA2_CORNERS %du\n#define CORNERS %d\n#define CMAA2_CORNER_WORDS %du\n#define LUMA(c) (%s)\n' % (corners, corners, corner_words, ' + '.join('c[%d] * %rf' % (c, w) for c, w in parts.items()))
     head += ''.join('static %s %s;\n' % x for x in names) + 'static uint32_t *head;\nstatic Words found;\n'
@@ -93,14 +94,19 @@ BROKEN = [('edges_ps', 'gl_FragCoord.x > end.x', 'false', 'no end to the right')
           # port 2068
           ('edges_shared_cs', 'ivec2(8, 5)', 'ivec2(8, 4)', "the group's pixels a row off"), ('edges_shared_cs', '(i >> 1 & 2)', '(i >> 1 & 1)', 'pixels that no thread reads'),
           ('edges_shared_cs', 'bright[from + at * ACROSS_GROUP + 8]', 'bright[from + at * ACROSS_GROUP + 7]', "a neighbour's pixel, one short"),
+          # port 2337
+          ('edges_gathered_cs', '* ivec2(32, 16) - 4)', '* ivec2(32, 16) - 2)', 'the gathered pixels two off'), ('edges_gathered_cs', '* 241 >> 12', '* 256 >> 12', 'gathers that no thread makes'),
+          ('edges_gathered_cs', 'bright[to] = c.w', 'bright[to] = c.x', "a gather's order"), ('edges_gathered_cs', 'r4 = q4;', '', 'a step of the row above not handed on'),
+          ('edges_gathered_cs', 'NONE(w4, p4, p5', 'NONE(w4, p4, p4', 'a step beside an edge left out'),
           ('corner_vs', 'v & 0x06090600u', 'v & 0x06090400u', "one edge around less, of a point's"), ('corner_ps', '0.8, 0.8);', '0.7, 0.7);', "a point's weight"),
           # port 2067
           ('colours_cs', 'v & 0x06090600u', 'v & 0x06090400u', 'one edge around less, of the colours ahead'), ('colours_cs', 'i < many', 'i + 1u < many', 'a corner without its colour'),
           ('colours_cs', 'min(head[0], most.x)', 'head[0]', 'a colour behind the buffer'), ('ready_ps', '0.7998046875', '0.8046875', 'the weight of the colours ahead')]
-for name, a, b, what in BROKEN:
-    check(text[name].count(a) == 1, 'broken form "%s": its text' % what)
-    ok, said = run({**text, name: text[name].replace(a, b)}, 16)
-    check(ok is False, 'broken form "%s" is not seen: %s' % (what, said))
+with concurrent.futures.ThreadPoolExecutor(3) as pool:
+    tried = pool.map(lambda x: run({**text, x[0]: text[x[0]].replace(x[1], x[2])}, 16), BROKEN)
+    for (name, a, _, what), (ok, said) in zip(BROKEN, tried):
+        check(text[name].count(a) == 1, 'broken form "%s": its text' % what)
+        check(ok is False, 'broken form "%s" is not seen: %s' % (what, said))
 print('%d broken forms tried' % len(BROKEN))
 
 # ---- The constants: the same fields in the same order, at the push buffer's binding ----
@@ -175,15 +181,26 @@ at = lambda name: re.search(r'constexpr uint32_t %s = (\d+);' % name, rules)[1]
 # ---- Port 2067, 2068 ----
 check('REXCVAR_DEFINE_BOOL(renut_cmaa2_corner_colours, true,' in cpp and 'const bool ready = points && REXCVAR_GET(renut_cmaa2_corner_colours) && banjo::renut_gpu::g_ab_off_plain != 1364 && ReadyLocked(' in run_ and
       'case 1364: return "CMAA2: the corners' in tuning and '#define THREADS %su\n' % at('kColourThreads') in text['colours_cs'] and 'cmaa2::kColourThreads / 64, 1)' in run_, "port 2067's key, A/B and threads")
-check('REXCVAR_DEFINE_BOOL(renut_cmaa2_edges_shared, true,' in cpp and 'if (!REXCVAR_GET(renut_cmaa2_edges_shared) || banjo::renut_gpu::g_ab_off_plain == 1365 || m.no_shared)' in cpp and
+check('REXCVAR_DEFINE_BOOL(renut_cmaa2_edges_shared, true,' in cpp and 'if (REXCVAR_GET(renut_cmaa2_edges_shared) && banjo::renut_gpu::g_ab_off_plain != 1365) {' in cpp and
       'case 1365: return "CMAA2: its edges with each pixel' in tuning, "port 2068's key and A/B")
-check(run_.index('edges_pass = points ? EdgesLocked(s) : nullptr;') < run_.index('m.last_frame = frame;') and cpp.count('return m.compute_pass[0].get();') == 2, 'where it cannot be made: the first form')
+check('REXCVAR_DEFINE_BOOL(renut_cmaa2_edges_gathered, true,' in cpp and 'if (REXCVAR_GET(renut_cmaa2_edges_gathered) && banjo::renut_gpu::g_ab_off_plain != 2337 && source != RenderFormat::R10G10B10A2_UNORM)' in cpp and
+      'case 2337: return "CMAA2: its edges' in tuning, "port 2337's key and A/B; not for a 10-bit picture, from which a gather's last bits are others")
+# Port 2356: every format a target of the console's 8:8:8:8 and 2_10_10_10 kinds can have (format.cpp) has a last pass of its own, and SMAA's.
+kinds = re.search(r'int FormatIndex\(RenderFormat f\) \{(.*?)\n\}', cpp, re.S)[1]
+places = {f: int(n) for f, n in re.findall(r'f == RenderFormat::(\w+)\s*\? (\d)', kinds)}
+smaa_takes = set(re.findall(r'surface->format != plume::RenderFormat::(\w+)', read(*GPU, 'render', 'smaa.cpp')))
+check(sorted(places.values()) == list(range(int(re.search(r'constexpr uint32_t kFormats = (\d+);', cpp)[1]))) and set(places) == smaa_takes ==
+      {'R8G8B8A8_UNORM', 'B8G8R8A8_UNORM', 'R10G10B10A2_UNORM', 'R16G16B16A16_FLOAT'}, "the formats of the game's target: %s, SMAA %s" % (places, smaa_takes))
+check(run_.index('edges_pass = points ? EdgesLocked(s, surface->format) : nullptr;') < run_.index('m.last_frame = frame;') and 
+      re.search(r'if \(!f\.pass \|\| !plume::Deko3DPipelineValid\(f\.pass\.get\(\)\)\) \{\s*f\.cannot = true, f\.pass\.reset\(\);', cpp) and
+      re.search(r'pass = EdgesFormLocked\(s, m\.gathered,[^;]*;\s*if \(!pass\)\s*pass = EdgesFormLocked\(s, m\.shared,[^;]*;\s*\}\s*return pass \? pass : m\.compute_pass\[0\]\.get\(\);', cpp),
+      'where one cannot be made: the form before it')
 check(re.search(r'b\.textures\[0\] = colour_id \| point_id << 20;.*?run\(edges_pass, kEdgesLabel', run_, re.S), "the edges' sampler takes one pixel, as the test has it")
-check('c.g * 0.587 + c.r * 0.299 + c.b * 0.114' in text['edges_shared_cs'], "Intel's brightness, there too")
+check('c.g * 0.587 + c.r * 0.299 + c.b * 0.114' in text['edges_shared_cs'] and 'g * 0.587 + r * 0.299 + b * 0.114' in text['edges_gathered_cs'], "Intel's brightness, there too")
 
 # ---- Port 2065: the compute passes ----
 check('#define THREADS %su\n' % at('kZThreads') in text['zs_cs'] and int(at('kZThreads')) % 64 == 0 and 'cmaa2::kZThreads / 64, 1)' in run_, 'as many threads for the Zs as the shader says')
-check(cpp.count('i == 2 ? 64 : 8, i == 2 ? 1 : 4, 1)') == 1 and all('local_size_x = 8, local_size_y = 4' in text[n] for n in ('edges_cs', 'edges_shared_cs', 'shapes_cs')) and all('local_size_x = 64, local_size_y = 1' in text[n] for n in ('zs_cs', 'colours_cs')) and 'm.colours_cs.get(), 64, 1, 1)' in cpp, "the groups' sizes")
+check(cpp.count('i == 2 ? 64 : 8, i == 2 ? 1 : 4, 1)') == 1 and all('local_size_x = 8, local_size_y = 4' in text[n] for n in ('edges_cs', 'edges_shared_cs', 'edges_gathered_cs', 'shapes_cs')) and all('local_size_x = 64, local_size_y = 1' in text[n] for n in ('zs_cs', 'colours_cs')) and 'm.colours_cs.get(), 64, 1, 1)' in cpp, "the groups' sizes")
 check('REXCVAR_GET(renut_cmaa2_compute) && banjo::renut_gpu::g_ab_off_plain != 1362 && !no_blue && !g_cmaa2.no_compute;' in run_ and 'case 1362: return "CMAA2: compute' in tuning, 'its key and its A/B')
 check(re.search(r'if \(points && !ComputePassesLocked\(s, surface->format\)\) \{[^\n]*\n\s*points = false;\s*if \(!PassesLocked\(s, surface->format, false, no_blue\)\)\s*return Cmaa2Result::kCannot;', run_), 'without them: by the pixel passes')
 check('plume::RenderTextureFlag::STORAGE | plume::RenderTextureFlag::NO_COMPRESSION' in cpp and 'FreeTextureSlotLocked(p.store_slot)' in cpp, 'the edges as an image that a compute pass writes')

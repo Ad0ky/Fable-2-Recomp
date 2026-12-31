@@ -124,6 +124,33 @@ static void Shaders() {
     // the same beside the position: not its business
     CHECK(ScanPositionProgram(Container({fetch, {Alu(cover::kMax, 2, 15, r1, r1, r1, false, 19, 3, 8), false}, out}).data()));
   }
+  // banjo-nx (2026-12-30, banjo_gpu3_cover_bare): containers without a constant table, as nearly all of this game's: read only when asked to, to the
+  // same program; the other rules are the others', and one with a table is not read that way.
+  const auto bare_of = [](std::vector<uint8_t> c) { std::fill(c.begin() + 0x10, c.begin() + 0x14, uint8_t(0)); return c; };
+  const auto bare = [&](const std::vector<uint8_t> &c) { return ScanPositionProgram(bare_of(c).data(), cover::kPositionExport, true); };
+  const Code matrix[4] = {{Alu(cover::kDp4, 62, 1, r1, {4, false}, {0}, true), false}, {Alu(cover::kDp4, 62, 2, r1, {5, false}, {0}, true), false},
+                          {Alu(cover::kDp4, 62, 4, r1, {6, false}, {0}, true), false}, {Alu(cover::kDp4, 62, 8, r1, {7, false}, {0}, true), false}};
+  const std::vector<Code> rows{fetch, matrix[0], matrix[1], matrix[2], matrix[3]}, beside{{Fetch(2, kFetchXyzw), true, 5, 1}, fetch, out};
+  for (const auto &code : {std::vector<Code>{fetch, out}, rows, beside, longer}) {
+    const auto with = Container(code, {{9, {2, -1, 1, 0}}});
+    CHECK(!ScanPositionProgram(bare_of(with).data()));                                   // not asked for: as before
+    CHECK(!ScanPositionProgram(with.data(), cover::kPositionExport, true));              // it has a table: the other way's
+    const auto p = ScanPositionProgram(with.data()), q = bare(with);
+    CHECK(p && q && !p->bare && q->bare && p->code.size() == q->code.size() && p->literals.size() == q->literals.size());
+    if (!p || !q)
+      continue;
+    for (size_t i = 0; i < p->code.size(); ++i)
+      CHECK(!std::memcmp(p->code[i].w, q->code[i].w, 12) && p->code[i].fetch == q->code[i].fetch && p->code[i].usage == q->code[i].usage &&
+            p->code[i].usage_index == q->code[i].usage_index);
+    const auto constant = [](uint32_t c, float *f) { for (int k = 0; k < 4; ++k) f[k] = float(c * 3 + k) * 0.25f; return true; };
+    CoverVertex a, d;
+    CHECK(Run(*p, {1, -2, 3, 1}, constant, a) && Run(*q, {1, -2, 3, 1}, constant, d) && !std::memcmp(a.p, d.p, sizeof(a.p)));
+  }
+  CHECK(!ScanPositionProgram(nullptr, cover::kPositionExport, true) && !bare(Container({fetch, out}, {}, 1, 0x102A1100u)) &&
+        !bare(Container({fetch, out}, {}, 1, 0x102A0E01u)) && !bare(Container({fetch})) && !bare(Container({fetch, out, {mov(63, 4, r1, true), false}})) &&
+        !bare(Container({{Fetch(1, kFetchXyzw), true}, out})) && !bare(Container({{mov(0, 1, r1, false), false}, fetch, out})));
+  for (uint32_t op : {3u, 5u, 7u, 9u, 11u, 13u})
+    CHECK(!bare(Container(longer, {}, op)));
   // Any damaged container: refused or read, never past its end (run under a sanitizer to see).
   std::mt19937 rng(7);
   const auto good = Container(longer, {{9, {2, -1, 1, 0}}});
@@ -136,6 +163,8 @@ static void Shaders() {
       bad[at] = uint8_t(rng());
     }
     if (const auto p = ScanPositionProgram(bad.data()))
+      Run(*p, {1, 2, 3, 4}, NoConstant, v);
+    if (const auto p = bare(bad))
       Run(*p, {1, 2, 3, 4}, NoConstant, v);
   }
 }
@@ -848,8 +877,36 @@ static void Kept() {
   CHECK(kept.differ == 0 && refused > 1000 && kept.kept > 200000);
 }
 
+// Port 2276: DepthReplaces against what the console does with one pixel's depth, for every control word and every pair of values.
+static void DepthReplaced() {
+  int yes = 0, stencil = 0;
+  for (uint32_t word = 0; word < 1u << 12; ++word) {
+    const uint32_t dc = (word & 0xFFu) | (word >> 8 & 7u) << 8 | (word >> 11) << 11;  // the low byte, the stencil's function, one of its operations
+    bool always = true;
+    for (int was = 0; was < 3; ++was)
+      for (int now = 0; now < 3; ++now)
+        for (int marked = 0; marked < 2; ++marked) {
+          const uint32_t sf = dc >> 8 & 7u, zf = dc >> 4 & 7u;
+          const auto passes = [](uint32_t f, int a, int b) { return ((a < b && (f & 1)) || (a == b && (f & 2)) || (a > b && (f & 4))); };
+          const bool seen = (!(dc & 1u) || passes(sf, 1, marked)) && (!(dc & 2u) || passes(zf, now, was));
+          const int is = seen && (dc & 2u) && (dc & 4u) ? now : was;
+          always &= is == now;
+        }
+    if (DepthReplaces(dc)) {
+      ++yes;
+      CHECK(always);
+    } else if (dc & 1u) {
+      stencil += always;  // (refused all the same: the stencil's own values are in the image)
+    } else {
+      CHECK(!always || (dc >> 4 & 7u) == 5u);  // ("not equal" leaves the new value too, and is no pass's: refused)
+    }
+  }
+  CHECK(yes == 4 * 16 && stencil > 0);
+}
+
 int main() {
   AlphaTests();
+  DepthReplaced();
   Kept();
   Shaders();
   Covers();

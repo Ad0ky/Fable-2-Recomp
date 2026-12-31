@@ -85,7 +85,36 @@ VEC_CASTS = r'(?:\(simde__m128i\*\)|\(simde__m128d?\*\)|\(float\*\)|\(double\*\)
 MACRO_WRITES = os.environ.get('RENUT_RAW_MACRO_WRITES', '1') != '0'
 
 
+# Port 2436 (F3NX, YottaImoto, 2026-12-30; its 1.0.3, Fallout 3's props flying and bodies stretching: port 900's vctsxs, found there on
+# its own): a list of the ways to write a register is only as good as the list, so the question is asked the other way round: every
+# mention that is no plain load and no element read counts as a write. The same for the scalar register of a stack word that is
+# handed on ('fwd'): its write is seen anywhere in the line, as in REX_DEAD_DEF(r3, l_r3.s64 = ...) or `x.u64 |= ...`, not only at the
+# line's start. Exact: a pair less at worst (Katamari's copies: the same text). RENUT_RAW_ANY_MENTION=0: the lists, as before
+# (SSASR_NATIVE_VEC_VIEWS=0 and RENUT_RAW_MACRO_WRITES=0 above say what the lists know: they do nothing without it).
+ANY_MENTION = os.environ.get('RENUT_RAW_ANY_MENTION', '1') != '0'
+
+
+def mentions_as_no_read(line, v):
+    """Whether V stands in the line as anything but a plain load (simde_mm_load*(V.view)) or an element that is read."""
+    name = re.escape(v)
+    if not re.search(r'\b' + name + r'\b', line):
+        return False
+    rest = re.sub(r'simde_mm_load\w*\((?:\((?:const )?(?:simde__m128[id]?|float|double) ?\*\))?' + name + r'\.\w+\)', '', line)
+    rest = re.sub(r'(?<![&\w.])(?<!\+\+)(?<!--)' + name + r'\.' + VEC_VIEWS_ALL + r'\[[^\[\]]*\](?!\s*(?:\+\+|--|(?:[-+*/%|&^]|<<|>>)?=(?!=)))', '', rest)
+    return re.search(r'\b' + name + r'\b', rest) is not None
+
+
+def writes_scalar(line, r):
+    """Whether the line can write the register R (scalar), wherever that stands in it."""
+    if not ANY_MENTION:
+        return re.match(r'^\s*' + re.escape(r) + r'\.\w+ = ', line) is not None
+    name = r'(?<![\w.])' + re.escape(r) + r'(?:\.\w+)?'
+    return re.search(name + r'\s*(?:\+\+|--|(?:[-+*/%|&^]|<<|>>)?=(?!=))|(?:\+\+|--|(?<!&)&)\s*' + name + r'(?!\w)', line) is not None
+
+
 def writes_vector(line, v):
+    if ANY_MENTION:
+        return mentions_as_no_read(line, v)
     if MACRO_WRITES and re.search(r'\bREX_[A-Z0-9_]+\(\s*' + re.escape(v) + r'\s*,', line):
         return True
     if VEC_VIEWS_ON:
@@ -173,7 +202,7 @@ def rewrite(body, opaque=False):
             if STOREISH.search(l) and not s.startswith('/*raw*/'):
                 break
             # the stored register or r1 written: stop
-            if re.match(r'^\s*(?:' + re.escape(src) + r'|' + reg_r1 + r')\.\w+ = ', l):
+            if writes_scalar(l, src) or writes_scalar(l, reg_r1):  # port 2436
                 break
     return out, counts, sorted(raws)
 

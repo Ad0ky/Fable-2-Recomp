@@ -1,0 +1,16 @@
+# banjo-nx (2026-12-30, banjo_gpu1_point_strip): the vertex shaders Nuts & Bolts draws point sprites with (every point pipeline of its
+# variant lists; not the twelve that export to memory, which a strip would do four times a point). tools/deko3d_glsl_opt.py pass pointstrip
+# gives these constant 915, the corners made in the vertex shader; the others keep their text, and with it their place in the shader cache. HASH
+9BC826BDDA1D7589
+D3F1ED301AEBFC00
+70179D8AA830C22A
+EF1990A414F89807
+24C11B6FE96BABD7
+169137D21D730676
+BBBFC82A960F5D3B
+437FCE71F3F26685
+5DFD59A19552C1F0
+1F81473E0BED2AF5
+537A2BA47A885A7E
+ABD6774D3E1A7331
+6F5E0CBB384E70B7

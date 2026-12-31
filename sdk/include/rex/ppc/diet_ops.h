@@ -514,6 +514,20 @@ inline float DoubleToSingleAnyMode(double d) noexcept {
   return float(d);
 }
 
+/// Port 2512 (nier-nx, LoLrD, 2026-12-30; tools/denormal_loads.py --stores): stfs of a value that came out of memory as a single: also in the
+/// one flush mode a double whose single is a denormal gives that single's bits, not a zero (a whole number that the game copies through
+/// a float register). Returned as the word. In the two modes it is the store above.
+REX_SMALL_HELPER uint32_t DoubleToSingleKept(double d) noexcept {
+#if defined(REX_FPCR_ONE_MODE)
+  const float converted = float(d);
+  if (converted != 0.0f) [[likely]] return std::bit_cast<uint32_t>(converted);  // (a NaN too)
+  if (__builtin_expect_with_probability((std::bit_cast<uint64_t>(d) << 1) == 0, 1, 0.9999)) return std::bit_cast<uint32_t>(converted);
+  return std::bit_cast<uint32_t>(detail::DoubleToSingleSlow(d));
+#else
+  return std::bit_cast<uint32_t>(DoubleToSingleAnyMode(d));
+#endif
+}
+
 /// sasrt-nx (codegen option fp_compares_modeless, 2026-10-12): the same idea for the scalar float instructions the
 /// generator still switched the mode for between VMX instructions.
 ///

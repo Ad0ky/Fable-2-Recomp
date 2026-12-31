@@ -196,6 +196,29 @@ REXCVAR_DEFINE_BOOL(renut_point_lean_gs, true, "Renut",
                     "5.8 ms of a combat frame with every interpolator written for each corner). Same pixels. false: the usual "
                     "geometry shader for every point sprite. Read at start")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// banjo-nx (2026-12-30): see shaders/host/point_sprite_gs.hlsl, RENUT_GS_FEW.
+REXCVAR_DEFINE_BOOL(banjo_gpu1_point_gs, true, "Banjo/GPU",
+                    "deko3d renderer: point sprites whose pixel shader reads no more than TEXCOORD0, TEXCOORD1, COLOR0 and the point "
+                    "coordinate (every particle of Nuts & Bolts) go through a geometry shader that writes only those, 14 words a corner (and the position) "
+                    "in place of 103. Same pixels. In-run A/B 4321. false: the usual geometry shader. Read at start")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(banjo_gpu1_point_vs, false, "Banjo/GPU",
+                    "With banjo_gpu1_point_gs: the vertex shaders of those point sprites write only what that geometry shader takes "
+                    "(constant 905, as without a geometry shader). Same pixels; these are shader variants of their own, compiled once "
+                    "when the cache does not have them. In-run A/B 4322. Off: no GPU time saved in Nuts & Bolts (-0.07 +- 0.06 ms), and "
+                    "32 more variants. Read at start")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// Off: Showdown Town on the console (r41_g9ab, 11 pairs) -0.10 +- 0.11 ms of the GPU: behind banjo_gpu1_point_gs the geometry shader costs no more.
+REXCVAR_DEFINE_BOOL(banjo_gpu1_point_strip, false, "Banjo/GPU",
+                    "deko3d renderer: point sprites (particles) drawn without a geometry shader: a strip of four corners with an instance a point, "
+                    "whose corner the vertex shader makes (constant 915). Same pixels. Only where the shader cache has the vertex shader's variant "
+                    "for it: nothing is compiled for it. In-run A/B 4324. Read at start")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(banjo_gpu1_depth_resolve_short, true, "Banjo/GPU",
+                    "deko3d renderer: the resolve of a single-sampled D24FS8 depth target with its words and stencil (Nuts & Bolts' scene depth, "
+                    "for its depth of field) by a shader for that case alone, 27 instructions in place of 51. Same pixels. In-run A/B 4323. "
+                    "Read at start")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 // ilomilo-nx (2026-11-25; renut-ultimate port 289): PA_CL_CLIP_CNTL's clip_disable honoured (render/draw.cpp
 // MakeKey, render/pipeline.cpp), and depth clamping for rectangle lists. Both tried for ilomilo's wedges in Ryujinx
 // (port 284 was the cause); neither changed its picture. Off: every draw clipped, as before.
@@ -413,6 +436,11 @@ REXCVAR_DEFINE_BOOL(renut_deko3d_sunk_stencil, true, "Renut/Enhancements",
                     "before. The same pixels. The console's own bench: 0.21 of the 0.28 ms such a clear takes at 1280x720, 4x. In-run "
                     "A/B 630")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(renut_zcull_own_depth, true, "Renut/Enhancements",
+                    "Port 2279, deko3d renderer with banjo_deko3d_zcull: the GPU's coarse depth (Zcull), which follows the rasterised depth, is "
+                    "dropped before a draw that replaces the depth from its pixel shader, and before the first draw behind such ones: it could "
+                    "leave out tiles that are to be seen (Devil May Cry 4: a blue picture in a cutscene). No other draw is touched. In-run A/B 2279")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(renut_covered_clears, true, "Renut/Enhancements",
                     "Port 1545, with renut_deko3d_sunk_clears: a clear of a colour target without multisampling waits for the target's next "
                     "use too, and is never sent when that is a draw proven to write every pixel of it (a pass that clears its target "
@@ -425,6 +453,14 @@ REXCVAR_DEFINE_BOOL(renut_draw_into_swap_image, false, "Renut/Enhancements",
                     "nothing: only where the frame is shown one to one, without a gamma ramp, frame generation or an overlay, and has "
                     "been drawn in the same place for some frames. The same pixels. Its image is taken from the display before that "
                     "pass, not at the present. In-run A/B 671. false: as before. Read at start")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// banjo-nx (2026-12-30, GPU time): port 1546 for the picture that leaves through the UI scale's target (render/ui_scale.cpp), which no clear
+// begins: the upscale writes every pixel of it. On: the image is asked for only when it is there already, so nothing waits a pass earlier.
+REXCVAR_DEFINE_BOOL(banjo_gpu4_ui_into_swap, true, "Banjo/Enhancements",
+                    "deko3d: after the 3D image's upscale the HUD is drawn straight into the display's image, and the present copies nothing: "
+                    "only where the frame is shown one to one, without a gamma ramp, frame generation or an overlay, and only when the "
+                    "display's next image is there without a wait (else that frame is copied as before). The same pixels. In-run A/B 4420. "
+                    "false: as before. Read at start")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 // renut-ultimate (2026-11-08): sasrt_deko3d_depth_resolve's decompress only when something reads the target.
 REXCVAR_DEFINE_BOOL(ultimate_deko3d_depth_resolve_lazy, true, "Banjo/Enhancements",
@@ -486,8 +522,8 @@ REXCVAR_DEFINE_BOOL(dishonored_renut_vertex_readable_check, true, "Banjo/Enhance
                     "From dishonored-nx: a vertex stream fill or fetch data copy whose range runs past the guest memory "
                     "the game committed converts the committed part and zeros the rest, where the read faulted the render "
                     "thread before (the Xbox 360's GPU reads whatever is there). Each fill asks the heap's page table (its "
-                    "lock and a walk over the range's pages). Off: the whole range read as before. The Switch only (the "
-                    "PC's heaps are not a plain offset from the base)")
+                    "lock and a walk over the range's pages). Off: the whole range read as before. (The Switch only until "
+                    "port 2355; on Windows too since)")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 // dishonored-nx (2026-10-31; port 106): a 2_10_10_10_FLOAT (7e3) target's pixel shader output clamped to the 7e3 range.
@@ -567,14 +603,23 @@ bool Deko3DSunkStencilOn() {  // port 1530
   static const bool on = REXCVAR_GET(renut_deko3d_sunk_stencil);
   return on;
 }
+bool Deko3DOwnDepthZcullOn() {  // port 2279
+  static const bool on = REXCVAR_GET(renut_zcull_own_depth);
+  return on;
+}
 bool Deko3DCoveredClearsOn() {  // port 1545
   static const bool on = REXCVAR_GET(renut_covered_clears) && REXCVAR_GET(renut_deko3d_sunk_clears);
   return on;
 }
-bool DrawIntoSwapImageOn() {  // port 1546
+bool PassIntoSwapImageOn() {  // port 1546
   static const bool on = REXCVAR_GET(renut_draw_into_swap_image);
   return on;
 }
+bool UiIntoSwapImageOn() {  // banjo-nx (2026-12-30)
+  static const bool on = REXCVAR_GET(banjo_gpu4_ui_into_swap);
+  return on;
+}
+bool DrawIntoSwapImageOn() { return PassIntoSwapImageOn() || UiIntoSwapImageOn(); }
 bool Deko3DDepthResolveOn() {
   static const bool on = REXCVAR_GET(sasrt_deko3d_depth_resolve);
   return on;
@@ -645,6 +690,22 @@ bool IlomiloGsNoClipOn() {
 }
 bool PointLeanGsOn() {  // port 1148
   static const bool on = REXCVAR_GET(renut_point_lean_gs);
+  return on;
+}
+bool PointFewGsOn() {
+  static const bool on = REXCVAR_GET(banjo_gpu1_point_gs);
+  return on;
+}
+bool PointFewVsOn() {
+  static const bool on = REXCVAR_GET(banjo_gpu1_point_vs);
+  return on;
+}
+bool PointStripOn() {
+  static const bool on = REXCVAR_GET(banjo_gpu1_point_strip);
+  return on;
+}
+bool DepthResolveShortOn() {
+  static const bool on = REXCVAR_GET(banjo_gpu1_depth_resolve_short);
   return on;
 }
 bool TextureSignsOn_late_() {

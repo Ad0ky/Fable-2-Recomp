@@ -592,7 +592,7 @@ template <bool kWords = false>
   CachedStream *copies[kMaxVertexStreams] = {};
   const HostVertexLayout &layout = declaration->layout;
   g_mesh_binds_valid = false;
-  if (!WholeGeometryLocked(device, call, *vs, strides, layout, layout_hash, geometry, copies)) [[unlikely]]
+  if (!WholeGeometryLocked(device, call, *vs, strides, layout, layout.copy_hash, geometry, copies)) [[unlikely]]
     return ShortRanges(device, call, geometry, copies, made);
   const bool mesh_binds = g_mesh_binds_valid;
   // Behind it: what is bound, and the epochs.
@@ -822,7 +822,7 @@ template <bool kWords = false>
     f.vs_texture_fetch = reads.texture_fetches != 0;
   if (f.vs_texture_fetch) [[unlikely]]
     VertexTextureBarrierLocked();
-  EmitFastDraw(cmd, geometry, true, base, whole_place, fw, ft, draw_streams);
+  EmitFastDraw(cmd, geometry, true, base, whole_place, fw, ft, draw_streams, ps ? nullptr : vs);
   // What the next draw finds.
   const uint64_t seq = chain.seq;
   f.seq = f.spec_held_seq = f.clip_kept_seq = seq;

@@ -57,6 +57,7 @@ StatsWindow ReadStatsWindow();
  */
 struct StatsRanges {
   uint64_t hits = 0;
+  uint64_t inside = 0;  // of them: a part of a kept range (port 2437)
   uint64_t failures = 0;
   uint64_t bytes_ram = 0;
   uint64_t bytes_disk = 0;

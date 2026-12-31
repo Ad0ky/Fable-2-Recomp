@@ -20,8 +20,9 @@
 #endif
 #include <rex/platform.h>
 #if REX_PLATFORM_SWITCH
-// tabletennis-nx: libnx's (its Handle is a u32; INVALID_HANDLE 0): no loader handle means an emulator.
-extern "C" uint32_t envGetOwnProcessHandle(void);
+// guest_memory_switch.h: true where no data abort reaches the program (an emulator; port 2510: not an installed title on a console,
+// which has no loader's handle either).
+extern "C" bool RexGmEagerViews(void);
 #endif
 #if REX_PLATFORM_WIN32
 #include "../core/platform_win.h"  // port 193: VirtualQuery for the guest crash report
@@ -390,12 +391,12 @@ void NoteHostStoreCards(u32 guest_address, u32 length) noexcept {
   // retries the instruction (exception_handler_switch.cpp, step 0).
   //
   // tabletennis-nx (2026-12-12): not under an emulator. Ryujinx delivers no data aborts to the homebrew's
-  // handler (guest_memory_switch.cpp, EagerViews: no loader handle), so there the first touch of uncommitted
+  // handler (guest_memory_switch.cpp, EagerViews), so there the first touch of uncommitted
   // physical memory ended the process. Table Tennis reads through a stray pointer (the heap's 0xCD fill: a slot
   // constructor reads its own field +824 before it is set) into physical memory nothing allocated: the console's
   // handler commits that chunk, Ryujinx ended the game 15 s in. Under an emulator all of it is committed at the
   // start, as on the PC (each chunk mapped into the views at once: EagerViews).
-  if (REXCVAR_GET(switch_emulator_commit_physical) && envGetOwnProcessHandle() == 0 &&
+  if (REXCVAR_GET(switch_emulator_commit_physical) && RexGmEagerViews() &&
       !rex::memory::AllocFixed(heaps_.physical.TranslateRelative(0), heaps_.physical.heap_size(),
                                rex::memory::AllocationType::kCommit, rex::memory::PageAccess::kReadWrite))
     REXSYS_WARN("switch_emulator_commit_physical: the physical memory could not be committed whole; its pages are committed as the "
@@ -1918,6 +1919,17 @@ namespace {
 // caller can be named. At most 24 such lines in a run.
 std::atomic<uint32_t> g_alloc_failure_lines{0};
 
+// Port 2551 (itsv1eds's watchdogs-nx, 2026-12-25): the lines a heap writes for a request without room, the first eight and then every
+// second as many. A title that fills its caches until a request fails asks again at every file and every frame, and each answer wrote two
+// or three lines to the card (an error line is written through at once): the log, not the heap, was what the thread waited for.
+constexpr bool RareLine(uint32_t number) { return number <= 8 || (number & (number - 1)) == 0; }
+static_assert(RareLine(1) && RareLine(8) && !RareLine(9) && !RareLine(15) && RareLine(16) && !RareLine(1000) && RareLine(1024));
+template <typename... Args>
+[[gnu::cold, gnu::noinline]] void AllocFailureLine(std::atomic<uint32_t>& failures, fmt::format_string<Args...> what, Args&&... args) {
+  const uint32_t number = failures.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (RareLine(number)) REXSYS_ERROR("{} (failure {} of its kind)", fmt::format(what, std::forward<Args>(args)...), number);
+}
+
 [[gnu::cold]] std::string HostCallChain() {
   std::string out;
 #if REX_PLATFORM_SWITCH
@@ -2097,7 +2109,8 @@ bool BaseHeap::AllocRange(uint32_t low_address, uint32_t high_address, uint32_t 
   low_address = range.low_address;
   high_address = range.high_address;
   if (!range.ok) {
-    REXSYS_ERROR("BaseHeap::Alloc invalid requested {}", range.why ? range.why : "range");
+    static std::atomic<uint32_t> failures{0};  // port 2551
+    AllocFailureLine(failures, "BaseHeap::Alloc invalid requested {}", range.why ? range.why : "range");
     return false;
   }
   uint32_t low_page_number = range.low_page;
@@ -2105,7 +2118,8 @@ bool BaseHeap::AllocRange(uint32_t low_address, uint32_t high_address, uint32_t 
 
   uint32_t available_page_count = high_page_number - low_page_number + 1;
   if (!page_count || page_count > available_page_count) {
-    REXSYS_ERROR("BaseHeap::Alloc page count too big for requested range");
+    static std::atomic<uint32_t> failures{0};  // port 2551
+    AllocFailureLine(failures, "BaseHeap::Alloc page count too big for requested range");
     log_failure("page count too big", page_count, low_page_number, high_page_number);
     return false;
   }
@@ -2155,7 +2169,8 @@ bool BaseHeap::AllocRange(uint32_t low_address, uint32_t high_address, uint32_t 
   }  // port 474: the scan
   if (start_page_number == UINT_MAX || end_page_number == UINT_MAX) {
     // Out of memory.
-    REXSYS_ERROR("BaseHeap::Alloc failed to find contiguous range");
+    static std::atomic<uint32_t> failures{0};  // port 2551
+    AllocFailureLine(failures, "BaseHeap::Alloc failed to find contiguous range");
     log_failure("no contiguous range", page_count, low_page_number, high_page_number);
     assert_always("Heap exhausted!");
     return false;
@@ -2554,8 +2569,9 @@ bool PhysicalHeap::Alloc(uint32_t size, uint32_t alignment, uint32_t allocation_
   uint32_t parent_address;
   if (!parent_heap_->AllocRange(parent_heap_start, parent_heap_end, size, alignment,
                                 allocation_type, protect, top_down, &parent_address)) {
-    REXSYS_ERROR("PhysicalHeap::Alloc unable to alloc physical memory in parent heap: {} KB, heap {:08X}, alignment {:X}",
-                 size >> 10, heap_base_, alignment);  // port 1764 (svr2007-nx)
+    static std::atomic<uint32_t> failures{0};  // port 2551
+    AllocFailureLine(failures, "PhysicalHeap::Alloc unable to alloc physical memory in parent heap: {} KB, heap {:08X}, alignment {:X}",
+                     size >> 10, heap_base_, alignment);  // port 1764 (svr2007-nx)
     return false;
   }
 
@@ -2588,8 +2604,9 @@ bool PhysicalHeap::AllocFixed(uint32_t base_address, uint32_t size, uint32_t ali
   // TODO(benvanik): flag for ensure-not-committed?
   uint32_t parent_base_address = GetPhysicalAddress(base_address);
   if (!parent_heap_->AllocFixed(parent_base_address, size, alignment, allocation_type, protect)) {
-    REXSYS_ERROR("PhysicalHeap::AllocFixed unable to alloc physical memory in parent heap: {} KB, heap {:08X}, alignment {:X}",
-                 size >> 10, heap_base_, alignment);  // port 1764 (svr2007-nx)
+    static std::atomic<uint32_t> failures{0};  // port 2551
+    AllocFailureLine(failures, "PhysicalHeap::AllocFixed unable to alloc physical memory in parent heap: {} KB, heap {:08X}, alignment {:X}",
+                     size >> 10, heap_base_, alignment);  // port 1764 (svr2007-nx)
     return false;
   }
 
@@ -2627,8 +2644,9 @@ bool PhysicalHeap::AllocRange(uint32_t low_address, uint32_t high_address, uint3
   uint32_t parent_address;
   if (!parent_heap_->AllocRange(parent_low_address, parent_high_address, size, alignment,
                                 allocation_type, protect, top_down, &parent_address)) {
-    REXSYS_ERROR("PhysicalHeap::AllocRange unable to alloc physical memory in parent heap: {} KB, heap {:08X}, alignment {:X}",
-                 size >> 10, heap_base_, alignment);  // port 1764 (svr2007-nx)
+    static std::atomic<uint32_t> failures{0};  // port 2551
+    AllocFailureLine(failures, "PhysicalHeap::AllocRange unable to alloc physical memory in parent heap: {} KB, heap {:08X}, alignment {:X}",
+                     size >> 10, heap_base_, alignment);  // port 1764 (svr2007-nx)
     return false;
   }
 
@@ -2678,7 +2696,22 @@ bool PhysicalHeap::Decommit(uint32_t address, uint32_t size) {
   return BaseHeap::Decommit(address, size);
 }
 
+// Port 2557: see SetPhysicalFreeHook.
+static std::atomic<void (*)(uint32_t, uint32_t)> g_physical_free_hook{nullptr};
+void SetPhysicalFreeHook(void (*hook)(uint32_t physical_address, uint32_t size)) {
+  g_physical_free_hook.store(hook, std::memory_order_release);
+}
+
 bool PhysicalHeap::Release(uint32_t base_address, uint32_t* out_region_size) {
+  uint32_t freed_size = 0;
+  if (!ReleaseRegion(base_address, out_region_size, freed_size))
+    return false;
+  if (auto* const hook = g_physical_free_hook.load(std::memory_order_acquire); hook && freed_size)
+    hook(GetPhysicalAddress(base_address), freed_size);
+  return true;
+}
+
+bool PhysicalHeap::ReleaseRegion(uint32_t base_address, uint32_t* out_region_size, uint32_t& freed_size) {
   // port 724
   static std::atomic<int8_t> one_lock_slot{0};  // port 1178
   const bool one_lock = ::rex::LatchedFlag(one_lock_slot, [] { return bool(REXCVAR_GET(memory_physical_one_lock)); });
@@ -2688,6 +2721,7 @@ bool PhysicalHeap::Release(uint32_t base_address, uint32_t* out_region_size) {
       auto callback_lock = global_critical_region_.Acquire();
       uint32_t region_size;
       if (QuerySize(base_address, &region_size)) {
+        freed_size = region_size;
         TriggerCallbacks(std::move(callback_lock), base_address, region_size, true, true);
       }
     }
@@ -2717,6 +2751,7 @@ bool PhysicalHeap::Release(uint32_t base_address, uint32_t* out_region_size) {
   // thus callback handlers will keep considering this range valid forever.
   uint32_t region_size;
   if (QuerySize(base_address, &region_size)) {
+    freed_size = region_size;
     TriggerCallbacks(std::move(global_lock), base_address, region_size, true, true);
   }
 

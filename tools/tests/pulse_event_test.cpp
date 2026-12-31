@@ -288,6 +288,14 @@ void Cases() {
 
 std::atomic<bool> g_stop{false};
 std::atomic<uint64_t> g_rounds{0};
+std::atomic<int> g_out{0};
+// The end of a ping-pong's thread (2026-12-31): it sets the event until the other one is out too. With one side doing so for a while the other could be
+// left waiting for good: stopped behind its last value and before its look at g_stop, while this one had begun a round more (seen twice on a loaded PC).
+template <typename E>
+void LeaveTogether(E& ev) {
+  g_out.fetch_add(1);
+  while (g_out.load() < 2) ev.Set(), std::this_thread::sleep_for(milliseconds(1));
+}
 
 std::vector<std::thread> Barrier() {
   constexpr int kWorkers = 7;  // Tekken 6: the main XThread + 6 workers
@@ -346,6 +354,7 @@ std::vector<std::thread> PingPong() {
       cv.WaitValue(1);
       cv.SetValue(0);
     }
+    LeaveTogether(cv.ev);
   });
   threads.emplace_back([] {  // main
     while (!g_stop.load()) {
@@ -353,7 +362,7 @@ std::vector<std::thread> PingPong() {
       cv.WaitValue(0);
       g_rounds.fetch_add(1);
     }
-    for (int i = 0; i < 1000; ++i) cv.ev.Set(), std::this_thread::sleep_for(milliseconds(1));
+    LeaveTogether(cv.ev);
   });
   return threads;
 }
@@ -361,10 +370,14 @@ std::vector<std::thread> PingPong() {
 bool RunPattern(const char* name, std::vector<std::thread> (*start)(), int secs) {
   g_stop = false;
   g_rounds = 0;
+  g_out = 0;
   auto threads = start();
   uint64_t last = 0;
-  for (int s = 0; s < secs; ++s) {
-    std::this_thread::sleep_for(std::chrono::seconds(1));
+  for (int s = 0; s <= secs; ++s) {
+    if (s < secs)
+      std::this_thread::sleep_for(std::chrono::seconds(1));
+    else  // up to the stop: a release lost since the last look would be made good by LeaveTogether, and not be seen
+      for (int ms = 0; ms < 1000 && g_rounds.load() == last; ++ms) std::this_thread::sleep_for(milliseconds(1));
     const uint64_t now = g_rounds.load();
     if (now == last) {
       std::printf("%s %s: no round for 1 s after %llu rounds (a lost wake-up); releases taken by a later waiter %llu\n",

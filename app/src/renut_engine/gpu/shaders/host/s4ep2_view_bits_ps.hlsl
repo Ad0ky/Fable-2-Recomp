@@ -5,7 +5,9 @@
 // view and that through an 8_8_8_8 one (its "24<-3F" and "06<-24" pairs, 70-600 a 10 s window).
 // Layouts (as Xenos stores them, R in the low bits): 8_8_8_8 R 0-7, G 8-15, B 16-23, A 24-31; 2_10_10_10_FLOAT R 0-9,
 // G 10-19, B 20-29, A 30-31; 32_FLOAT one IEEE float.
-// g_Push.param0 is the mode: 3 = 32_FLOAT drawn, read as 8_8_8_8; 4 = 7e3 drawn, read as 32_FLOAT.
+// g_Push.param0 is the mode: 3 = 32_FLOAT drawn, read as 8_8_8_8; 4 = 7e3 drawn, read as 32_FLOAT. Port 2321 (LP2-nx, ramonDias07,
+// 2026-12-30: Lost Planet 2's luminance chain, 160x90 and 64x64): 5 = 8_8_8_8 drawn, 6 = 2_10_10_10 drawn, each read as 32_FLOAT;
+// 7 = 32_FLOAT drawn, read as 2_10_10_10 (render/view_bits_rule.h).
 // g_Push.param1 is 2^bias of the drawn target when the host target holds its colour without the bias, else 1
 // (blur_renut_target_bias_rgb on: the target holds the biased colour, as the EDRAM does).
 // The pixel plus g_Push.translate is the source texel; present_vs draws the fullscreen triangle.
@@ -33,6 +35,23 @@ float4 main(float4 position : SV_Position) : SV_Target0
         const uint a2 = uint(round(clamp(c.a, 0.0, 1.0) * 3.0)) & 3u;
         const uint w = f10.r | (f10.g << 10u) | (f10.b << 20u) | (a2 << 30u);
         return float4(asfloat(w), 0.0, 0.0, 1.0);
+    }
+    if (mode == 5)
+    {
+        const uint4 v8 = uint4(round(saturate(float4(c.rgb * g_Push.param1, c.a)) * 255.0));
+        return float4(asfloat(v8.r | (v8.g << 8u) | (v8.b << 16u) | (v8.a << 24u)), 0.0, 0.0, 1.0);
+    }
+    if (mode == 6)
+    {
+        const uint3 v10 = uint3(round(saturate(c.rgb * g_Push.param1) * 1023.0));
+        const uint v2 = uint(round(saturate(c.a) * 3.0));
+        return float4(asfloat(v10.r | (v10.g << 10u) | (v10.b << 20u) | (v2 << 30u)), 0.0, 0.0, 1.0);
+    }
+    if (mode == 7)
+    {
+        const uint f = g_Push.param1 == 1.0 ? asuint(c.r) : asuint(c.r * g_Push.param1);
+        return float4(float(f & 0x3FFu) / 1023.0, float((f >> 10u) & 0x3FFu) / 1023.0, float((f >> 20u) & 0x3FFu) / 1023.0,
+                      float(f >> 30u) / 3.0);
     }
     // mode 3: the float's bits as four bytes (no arithmetic on it when the scale is 1: a denormal or NaN keeps its bits).
     const uint w = g_Push.param1 == 1.0 ? asuint(c.r) : asuint(c.r * g_Push.param1);

@@ -28,7 +28,8 @@ REXCVAR_DEFINE_UINT32(user_country, 103, "Kernel", "User's country ID");
 REXCVAR_DEFINE_BOOL(xam_offline_answers, true, "Kernel",
                     "Port 582 (upstream v0.13.0): XamGetLanguage returns the console's language (as XGetLanguage), "
                     "XNetLogonGetTitleID 0 and XamUserGetAgeGroup X_ERROR_FUNCTION_FAILED, as an offline console does "
-                    "(the stubs returned whatever r3 held). false: as before")
+                    "(the stubs returned whatever r3 held); port 2232: XamXStudioRequest E_INVALIDARG; port 2330: XNetStartupEx starts as "
+                    "XNetStartup does, XNetGetSystemLinkPort is 3074. false: as before")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 // TODO(gibbed): put these forward decls in a header somewhere.

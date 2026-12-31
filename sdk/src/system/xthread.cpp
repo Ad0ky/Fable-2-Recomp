@@ -33,6 +33,7 @@
 #include <rex/runtime.h>
 #include <rex/stream.h>
 #include <rex/thread/zero_sleep_rule.h>  // port 1227
+#include <rex/system/entry_frame.h>  // port 2391 (tested)
 #include <rex/system/kernel_state.h>
 #include <rex/system/function_dispatcher.h>
 #include <rex/system/thread_state.h>
@@ -69,6 +70,12 @@ REXCVAR_DECLARE(bool, kernel_suspend_counts_signed);  // port 978 (xboxkrnl_thre
 REXCVAR_DEFINE_BOOL(ssasr_thread_start_names, true, "Threading",
                     "An unnamed guest thread named XT@<start address>#<id> (switch_thread_cores / _priorities "
                     "entries \"@XXXXXXXX=...\" place it by its start); false: XThread<id>, as before");
+// Port 2391: rex/system/entry_frame.h.
+REXCVAR_DEFINE_BOOL(kernel_thread_entry_frame, true, "Kernel",
+                    "A guest thread's first function finds a zeroed frame above its own, where the stack's back chain ends, as on "
+                    "the console. false: it starts at the stack's top itself, as before, and a game that walks its own back "
+                    "chain reads the guard page over the stack (LEGO games stop at their start)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 // Port 1271 (MPayne3-nx, maafeu, 2026-12-26): rex/system/thread_name_rule.h.
 REXCVAR_DEFINE_STRING(switch_thread_name_trampoline, "", "Threading",
                       "With ssasr_thread_start_names: the guest function (hexadecimal, as in the name XT@...) an engine starts "
@@ -1018,6 +1025,14 @@ void XThread::Execute() {
     ctx->r10.u64 = args[7];
 
   ctx->fpscr.InitHost();
+
+  // Port 2391 (rex/system/entry_frame.h): the zeroed frame over the first function's, where the back chain ends.
+  if (guest_thread_ && REXCVAR_GET(kernel_thread_entry_frame)) {
+    if (const uint32_t frame = EntryFrame(ctx->r1.u32, stack_base_, stack_limit_)) {
+      std::memset(memory->TranslateVirtual(frame), 0, kEntryFrameBytes);
+      ctx->r1.u64 = frame;
+    }
+  }
 
   // Convert this host thread to a fiber so SwitchTo works bidirectionally.
   // Required on Windows before any CreateFiber; provides the fallback handle

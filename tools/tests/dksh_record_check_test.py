@@ -32,6 +32,8 @@ static bool g_check = true;
 #define REXCVAR_GET(x) g_check
 constexpr uint32_t kDkshMagic = 0x48534B44u, kZstdMagic = 0xFD2FB528u;
 constexpr char kCacheTag[16] = "uam110-sw8-bnx7";
+// Port 2480's reads that are tried again have their own test (dksh_card_read_test.py).
+static bool CardRead(FILE *f, long at, void *out, size_t size, int = 0) { return std::fseek(f, at, SEEK_SET) == 0 && std::fread(out, 1, size, f) == size; }
 struct DkshCache { FILE *file = nullptr; std::unordered_map<uint64_t, std::pair<long, uint32_t>> index; long end = 0; long records_at = 24; std::string path; };
 '''
 MAIN = r'''
@@ -106,7 +108,7 @@ def main():
     for what, good in (
             ('the read without the lock asks for the key', 'ReadDkshUnlocked(c.path, offset, key, dksh' in lookup),
             ('the read under the lock makes the index again, once', re.search(
-                r'if \(other && !c\.index_made_again\).*?index_made_again = true;.*?index\.clear\(\);\s*WalkCacheRecords\(c, c\.records_at, c\.end\);',
+                r'if \(other && !c\.index_made_again\).*?index_made_again = true;.*?index\.clear\(\);[^;]*;[^;]*?WalkCacheRecords\(c, c\.records_at, c\.end, &unread\);',
                 lookup, re.S) is not None),
             ('the image in memory is asked too', 'RecordHeadIs(image->data() + at - kRecordHead, key, uint32_t(size))' in t)):
         print('ok   ' if good else 'FAIL ', what)

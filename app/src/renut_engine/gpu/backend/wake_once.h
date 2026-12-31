@@ -25,6 +25,7 @@
 extern "C" bool RexSwitchWaitIfEqual(volatile uint32_t *word, uint32_t value, int64_t ns);  // sdk/src/core/threading_switch.cpp
 extern "C" void RexSwitchWakeAddress(volatile uint32_t *word, int32_t count);
 #else
+#include <chrono>
 #include <condition_variable>
 #include <mutex>
 #endif
@@ -40,6 +41,7 @@ public:
 #if defined(__SWITCH__)
   static_assert(sizeof(std::atomic<uint32_t>) == sizeof(uint32_t));
   void Sleep(uint32_t was) { RexSwitchWaitIfEqual(reinterpret_cast<volatile uint32_t *>(&word_), was, -1); }  // until a wake, if the word is 'was' still
+  void SleepFor(uint32_t was, int64_t ns) { RexSwitchWaitIfEqual(reinterpret_cast<volatile uint32_t *>(&word_), was, ns); }  // port 2363: or so long
   void Wake(bool all) {
     word_.fetch_add(1, std::memory_order_seq_cst);
     RexSwitchWakeAddress(reinterpret_cast<volatile uint32_t *>(&word_), all ? -1 : 1);
@@ -51,6 +53,11 @@ private:
     std::unique_lock lock(mutex_);
     if (word_.load(std::memory_order_seq_cst) == was)
       cv_.wait(lock);
+  }
+  void SleepFor(uint32_t was, int64_t ns) {  // port 2363: or so long
+    std::unique_lock lock(mutex_);
+    if (word_.load(std::memory_order_seq_cst) == was)
+      cv_.wait_for(lock, std::chrono::nanoseconds(ns));
   }
   void Wake(bool all) {
     word_.fetch_add(1, std::memory_order_seq_cst);

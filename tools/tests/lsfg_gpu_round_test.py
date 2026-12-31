@@ -62,8 +62,8 @@ check(not re.search(r'case 64[3-8]:[^;]*(?i:lsfg|frame generation|flow)', tuning
 check('sampler->mipFilter = DkMipFilter_Linear;' in lsfg and
       'dkCmdBufBindSamplerDescriptorSet(cmd, sampler_set_->gpu(), backend::sampler_descriptor_count);' in lsfg,
       'one sampler set, trilinear')
-check(lsfg.count('dkCmdBufBarrier(st.cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);') == 3,
-      'the frame\'s first and last barriers (and the check\'s) with the L2 flush')
+check(lsfg.count('dkCmdBufBarrier(st.cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);') == 6,
+      'the frame\'s first and last barriers (and the checks\': one, and port 2281\'s three) with the L2 flush')
 check('dkQueueSignalFence(queue, &st.ready[k], true);' in lsfg, 'the first fence flushes')
 check('dkCmdBufBarrier(st.present_cmd, DkBarrier_Full, DkInvalidateFlags_Image);' in lsfg, 'the present thread\'s full barrier')
 
@@ -76,8 +76,8 @@ check('const bool full_size = st.gen && (dgw != ow || dgh != oh) && ab == kAbSca
 check('if (blit || fw != w || fh != h)' in lsfg and
       'Blit(st.present_cmd, from, fw, fh, swap->textures[uint32_t(target)]->image, w, h);' in lsfg,
       'scale at present: the present thread\'s blit scales')
-check('const bool from_history = drawn || (history_key && ab != kAbRealFromHistory && same_size && plain_swap);' in lsfg,
-      'real from history: the key, the half, the same size, a plain swap format (or a picture drawn there)')
+check('const bool from_history = drawn || (history_key && ab != kAbRealFromHistory && same_size && plain_swap && fed && !bare);' in lsfg,
+      'real from history: the key, the half, the same size, a plain swap format (or a picture drawn there); port 2281: and the generator has this one')
 check('const bool same_size = st.gen && gw == ow && gh == oh;' in lsfg, 'real from history needs the generator at the '
       'display\'s size')
 
@@ -107,7 +107,7 @@ check('const bool out = direct >= 0 && st.image == (light_ ? motion_ : graph::hi
 # not at all: anything it lacks (its shaders' code, memory, a graph it does not know) leaves the whole chain running.
 check(re.search(r'REXCVAR_DEFINE_BOOL\(renut_lsfg_light, true, "Renut"', lsfg), 'renut_lsfg_light: on')
 light_src = read('app/src/renut_engine/gpu/backend/lsfg_light_draw.cpp')
-check('stored[2] = {g_smaa_vs_deko3d, g_lsfg_light_ps_deko3d};' in light_src and  # (port 1920: stored packed)
+check('stored[kShaders] = {g_smaa_vs_deko3d, g_lsfg_light_ps_deko3d, g_lsfg_flat_light_ps_deko3d};' in light_src and  # (port 1920: stored packed)
       'dksh[i] = DkshOf(unpacked[i].empty() ? stored[i] : std::span<const uint8_t>(unpacked[i]));' in light_src and
       re.search(r'if \(dksh\[i\]\.empty\(\)\) \{\s*why = [^;]*;\s*return nullptr;', light_src),
       'its two shaders are the build\'s own DKSH, in no cache on the card; none: refused')
@@ -171,8 +171,8 @@ check('if (!a || !b || a == b || width != w_ || height != h_ || schedule_.cycle 
       'SetHistory refuses other sizes and an odd cycle')
 check(re.search(r'layout_\.images\[i\]\.storage != backend::no_descriptor\)\s*return false;', lsfg),
       'SetHistory refuses a chain that stores into its history images')
-check('const bool no_blit_in = in_place && st.gen->InputIndex() == uint32_t(images.drawn) % 2u;' in lsfg and
-      re.search(r'if \(!no_blit_in\)\s*Blit\(st\.cmd, real, ow, oh, st\.gen->Input\(\), gw, gh\);', lsfg),
+check('const bool no_blit_in = !fed || (in_place && st.gen->InputIndex() == uint32_t(images.drawn) % 2u);' in lsfg and  # (port 2281)
+      re.search(r'if \(!no_blit_in\)\s*Blit\(st\.cmd, bare \? \*bare : real, ow, oh, st\.gen->Input\(\), gw, gh\);', lsfg),
       'the blit is left out only when the generator samples the very image drawn into, at its turn')
 check(re.search(r'const bool history_gone = st\.gen && st\.gen->ExternalHistory\(\) &&\s*'
                 r'!\(external && st\.gen->HasHistory\(images\.history\[0\], images\.history\[1\]\)\);', lsfg),
@@ -182,7 +182,7 @@ check(re.search(r'WaitPresentIdle\(\);  // a job may show from a history image o
 check('void SubmitFrame(plume::Deko3DSwapChain *swap, const DkImage &real, const FrameImages &images = {});' in header and
       'void BeforeDraw(uint32_t index);' in header, 'the header\'s calls')
 check('plume::RenderTextureDesc::Texture2D(out_w, out_h, 1, plume::RenderFormat::R8G8B8A8_UNORM);' in present and
-      'const bool draw_history = history_ready && lsfg_present::DrawIntoHistoryNow();' in present,
+      'const bool draw_history = !apart && history_ready && lsfg_present::DrawIntoHistoryNow();' in present,
       'present: two RGBA8 history targets, used when lsfg_present says so')
 check(re.search(r'if \(detail::StageSubmitPlanned\(s\)\)\s*\(void\)banjo::renut_gpu::record::StageCall\('
                 r'&StageLsfgBeforeDrawCall, &wait_for, sizeof\(wait_for\)\);\s*else\s*lsfg_present::BeforeDraw\(wait_for\);', present),
@@ -195,9 +195,9 @@ check('images.drawn = draw_history ? int(turn) : -1;' in present and '++g_lsfg_f
 check('bool StageSubmitPlanned(VideoState &s) { return StageSubmitOn(s); }' in video, 'video: StageSubmitOn for present.cpp')
 
 # The docked pair: a kept target shown from, and the 2D blit for same-format copies.
-check('const uint32_t wait_for = draw_history ? turn : 2u + turn;' in present and 'images.kept = keep ? int(2u + turn) : -1;' in present,
+check('const uint32_t wait_for = draw_history ? turn : 2u + kept_turn;' in present and 'images.kept = keep ? int(2u + kept_turn) : -1;' in present,
       'present: the kept target\'s number, for the wait and for lsfg_present')
-check(re.search(r'const bool keep = !draw_history && !history && lsfg_present::DrawIntoSlotNow\(\) && ensure\(g_lsfg_kept\[0\]\) &&'
+check(re.search(r'const bool keep = !draw_history && \(apart \|\| \(!history && lsfg_present::DrawIntoSlotNow\(\)\)\) && ensure\(g_lsfg_kept\[0\]\) &&'
                 r'\s*ensure\(g_lsfg_kept\[1\]\);', present),
       'present: kept targets only where no history image could take the picture, and only when both were made')
 check('return on && banjo::renut_gpu::g_ab_off.load(std::memory_order_relaxed) != kAbDrawIntoSlot;' in lsfg,
@@ -242,7 +242,7 @@ check('PutRow(s, label, key, choices, def, help);' in menu and re.search(
 check(re.search(r'if \(lines < 360 \|\| lines > 1080\)\s*return get\("renut_lsfg_max_height"\);', menu),
       'a size never picked shows what the shared key gives')
 check('if (s.key == "renut_lsfg_flow" && get(s.key) == "3")' in menu, 'the flow key\'s 3 shows as 4')
-table = menu[menu.find('inline const LsfgRowsText kLsfgRowsText[blur::kMenuLanguages] = {'):menu.find('// Ports 1118 and 1120')]
+table = menu[menu.find('inline const LsfgRowsText kLsfgRowsText[blur::kMenuLanguages] = {'):menu.find('// Ports 2281 and 2282')]
 entries = re.findall(r'\n    \{"', table)
 check(len(entries) == 12, f'the rows\' text in twelve languages ({len(entries)})')
 check(len(re.findall(r'"[^"\n]+", "[^"\n]+", "[^"\n]+", "[^"\n]*LSFG[^"\n]*",\n', table)) == 12,

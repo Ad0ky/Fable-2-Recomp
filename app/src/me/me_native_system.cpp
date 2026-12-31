@@ -10,7 +10,7 @@
 #include "me_native_system.h"
 #include "me_verify.h"
 #include "cpu/banjo_enhancements.h"
-#include "me_shader_identity.h"
+#include "me_vertex_fetch_selection.h"
 #include "me_shader_candidate_policy.h"
 #include "me_native_draw_extent_estimator.h"
 #include "me_pm4_runs.h"
@@ -3281,7 +3281,7 @@ class NativeGraphicsSystem final : public rex::system::IGraphicsSystem {
   }
 
   bool ComputeVertexIdentity(const masseffect::native::ShaderEntry* candidate) const {
-    return VertexShaderIdentityMatches(
+    return VertexShaderIdentityMatchesAnyOrder(  // Port 2475
         {ShaderIdentityStage::Vertex, vs_microcode_},
         {candidate->vertices ? ShaderIdentityStage::Vertex : ShaderIdentityStage::Pixel, candidate->microcode},
         candidate->elements, [](const auto& element) { return element.instruction; });
@@ -3361,7 +3361,7 @@ class NativeGraphicsSystem final : public rex::system::IGraphicsSystem {
     auto& cached = vs_identity_cache_[candidate];
     if (cached.first != vs_identity_generation_) {
       cached.first = vs_identity_generation_;
-      cached.second = VertexShaderIdentityMatches(
+      cached.second = VertexShaderIdentityMatchesAnyOrder(
           {ShaderIdentityStage::Vertex, vs_microcode_},
           {candidate->vertices ? ShaderIdentityStage::Vertex : ShaderIdentityStage::Pixel,
            candidate->microcode}, candidate->elements,

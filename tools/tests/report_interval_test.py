@@ -24,7 +24,7 @@ def check(what, ok):
 
 
 perf = open(os.path.join(BASE, 'sdk', 'src', 'ui', 'switch_perf.cpp'), encoding='utf-8').read()
-body = perf[perf.index('void Report(u64 elapsed_ticks'):]
+body = perf[perf.index('void WriteReport(u64 elapsed_ticks'):]
 check('Report() takes its interval from ReportInterval before anything uses it',
       re.search(r'\{\s*elapsed_ticks = g_report_interval\.Take\(elapsed_ticks, armGetSystemTick\(\), g_report_exact_interval\);\s*const double seconds',
                 body) is not None)

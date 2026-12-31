@@ -53,7 +53,9 @@ check(0 < fn.find('if (g_old_next) {') < fn.find('memcpy(reinterpret_cast<void*>
       < fn.find('memcpy(reinterpret_cast<void*>(d.old_src)'), 'the code goes back to a copy that was reused, before the data')
 check('if (static_cast<int>(i) == g_swap_data) continue;' in fn, 'the data has its own copy')
 take = c[c.find('extern "C" void* RexCodeBlocksTakeOldCopy('):]
-check('if (!g_swapped) return nullptr;' in take and 'info.perm == Perm_Rw && info.attr == 0' in take,
+# (port 2257: with a packed NRO it is the memory in front of the program; otherwise the range is empty, and Take gives nothing, without a swap)
+check('rex::old_copy::Piece range;' in take and '} else if (g_swapped) {' in take and 'range = {p.spare, p.spare_bytes};' in take
+      and 'if (!range.size ||' in read('sdk/src/ui/switch_old_copy.h') and 'info.perm == Perm_Rw && info.attr == 0' in take,
       'nothing is handed out without a swap, or that the kernel does not call plain heap')
 
 p = read('sdk/src/ui/switch_perf.cpp')

@@ -26,6 +26,10 @@ struct alignas(64) TextureEpochFilter {
     Pair &p = pairs[bucket / 64 % kWords];
     p = {p.either | bit, p.now | bit};
   }
+  void RaiseAll() {  // port 2556: every count was
+    for (Pair &p : pairs)
+      p = {~uint64_t(0), ~uint64_t(0)};
+  }
   void NextFrame() {
     for (Pair &p : pairs)
       p = {p.now, 0};

@@ -22,6 +22,7 @@
 #include <rex/audio/flags.h>
 #include <rex/audio/output_limit.h>  // port 933
 #include <rex/audio/pcm_out.h>  // port 1473
+#include <rex/audio/gap_fade.h>  // port 2515
 #include <rex/audio/late_fill.h>  // port 1030
 #include <rex/audio/repeat_mute.h>  // port 953
 #include <rex/audio/stall_diag.h>   // port 1189
@@ -106,6 +107,12 @@ REXCVAR_DEFINE_INT32(audio_switch_frames_in_queue, 10, "Audio",
                      "(cushion; 10 = 53 ms, 6 up to build 105). A longer queue lets the game wait without cutting the "
                      "output, at the cost of latency: masseffect_audio_wait_server_ms waits up to 30 ms; read "
                      "when the audio is opened");
+// Port 2351 (re_tasm2-nx, daitama, 2026-12-24): rex/audio/pump_refill.h.
+REXCVAR_DEFINE_INT32(audio_switch_refill_ticks, 8, "Audio",
+                     "With audio_switch_pump: while the queue is short of its cushion (audio_switch_frames_in_queue), every this many "
+                     "pump ticks one more frame is asked for, so that it is back about 0.3 s after a stall (8: a frame in 43 ms). "
+                     "0: only below two frames, as before; read when the game opens its sound")
+    .range(0, 64);
 // Port 1030 (Street12-NX): rex/audio/late_fill.h.
 REXCVAR_DEFINE_INT32(audio_switch_late_fill_ms, 0, "Audio",
                      "With audio_switch_pump: a buffer the device gave back waits up to this many milliseconds for the game's "
@@ -113,6 +120,11 @@ REXCVAR_DEFINE_INT32(audio_switch_late_fill_ms, 0, "Audio",
                      "good value). 0 (the default): filled at once, as before; off because it adds that much latency after a "
                      "late mix and has not been heard on a console; read when the audio is opened")
     .range(0, 36);
+// Port 2515 (FNV-NX): rex/audio/gap_fade.h.
+REXCVAR_DEFINE_BOOL(audio_switch_fade_gaps, true, "Audio",
+                    "Where the game's sound is late and the output has to play silence, the last sample is faded out over 32 (0.7 ms) and "
+                    "the sound after the hole faded in: no click at either end. Sound without a hole is not touched. false: cut off; "
+                    "read when the audio is opened");
 // blur-nx (2026-11-23): a test of the refused appends' second tries (the boot crash of 17:32:19 had three in a row).
 REXCVAR_DEFINE_INT32(blur_audout_fail_inject, 0, "Blur/Debug",
                      "Switch: every this many audout appends, one is refused here as audout did (0x1099) before it is "
@@ -144,6 +156,7 @@ constexpr uint32_t kBufferAllocBytes = (kBufferBytes + 0xFFF) & ~0xFFFu;
 
 // Port 953 (hydro-thunder-nx): the guest's blocks, and the repeat mute's buffer, as the header's constants.
 static_assert(rex::audio::RepeatMute::kBlockFrames == SwitchAudioDriver::kChannelSamples);
+static_assert(rex::audio::GapFade::kPairs == SwitchAudioDriver::kChannelSamples);  // port 2515
 static_assert(rex::audio::RepeatMute::kBlocks == kFramesPerBuffer);
 static_assert(rex::audio::RepeatMute::kBufferSamples == kBufferSamples * 2);
 
@@ -395,6 +408,8 @@ struct SwitchAudioSystem::Output {
   std::unique_ptr<BufferLog> buffer_log;  // port 953: audio_switch_buffer_log, null when off
   rex::audio::RepeatMute repeat_mute;     // port 953: audio_switch_mute_repeats
   bool mute_repeats = false;
+  rex::audio::GapFade gap_fade;  // port 2515: audio_switch_fade_gaps
+  bool fade_gaps = true;
   std::unique_ptr<rex::audio::AudioStallDiag> stall_diag;  // port 1189: audio_diag_stalls, null when off
   uint32_t frames_missing_total = 0;                       // port 1189: the output thread's own count
   Thread thread{};
@@ -459,6 +474,8 @@ X_STATUS SwitchAudioSystem::CreateDriver([[maybe_unused]] size_t index,
     return X_STATUS_UNSUCCESSFUL;
   }
   auto driver = new SwitchAudioDriver(memory_, semaphore);
+  driver->refill.Set(uint32_t(std::clamp(REXCVAR_GET(audio_switch_refill_ticks), 0, 64)), kFramesPerBuffer,
+                     output_->frames_in_queue, kMinQueuedFrames);  // port 2351
   {
     std::lock_guard<std::mutex> guard(drivers_mutex_);
     drivers_.push_back(driver);
@@ -480,6 +497,7 @@ void SwitchAudioSystem::DestroyDriver(AudioDriver* driver) {
 bool SwitchAudioSystem::StartOutput() {
   auto output = std::make_unique<Output>();
   output->mute_repeats = REXCVAR_GET(audio_switch_mute_repeats);  // port 953
+  output->fade_gaps = REXCVAR_GET(audio_switch_fade_gaps);  // port 2515
   if (REXCVAR_GET(audio_switch_buffer_log)) output->buffer_log = std::make_unique<BufferLog>();  // port 953
   rex::audio::NoteCallbackTimes(output->buffer_log != nullptr);  // port 1314
   output->pump = REXCVAR_GET(audio_switch_pump);
@@ -700,6 +718,10 @@ struct SwitchAudioSystem::Mixed {
     }
     if (track_gaps) [[unlikely]]
       NoteGuestGap(output.last_frame_sounding, output.gap_frames, AnySample(mix), frame_missing || drivers_.empty());
+    if (!filled && !mute && output.fade_gaps) [[unlikely]] {  // port 2515 (a client short of its sound beside one that has it: cut off)
+      output.gap_fade.Hole(pcm);
+      continue;
+    }
     if (!filled || mute) [[unlikely]] {
       std::memset(pcm, 0, kSamples * sizeof(s16));
     } else if (output.output_gain != 1.0f) [[unlikely]] {
@@ -707,6 +729,7 @@ struct SwitchAudioSystem::Mixed {
     } else {
       rex::audio::MixToPcm(mix, pcm, kSamples, mixed.seen);
     }
+    output.gap_fade.Sound(pcm);  // port 2515
   }
 }
 
@@ -748,10 +771,12 @@ void SwitchAudioSystem::FillAndAppend(size_t buffer_index) {
         if (there) [[likely]] {
           ++mixed.frames_mixed;
           driver->missing_run = 0;
+          output.gap_fade.Sound(pcm);  // port 2515
         } else {
           ++mixed.frames_missing;
           ++driver->missing_run;
-          std::memset(pcm, 0, kSamples * sizeof(s16));
+          if (output.fade_gaps) output.gap_fade.Hole(pcm);
+          else std::memset(pcm, 0, kSamples * sizeof(s16));
         }
         if (track_gaps) [[unlikely]] NoteGuestGap(output.last_frame_sounding, output.gap_frames, sounded, !there);
       }
@@ -851,6 +876,9 @@ void SwitchAudioSystem::PumpTick() {
     }
     if (queued_at_tick < kMinQueuedFrames) {
       driver->RequestFrame();  // the queue has emptied: one more to catch up
+    }
+    if (driver->refill.Tick(queued_at_tick)) [[unlikely]] {
+      driver->RequestFrame();  // port 2351: short of its cushion
     }
   }
 }

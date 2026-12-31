@@ -11,7 +11,9 @@
 int main() {
   int failed = 0;
   std::mt19937 rng(11);
-  for (const uint32_t raises : {0u, 1u, 6u, 40u, 400u}) {
+  uint32_t alls = 0;
+  for (const uint32_t raises : {0u, 1u, 6u, 40u, 400u, 1000u, 1006u}) {
+    const bool all = raises >= 1000;
     static renut::gpu::TextureEpochFilter filter;
     filter = {};
     std::vector<uint32_t> page(4096), va(4096);
@@ -24,9 +26,18 @@ int main() {
     for (Answer &a : answers)
       a = {uint32_t(rng() % 4096), uint32_t(rng() % 4096), 0, 0, frame};
     for (int f = 0; f < 400; ++f) {
-      uint32_t left = raises;
+      uint32_t left = raises % 1000;
       for (int step = 0; step < 900; ++step) {
-        if (left && rng() % 900 < raises) {  // (a texture's page and address are raised together, or one of them alone)
+        if (all && rng() % 200000 == 0) {  // port 2556: every binding's
+          for (uint32_t &count : page)
+            ++count;
+          filter.RaiseAll();
+          ++alls;
+          for (const Answer &a : answers)
+            if (!filter.MaybeRaised(a.page, a.va) && failed++ < 5)
+              std::printf("FAIL: an answer stands after all were raised\n");
+        }
+        if (left && rng() % 900 < raises % 1000) {  // (a texture's page and address are raised together, or one of them alone)
           --left;
           const uint32_t p = rng() % 4096, v = rng() % 4096;
           if (rng() & 3)
@@ -51,12 +62,14 @@ int main() {
       filter.NextFrame();
       ++frame;
     }
-    if (raises <= 6 && stood * 100 < asked * 95) {
+    if (raises % 1000 <= 6 && stood * 100 < asked * 95) {
       std::printf("FAIL: only %llu of %llu answers stood with %u raises a frame\n", (unsigned long long)stood,
                   (unsigned long long)asked, raises);
       ++failed;
     }
   }
+  if (alls < 2 && ++failed)
+    std::printf("FAIL: all raised %u times only\n", alls);
   std::printf(failed ? "%d failed\n" : "texture_epoch_filter_test: all passed\n", failed);
   return failed != 0;
 }

@@ -147,12 +147,13 @@ UTYPE = {'b': 'uint8_t', 'h': 'uint16_t', 's': 'uint32_t', 'd': 'uint64_t'}
 ITYPE = {'b': 'int8_t', 'h': 'int16_t', 's': 'int32_t', 'd': 'int64_t'}
 WIDER = {'b': 'h', 'h': 's', 's': 'd'}
 SFP2 = {'fadd': 'a + b', 'fsub': 'a - b', 'fmul': 'a * b', 'fdiv': 'a / b', 'fnmul': '-(a * b)', 'fmaxnm': 'MaxNm(a, b)', 'fminnm': 'MinNm(a, b)', 'fmax': 'MaxNm(a, b)',
-        'fmin': 'MinNm(a, b)', 'fabd': 'Abs(a - b)'}
+        'fmin': 'MinNm(a, b)', 'fabd': 'Abs(a - b)', 'fmulx': 'MulX(a, b)', 'frecps': 'Recps(a, b)', 'frsqrts': 'Rsqrts(a, b)'}
 SFP1 = {'fmov': 'a', 'fabs': 'Abs(a)', 'fneg': 'Neg(a)', 'fsqrt': 'std::sqrt(a)', 'frinta': 'std::round(a)', 'frintm': 'std::floor(a)', 'frintp': 'std::ceil(a)',
         'frintz': 'std::trunc(a)', 'frintn': 'std::nearbyint(a)', 'frintx': 'std::nearbyint(a)', 'frinti': 'std::nearbyint(a)'}
 SFP3 = {'fmadd': 'std::fma(a, b, c)', 'fmsub': 'std::fma(Neg(a), b, c)', 'fnmadd': 'std::fma(Neg(a), b, Neg(c))', 'fnmsub': 'std::fma(a, b, Neg(c))'}
 VFP2 = {'fadd': 'a + b', 'fsub': 'a - b', 'fmul': 'a * b', 'fdiv': 'a / b', 'fmla': 'std::fma(a, b, o)', 'fmls': 'std::fma(Neg(a), b, o)', 'fmaxnm': 'MaxNm(a, b)',
-        'fminnm': 'MinNm(a, b)', 'fmax': 'MaxNm(a, b)', 'fmin': 'MinNm(a, b)', 'fabd': 'Abs(a - b)'}
+        'fminnm': 'MinNm(a, b)', 'fmax': 'MaxNm(a, b)', 'fmin': 'MinNm(a, b)', 'fabd': 'Abs(a - b)', 'fmulx': 'MulX(a, b)', 'frecps': 'Recps(a, b)', 'frsqrts': 'Rsqrts(a, b)'}
+ESTIMATE = {'frecpe': 'RecpE', 'frsqrte': 'RsqrtE'}  # (singles)
 VCMP = {'fcmgt': 'a > b', 'fcmge': 'a >= b', 'fcmeq': 'a == b', 'facgt': 'Abs(a) > Abs(b)', 'facge': 'Abs(a) >= Abs(b)', 'fcmlt': 'a < b', 'fcmle': 'a <= b'}
 ICMP = {'cmgt': ('I', 'a > b'), 'cmge': ('I', 'a >= b'), 'cmeq': ('U', 'a == b'), 'cmhi': ('U', 'a > b'), 'cmhs': ('U', 'a >= b'), 'cmlt': ('I', 'a < b'), 'cmle': ('I', 'a <= b'),
         'cmtst': ('U', '(a & b) != 0')}
@@ -171,7 +172,7 @@ def lanes(d, letter, n, body, clear=True):
 
 def simd(op, o):
     d, dl, dn, di = vec(o[0])
-    if op in ('fadd', 'fsub', 'fmul', 'fdiv', 'fmla', 'fmls', 'fmaxnm', 'fminnm', 'fmax', 'fmin', 'fabd'):
+    if op in VFP2:
         a, b = vec(o[1]), vec(o[2])
         t = FTYPE[dl]
         return lanes(d, dl, dn, 'const %s a = s.v[%s].f%s[i], b = s.v[%s].f%s[%s], o = s.v[%s].f%s[i]; (void)o; r.f%s[i] = %s;' %
@@ -303,8 +304,8 @@ def simd(op, o):
         return lanes(d, dl, 2, 'r.fs[i] = float(s.v[%s].fd[i]);' % vec(o[1])[0])
     if op == 'fcvtn2':
         return '{ V r{}; r.ud[0] = s.v[%s].ud[0]; for (int i = 0; i < 2; ++i) r.fs[i + 2] = float(s.v[%s].fd[i]); s.v[%s] = r; }' % (d, vec(o[1])[0], d)
-    if op == 'frecpe' or op == 'frsqrte':
-        raise Unknown(op)
+    if op in ESTIMATE and dl == 's':
+        return lanes(d, dl, dn, 'r.fs[i] = %s(s.v[%s].fs[i]);' % (ESTIMATE[op], vec(o[1])[0]))
     if op == 'tbl':
         names = o[1].strip('{}')
         run = re.fullmatch(r'v(\d+)\.16b-v(\d+)\.16b', names)
@@ -440,6 +441,8 @@ def one(op, r):
             e = vec(o[2])
             v = {'fmul': 'a * b', 'fmla': 'std::fma(a, b, o)', 'fmls': 'std::fma(Neg(a), b, o)'}[op]
             return '{ const %s a = s.v[%s].f%s[0], b = s.v[%s].f%s[%d], o = s.v[%s].f%s[0]; (void)o; %s }' % (t, g[0][1], f[0], e[0], f[0], e[3], f[1], f[0], d % v)
+        if op in ESTIMATE and f[0] == 's' and g[0]:
+            return '{ const float a = s.v[%s].fs[0]; %s }' % (g[0][1], d % (ESTIMATE[op] + '(a)'))
         table = {1: SFP1, 2: SFP2, 3: SFP3}[len(g)]
         if op in table and None not in g:
             return '{ const %s %s; %s }' % (t, ', '.join('%s = s.v[%s].f%s[0]' % (names[i], a[1], f[0]) for i, a in enumerate(g)), d % table[op])

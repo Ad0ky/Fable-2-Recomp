@@ -1,6 +1,7 @@
 // Port 1320 (PES18-NX, 2026-12-27): app/src/renut_engine/gpu/render/resolve_alias_rule.h: the written area against a map of texels,
 // which resolves are copied back, and the texels of a scaled host image as the guest's words.
 //   clang++ -std=c++20 -I app/src/renut_engine/gpu/render tools/tests/resolve_alias_rule_test.cpp -o t && ./t
+#include <algorithm>
 #include <cstdio>
 #include <random>
 #include <vector>
@@ -87,6 +88,29 @@ int main() {
     const uint16_t wide[4] = {uint16_t(v * 257), 0, 65535, uint16_t((255 - v) * 257)};
     CHECK(AliasGuestWord(reinterpret_cast<const uint8_t *>(wide), true, false, 0) == (v | 0xFF0000u | (255 - v) << 24));
   }
+  // Port 2350: covered by later resolves, against a map of bytes; the destination itself and others of its frame do not count.
+  int covered = 0;
+  for (int run = 0; run < 200000; ++run) {
+    std::vector<ResolvedSpan> spans;
+    for (int n = 1 + int(rng() % 6); n; --n) {
+      const uint64_t first = rng() % 24, end = first + 1 + rng() % 12;
+      spans.push_back({first, end, 1 + rng() % 4});
+    }
+    const ResolvedSpan old = spans[rng() % spans.size()];
+    std::sort(spans.begin(), spans.end(), [](const ResolvedSpan &a, const ResolvedSpan &b) { return a.first < b.first; });
+    bool all = true;
+    for (uint64_t at = old.first; at < old.end; ++at) {
+      bool later = false;
+      for (const ResolvedSpan &s : spans)
+        later |= s.frame > old.frame && at >= s.first && at < s.end;
+      all &= later;
+    }
+    CHECK(ResolvedOverLater(spans, old.first, old.end, old.frame) == all);
+    covered += all;
+  }
+  CHECK(covered > 5000);
+  CHECK(!ResolvedOverLater({}, 0, 8, 1) && !ResolvedOverLater({{0, 8, 2}}, 8, 8, 1));
+
   if (g_failed)
     return std::printf("%d FAILED\n", g_failed), 1;
   std::puts("all checks passed");

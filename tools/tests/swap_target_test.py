@@ -5,6 +5,9 @@ render/surfaces.cpp SwapDepthImageLocked, SwapAliasLeaveLocked; render/swap_targ
 which it lends in any order and may show for two presents: the world of handover_share_test.py with a present at each frame's end.
 What the display has is never written, every present shows the picture its texture has, every texture keeps its picture, the images
 the renderer owns come back, and a steady frame is presented without a copy. Then the rule alone.
+banjo-nx (2026-12-30, banjo_gpu4_ui_into_swap): the same for a picture that leaves through the UI scale's target, which no clear begins
+(UiTargetBeforeWholeWriteLocked at the upscale, UiTargetAtSwapLocked at the Swap): target 1 stands for it, and nothing but the redirect
+between the two names it, as in the program.
   python tools/tests/swap_target_test.py [--mutants]"""
 import os
 import re
@@ -23,7 +26,8 @@ static std::unique_ptr<RenderTexture> Deko3DSwapImageAlias(void *, uint32_t inde
 static void Deko3DHoldColourClears(RenderTexture *) {}
 }
 namespace banjo::renut_gpu { static bool Deko3DCoveredClearsOn() { return true; } }
-struct PresentImage { plume::RenderTexture *texture = nullptr; uint32_t source_width = 0, source_height = 0; float gamma = 0.0f; };
+struct ScreenBox { uint16_t w = 0, h = 0, screen_w = 0, screen_h = 0; };  // port 2250
+struct PresentImage { plume::RenderTexture *texture = nullptr; uint32_t source_width = 0, source_height = 0; float gamma = 0.0f; ScreenBox box; };
 static HostTexture *g_all = nullptr;  // twelve
 static HostTexture *FindHostTextureLocked(u32 va) { return va ? &g_all[va - 1] : nullptr; }
 static void TexturesHoldingLocked(const DepthImage *image, std::vector<HostTexture *> &out) { for (int i = 0; i < 12; ++i) if (g_all[i].held.get() == image) out.push_back(&g_all[i]); }
@@ -32,6 +36,12 @@ static PresentImage FrontBufferImageLocked(u32 va) {
   return {t.handed_from ? t.handed_from->texture.get() : t.held_current ? t.held->texture.get() : t.texture.get()};
 }
 static uint64_t NewImageGenerationLocked() { return g_generation++; }
+// banjo_gpu4_ui_into_swap: the key, the UI target, and whether the frame is redirected to it (surfaces.cpp)
+static bool g_ui_key = false, g_ui_redirect = false; static HostSurface *g_ui_target = nullptr; static bool FLAGS_banjo_renut_ui_scale_handover = true;
+static bool UiIntoSwapOn() { return g_ui_key; }
+static HostSurface *UiTargetOfFrameLocked() { return g_ui_redirect ? g_ui_target : nullptr; }
+static bool IsUiTargetLocked(const void *s) { return s && s == g_ui_target; }
+void SwapTargetBeforeClearLocked(HostSurface *s, const plume::RenderRect &rect, int ab = 671);
 struct Display {
   enum { kFree, kRenderer, kDisplay };
   int state[3] = {}, order[2] = {-1, -1}; bool pending = false, refuse = false; uint32_t index = 0; uint32_t salt = 0;
@@ -53,7 +63,7 @@ MAIN = r'''
 static bool MayWrite(const plume::RenderTexture *t) { return t->swap < 0 || g_display.state[t->swap] == Display::kRenderer; }
 struct Screen : World {
   int presents = 0;
-  Screen() { g_all = t; g_display = Display{}; g_into_swap = true; g_swap_rule = SwapTargetRule{}; g_may_write = &MayWrite; g_before_clear = &SwapTargetBeforeClearLocked; }
+  Screen() { g_all = t; g_display = Display{}; g_into_swap = true; g_swap_rule = SwapTargetRule{}; g_may_write = &MayWrite; g_before_clear = [](HostSurface *x, const plume::RenderRect &r) { SwapTargetBeforeClearLocked(x, r); }; }
   ~Screen() { if (g_display.pending) present(0); resize(); g_may_write = nullptr; g_before_clear = nullptr; g_into_swap = false; }
   bool present(int k, bool game = true, bool plain = true) {
     ++presents;
@@ -85,7 +95,73 @@ struct Screen : World {
     whole(0); draw(0); draw(0); resolve(0, front); whole(0);
   }
 };
+// banjo_gpu4_ui_into_swap. Behind the Swap the UI target holds nothing: until the next upscale nobody may look at it.
+struct UiScreen : Screen {
+  UiScreen(bool passes_too) { g_ui_key = true; g_ui_target = &s[1]; if (!passes_too) g_before_clear = nullptr; }
+  ~UiScreen() { g_ui_redirect = false; g_ui_key = false; g_ui_target = nullptr; }
+  void dead() { is[1] = s[1].texture->content; }
+  void upscale() { UiTargetBeforeWholeWriteLocked(&s[1]); written(s[1]); is[1] = s[1].texture->content = next++; ++s[1].writes; g_ui_redirect = true; }
+  bool swap(int front, bool plain = true) {
+    UiTargetAtSwapLocked(); dead(); check("the Swap's hand-over");
+    const bool straight = present(front, true, plain); g_ui_redirect = false; dead(); return straight;
+  }
+  void frame(int front, int hud) { whole(0); draw(0); resolve(0, 6); whole(0); draw(0); upscale(); for (int n = 0; n < hud; ++n) draw(1); resolve(1, front); }
+};
+static void ui_scale() {
+  std::mt19937 rng(4420);
+  uint64_t straight = 0, presents = 0; const uint64_t lost = g_swap_counts.lost;
+  for (int run = 0; run < 3000; ++run) {
+    banjo::renut_gpu::g_ab_off_plain = 0;
+    UiScreen w(run % 2); const int odd = 20 + int(rng() % 400); const int fronts = 1 + run % 3;
+    for (int f = 0; f < 60; ++f, ++g_frame) {
+      const int front = 2 + f % fronts;
+      const auto some = [&] {
+        while (rng() % uint32_t(odd) == 0 || rng() % 60 == 0) {
+          int i = int(rng() % 5); const int k = int(rng() % 12), op = int(rng() % 24); const char *what = "a draw";
+          if (i == 1 && !g_ui_redirect) i = 0;  // (the UI target is reached through the redirect alone)
+          if (op < 3) w.draw(i);
+          else if (op < 6) w.whole(i), what = "a whole clear";
+          else if (op < 11) w.resolve(i, k), what = "a resolve";
+          else if (op < 12) { if (w.t[k].handed_from || w.t[k].held_current) MaterialiseLocked(w.t[k], false); what = "a drawing out"; }
+          else if (op < 15) w.exchange(i, k), what = "an exchange";
+          else if (op < 16) w.forget(k), what = "a texture made anew";
+          else if (op < 17) w.retire(i), what = "a target made anew";
+          else if (op < 18) { if (!g_display.pending) w.resize(); what = "a resize"; }
+          else if (op < 19) w.present(k, false), what = "a present while the game stalls";
+          else if (op < 20) { const bool left = std::exchange(g_ui_redirect, false); w.present(k, true, rng() % 2), what = "another present"; g_ui_redirect = left; }
+          else if (op < 21) g_display.refuse = !g_display.refuse;  // (also: its next image is not there yet)
+          else if (op < 23) banjo::renut_gpu::g_ab_off_plain = rng() % 2 ? 4420 : 0;
+          else { w.upscale(); what = "a second upscale"; }
+          if (!g_ui_redirect) w.dead();
+          w.check(what);
+        }
+      };
+      some(); w.whole(0); some(); w.draw(0); some(); w.resolve(0, 6); some(); w.whole(0); w.draw(4); w.resolve(4, 7); some(); w.draw(0); some(); w.upscale(); w.check("an upscale"); some(); w.draw(1); some(); w.draw(1);
+      some(); w.resolve(1, front); some(); w.check("a frame"); straight += w.swap(front, rng() % 50 != 0); w.check("a present"); ++presents;
+    }
+  }
+  CHECK(straight > presents / 10 && g_swap_counts.lost == lost, "%llu of %llu presents straight, %llu lost", (unsigned long long)straight, (unsigned long long)presents, (unsigned long long)(g_swap_counts.lost - lost));
+  for (int fronts = 1; fronts <= 3; ++fronts) {
+    banjo::renut_gpu::g_ab_off_plain = 0;
+    UiScreen w(false); int got = 0, made = 0; uint64_t copies = 0, stays = 0; const int drawn = g_drawn;
+    for (int f = 0; f < 700; ++f, ++g_frame) {
+      if (f == 100) got = 0, made = g_images, copies = g_swap_counts.copied_out, stays = g_swap_counts.stays;
+      w.frame(2 + f % fronts, 50 + f % 20); w.check("a steady frame with a HUD"); got += w.swap(2 + f % fronts); w.check("a steady present");
+    }
+    made = g_images - made; copies = g_swap_counts.copied_out - copies; stays = g_swap_counts.stays - stays;
+    std::printf("the UI scale's target, %d front buffers: %d of 600 steady presents without a copy, %d images made, %d pictures copied out\n", fronts, got, made, int(copies));
+    CHECK(fronts == 3 ? got <= 300 && copies < 300 : got == 600 && copies == 0, "not what the display allows"); CHECK(made == 0 && g_drawn == drawn && stays == 0, "%d images made, %d resolves drawn, %d presents from the target", made, g_drawn - drawn, int(stays));
+  }
+  {  // a frame without the image: copied, and straight again at once; the A/B's other half the same; a HUD beyond kUiDraws not at all
+    UiScreen w(false); const auto run = [&](int n, int hud) { int got = 0; for (int f = 0; f < n; ++f, ++g_frame) { w.frame(2, hud); got += w.swap(2); w.check("a present"); } return got; };
+    run(20, 50); CHECK(run(10, 50) == 10, "no steady frames"); g_display.refuse = true; CHECK(run(3, 50) == 0, "without an image?"); g_display.refuse = false; CHECK(run(1, 50) == 1, "a frame without the image forgot the place");
+    banjo::renut_gpu::g_ab_off_plain = 4420; CHECK(run(30, 50) == 0, "not off"); banjo::renut_gpu::g_ab_off_plain = 0; CHECK(run(1, 50) == 1, "the other half forgot the place");
+    run(3, 200); CHECK(run(20, 200) == 0, "a long HUD drawn into the display's image");
+  }
+  std::printf("%llu of %llu presents straight among random work behind the UI scale; %d wrong\n", (unsigned long long)straight, (unsigned long long)presents, failures);
+}
 int main() {
+  ui_scale();
   std::mt19937 rng(1546);
   uint64_t straight = 0, presents = 0;
   for (int run = 0; run < 3000; ++run) {
@@ -159,6 +235,8 @@ int main() {
   r.Presented(p, false, false, false); CHECK(!r.Wanted(&a, 3));  // not one to one
   for (int i = 0; i < 20; ++i) r.Presented({&a, 3, SwapTargetRule::kDraws + 1}, true, false, false);
   CHECK(!r.Wanted(&a, 3));  // a long pass
+  for (int i = 0; i < 20; ++i) r.Presented({&a, 3, SwapTargetRule::kDraws + 1, SwapTargetRule::kUiDraws}, true, false, false);
+  CHECK(r.Wanted(&a, 3)); r.Presented({&a, 3, SwapTargetRule::kUiDraws + 1, SwapTargetRule::kUiDraws}, true, false, false); CHECK(!r.Wanted(&a, 3));
   uint32_t rests[9];
   for (int n = 0; n < 9; ++n) {
     for (int i = 0; i < 20; ++i) r.Presented(p, true, false, false);
@@ -189,13 +267,18 @@ MUTANTS = [
     ('draw', '    SwapImageFreeLocked(i);\n    DepthImage &home', '    DepthImage &home'),
     ('draw', '      RetireDepthImageLocked(home);\n    }\n    home = DepthImage{};', '    }\n    home = DepthImage{};'),
     ('draw', '    g_swap_rule.Missed();  // a picture lives longer', '    ;  // a picture lives longer'),
-    ('draw', ' || banjo::renut_gpu::g_ab_off_plain == 671)', ')'),
+    ('draw', ' || banjo::renut_gpu::g_ab_off_plain == ab)', ')'),
     ('draw', '    State().command_list->copyTextureRegion(plume::RenderTextureCopyLocation::Subresource(home.texture.get()),\n                                            plume::RenderTextureCopyLocation::Subresource(from), 0, 0, 0, &whole);\n', ''),
     ('surfaces', '  std::swap(image.sharers, home.sharers);\n', ''),
     ('surfaces', '  if ((surface.swap_index & image.swap_index) != -1) [[unlikely]]  // port 1546\n    SwapAliasMovedLocked(surface, image);\n', ''),
     ('surfaces', '  std::swap(surface.swap_index, image.swap_index);\n', ''),
     ('rule', 'image == place_.image;\n', 'true;\n'),
-    ('rule', '    if (!plain || !from.target || from.writes > kDraws) {', '    if (!plain || !from.target) {'),
+    ('rule', '    if (!plain || !from.target || from.writes > from.most) {', '    if (!plain || !from.target) {'),
+    # banjo_gpu4_ui_into_swap
+    ('draw', 'void UiTargetBeforeWholeWriteLocked(HostSurface *ui) {\n  HandOverBeforeWholeWriteLocked(ui);\n', 'void UiTargetBeforeWholeWriteLocked(HostSurface *ui) {\n'),
+    ('draw', 'int32_t(ui->height)), 4420);', 'int32_t(ui->height)));'),
+    ('draw', '  if (ui && ui->handed && Video::EnsureCommandListLocked())\n    HandOverBeforeWholeWriteLocked(ui);\n', ''),
+    ('draw', 'IsUiTargetLocked(held->taken_from) ? SwapTargetRule::kUiDraws : SwapTargetRule::kDraws', 'SwapTargetRule::kDraws'),
 ]
 
 
@@ -211,12 +294,17 @@ def run(s):
     # the two functions backend/present.cpp calls stand outside the unnamed namespace (they did not link before)
     head, _, rest = block.partition('\n}  // namespace\n'); public, _, tail = rest.partition('\nnamespace {\n')
     assert all(f in public for f in ('\nvoid SwapImagesGoLocked() {', '\nbool SwapTargetPresentLocked(')), 'present.cpp cannot see its functions'
+    # (port 2600's line of the log stands among them: its counts are the renderer's, which is not here)
+    public, report = re.subn(r'// The 10 s line of banjo_gpu2_repeat_resolves.*?\n}\n', '', public, flags=re.S)
+    assert report == 1, 'where is RepeatResolvesReport?'
     block = head + '\n' + public + '\n' + tail
     short = re.sub(r'kRest = 120, kRestMost = 7680', 'kRest = 3, kRestMost = 100', rule)
     assert short != rule
     world = h.MAIN[:h.MAIN.index('int main() {')]
     status, out = h.run(s['draw'], s['surfaces'], s['header'], main=world + MAIN,
-                        more=('#define PLUME_DEKO3D\n', DISPLAY, short, 'using renut::gpu::SwapTargetRule;\n', block))
+                        more=('#define PLUME_DEKO3D\n', DISPLAY, short, 'using renut::gpu::SwapTargetRule;\n', block,
+                              h.function(s['draw'], 'void HandOverBeforeWholeWriteLocked('), h.function(s['draw'], 'void UiTargetBeforeWholeWriteLocked('),
+                              h.function(s['draw'], 'void UiTargetAtSwapLocked(')))
     if status:
         return status, out
     status, more = h.program(RULE, {'rule.h': rule})
@@ -250,13 +338,25 @@ def text_checks(s):
           'acquire = nullptr;', 'image != &diag_image && !OverlayDrawer::HasLatest();', 'straight = SwapTargetPresentLocked(', 'plan = PlanScanOut(s, *image',
           'if (straight) {', 'back = image->texture;', '} else {', 'RecordPlannedScanOut(s, *image, plan);', 'plume::RenderTextureBarrier(back, plume::RenderTextureLayout::PRESENT)',
           'detail::SubmitAndAdvance(s, acquire,')
-    if present.count('return;') != 6 or present.index('const bool early') < present.index('g_keyboard_presentation_paused'):
+    # (port 2518: the seventh leaves the display as it is for a Swap without a picture, never with an image taken early)
+    if present.count('return;') != 7 or present.index('const bool early') < present.index('g_keyboard_presentation_paused') or \
+            present.index('KeepShownFrameLocked()') > present.index('const bool early') or 'g_swap_keep.Keep(false, g_early.pending)' not in s['present']:
         bad.append('PresentLocked has a new way out: does the early image stay taken on it? (%d)' % present.count('return;'))
     early = h.function(s['present'], 'bool EarlySwapImageLocked(')
     order('EarlySwapImageLocked', early, 'g_early.pending || g_early.stopped || g_keyboard_presentation_paused', 'lsfg_present::Planned(', 'record::IsProxy(',
+          # banjo_gpu4_ui_into_swap: nothing is waited for a pass before the present
+          'if (banjo::renut_gpu::UiIntoSwapImageOn() &&', '(!banjo::renut_gpu::record::StageCallDone(g_last_present_call) || !RexSwitchPerfPresentReady())) {', 'return false;',
           'record::WaitStageCall(g_last_present_call)', 'plume::Deko3DAcquireImageOnCpu(', 'g_early.pending = true;', 'record::StageCall(&StageAcquiredCall')
     order('RebuildSwapChain', s['present'][s['present'].index('void RebuildSwapChain('):], 'SwapImagesGoLocked();', 'detail::SubmitAndAdvance(s, nullptr, nullptr);',
           'detail::WaitAllSubmitted(s);', 's.swap_chain->resize()')
+    # banjo_gpu4_ui_into_swap: who writes the UI target first, who stands between the Swap and the redirect's end
+    scale = h.read('ui_scale.cpp')
+    for name in ('bool UiScaleAfterCompositeLocked(', 'bool FxaaToUiLocked('):
+        order(name, h.function(scale, name), 'HostSurface *ui = ', 'UiTargetBeforeWholeWriteLocked(ui);', 'p.target_generation != ui->generation', 'RedirectToUiSurfaceLocked();')
+    swap = h.read(os.path.join('..', 'd3d', 'hooks', 'device.cpp'))
+    order('the Swap', swap[swap.index('else render_thread::QueueFrame([](void *swap) {'):], 'UiTargetAtSwapLocked();', 'FrontBufferImageLocked(front_buffer, scaler.data())', 'Video::Present(')
+    order('UiTargetOfFrameLocked', s['surfaces'], 'HostSurface *UiTargetOfFrameLocked() { return g_ui.redirect ? g_ui.surface.get() : nullptr; }')
+    order('PassWordMake', h.function(s['draw'], 'uint64_t PassWordMake()'), 'bit(kPwIntoSwap, IntoSwapImageOn() || UiIntoSwapOn());')
     return bad
 
 

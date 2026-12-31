@@ -89,8 +89,8 @@ with tempfile.TemporaryDirectory() as tmp:
 
 post = open(os.path.join(ROOT, 'tools', 'post_codegen.py'), encoding='utf-8').read()
 calls = [m.start() for m in re.finditer(r"run\(tool\('list_pop\.py'\)", post)]
-steps = [m.start() for m in re.finditer(r"run\(tool\('(?!list_pop|check_inlined_args|limiter_lazy_log10)\w+\.py'\)", post)]
-# (limiter_lazy_log10.py writes behind it on purpose, in the XAudio limiter's copy alone, which pops no list.)
+steps = [m.start() for m in re.finditer(r"run\(tool\('(?!list_pop|check_inlined_args|limiter_lazy_log10|register_table)\w+\.py'\)", post)]
+# (limiter_lazy_log10.py writes behind it on purpose, in the XAudio limiter's copy alone, which pops no list; register_table.py writes no function.)
 check(len(calls) == 2 and calls[0] < min(p for p in steps if "'--restore'" in post[p:p + 90]) and calls[1] > max(steps), 'post_codegen.py: out first of all, in last of all')
 check("RENUT_LIST_POP" in post, 'its switch')
 

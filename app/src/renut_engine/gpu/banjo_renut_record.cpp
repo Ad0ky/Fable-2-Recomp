@@ -98,6 +98,12 @@ REXCVAR_DEFINE_INT32(renut_stage_idle_looks, 4, "Renut",
                      "(its off half: 0)")
     .range(0, 100000)
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// Port 2363 (re_tasm-nx, daitama, 2026-12-11: tasm_stage_wake_on_wait; its console: 0.55 ms of the render thread's in each wait, about one a frame).
+REXCVAR_DEFINE_BOOL(renut_stage_wake_at_wait, true, "Renut",
+                    "deko3d command stage, with banjo_deko3d_command_stage_poll_us: a thread that begins to wait for the stage while that sleeps "
+                    "between two looks for work wakes it at once, with one system call, and does not wait for the rest of the sleep too. The same "
+                    "commands. false: the stage finds the work at its next look, as before. In-run A/B 2363")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_INT32(banjo_deko3d_command_stage_peek, 8, "Banjo",
                      "deko3d command stage: commands it reads ahead of the one it plays, prefetching the pipelines, "
                      "framebuffers and buffers they name (0: none). In-run A/B 187 (its off half: none)")
@@ -190,7 +196,7 @@ enum Op : uint16_t {
   kD3InvalidateZcull,  // port 426 (Theft4-NX U32): the depth restore's Zcull drop (its U31 crashed calling plume on the proxy)
   kD3BindComputeImage,  // ssasr-nx (2026-12-01, the compute scan-out): plume::Deko3DBindComputeImage
   kD3BlitScaled,  // pgr4-nx (2026-12-11): plume::Deko3DBlitScaled (the upscale's 2D-engine blit, filter 4)
-  kD3ResolveLayer,  // pgr4-nx (2026-12-11): plume::Deko3DResolveLayer (a multisampled resolve into a cube face)
+  kD3ResolveLayer,  // pgr4-nx (2026-12-11): plume::Deko3DResolveLayer (a multisampled resolve into a cube face), or Deko3DRepeatCopyNext
   kD3CondDrawNext, kD3CondDrawOverwritten,  // port 1174 (mf2_nx): plume::Deko3DCondDrawNext, Deko3DCondDrawOverwritten
   kD3DispatchRaw,  // port 1340 (mf2_nx, FSR 3.1): plume::Deko3DDispatchRaw
   kD3NextDrawBehind,  // port 1538: plume::Deko3DNextDrawBehind
@@ -240,6 +246,7 @@ struct Count {
 Count g_stream_bytes, g_draw_streams, g_chunks, g_drains, g_drain_wait_us, g_worker_busy_us, g_lists, g_direct_lists, g_wakes, g_worker_looks, g_worker_sleeps;
 Count g_draw_layouts;                    // port 1659: the draws' layout, tables and constants bound in one command
 Count g_worker_straight;                 // port 1658: sleeps without a look before
+std::atomic<uint64_t> g_look_wakes{0};   // port 2363: waits that woke the stage from between two looks (any thread)
 const void *g_stage_last_call = nullptr;  // port 1658: the function of the last StageCall in the chunk being played (the stage's own)
 std::atomic<bool> g_late_report{false};  // port 1658: renut_stage_late_report as the stage started: the clock is read at a wake for it alone
 std::atomic<int64_t> g_woken_at{0};  // port 1650: when the render thread woke the stage from its sleep (SteadyNs), for StageLate; 0: it did not
@@ -426,6 +433,7 @@ void Worker() {
   const int idle_looks = REXCVAR_GET(renut_stage_idle_looks);  // port 1650
   StageGaps gaps;                                              // port 1658
   const int64_t long_gap_ns = 2000 * int64_t(poll_us) * idle_looks;
+  const bool wake_at_wait = REXCVAR_GET(renut_stage_wake_at_wait);  // port 2363
   auto ended = std::chrono::steady_clock::now();
   for (;;) {
 #if REX_PLATFORM_SWITCH
@@ -454,6 +462,8 @@ void Worker() {
           std::this_thread::sleep_for(std::chrono::microseconds(poll_us));
           g_stage_late[priority_half].Note(
               poll_us, std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - before).count());
+        } else if (wake_at_wait && half != 2363) {  // port 2363
+          g_queue.LookAgain(int64_t(poll_us) * 1000);
         } else {
           std::this_thread::sleep_for(std::chrono::microseconds(poll_us));
         }
@@ -528,7 +538,7 @@ struct MarksEndHead { uint64_t address; uint32_t size, count, who, pad; };  // p
 struct VerifyHead { uint64_t hash; uint32_t size, pad; };
 struct CallHead { void (*fn)(const void *); uint64_t serial; uint32_t size, pad; };
 struct BlitHead { const plume::RenderTexture *dst, *src; uint32_t src_w, src_h, dst_w, dst_h, linear, pad; };  // pgr4-nx
-struct LayerResolveHead { const plume::RenderTexture *dst, *src; uint32_t layer, pad; };  // pgr4-nx (2026-12-11)
+struct LayerResolveHead { const plume::RenderTexture *dst, *src; uint32_t layer, repeat; };  // pgr4-nx (2026-12-11)
 #if defined(PLUME_DEKO3D)
 struct RawDispatchHead { const plume::RenderPipeline *pipeline; plume::Deko3DRawBinds binds; uint32_t x, y, z, pad; };  // port 1340
 #endif
@@ -563,6 +573,15 @@ constexpr uint32_t kSharedUboSlot = 2;  // plume_deko3d_commands.cpp SharedUboSl
     plume::Deko3DPushUniformSwapped(cmd, address, ubo_size, at, bytes, n, zero);
   });
 }
+// Port 2283 (CoverIs): told from a mask, which has 16 bits, by its highest bit (there is no room for one more op).
+constexpr uint32_t kCoverWord = 1u << 31;
+inline void PlaySampleMask(plume::RenderCommandList *cmd, uint32_t word) {
+  if (word & kCoverWord) [[unlikely]]
+    plume::Deko3DCoverIs(cmd, word & 3u, (word & 4u) != 0);
+  else
+    plume::Deko3DSetSampleMask(cmd, word);
+}
+
 // Port 1538's command, and port 1976's three, which are told by the length of what follows: a number (or, with its highest bit, what port 1978 says of
 // the next draw), an image and whether it is shared (or, port 1979, no image and one whose stencil is read next), and the end.
 [[gnu::noinline, gnu::cold]] void PlayBehind(plume::RenderCommandList *cmd, const uint8_t *p, size_t size) {
@@ -850,7 +869,10 @@ static_assert(kOpCount <= 64 && offsetof(plume::RenderIndexBufferView, buffer) =
   }
   case kD3ResolveLayer: {  // pgr4-nx (2026-12-11)
     const LayerResolveHead &r = At<LayerResolveHead>(p);
-    plume::Deko3DResolveLayer(cmd, r.dst, r.layer, r.src);
+    if (r.repeat) [[unlikely]]  // banjo-nx (2026-12-30): the 64 ops are all taken (RepeatCopyNext)
+      plume::Deko3DRepeatCopyNext(cmd, r.src, r.dst);
+    else
+      plume::Deko3DResolveLayer(cmd, r.dst, r.layer, r.src);
     break;
   }
   case kD3CondDrawNext:  // port 1174
@@ -1154,7 +1176,7 @@ PlayKeys g_play_keys;  // the stage's thread alone
         plume::Deko3DDiscardNextDraw(cmd);
       break;
     case kD3NextDrawBehind: PlayBehind(cmd, p, size_t(next - p)); break;
-    case kD3SampleMask: plume::Deko3DSetSampleMask(cmd, At<CountHead>(p).count); break;
+    case kD3SampleMask: PlaySampleMask(cmd, At<CountHead>(p).count); break;
     case kD3NextPrimitive: {
       const uint32_t word = At<CountHead>(p).count;
       if (word & 0x80000000u) [[unlikely]]  // fable2-nx (2026-12-30): SetTessLevel's
@@ -1279,7 +1301,8 @@ public:
     const auto t0 = std::chrono::steady_clock::now();
     if (g_queue.Played() != g_queue.Handed()) {
       ::renut::gpu::render_thread::WaitScope wait("renderer: the command stage");
-      g_queue.WaitPlayed(g_queue.Handed());
+      if (g_queue.WaitPlayed(g_queue.Handed()))
+        g_look_wakes.fetch_add(1, std::memory_order_relaxed);
     }
     g_drains.Add(1);
     g_drain_wait_us.Add(uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count()));
@@ -1708,11 +1731,15 @@ void ResolveLayer(const plume::RenderTexture *dst, uint32_t layer, const plume::
 void DispatchRaw(const plume::RenderPipeline *pipeline, const plume::Deko3DRawBinds &binds, uint32_t x, uint32_t y, uint32_t z) {
   g_recorder.D3DispatchRaw(RawDispatchHead{pipeline, binds, x, y, z, 0u});  // port 1340
 }
-void SetSampleMask(uint32_t mask) { g_recorder.D3Word(kD3SampleMask, mask); }
+void SetSampleMask(uint32_t mask) { g_recorder.D3Word(kD3SampleMask, mask & 0xFFFFu); }
+void CoverIs(uint32_t mode, bool clear) { g_recorder.D3Word(kD3SampleMask, kCoverWord | (clear ? 4u : 0u) | (mode & 3u)); }  // port 2283
 void SetNextPrimitive(uint32_t primitive) { g_recorder.D3Word(kD3NextPrimitive, primitive); }
 void SetTessLevel(uint32_t level) { g_recorder.D3Word(kD3NextPrimitive, 0x80000000u | (level & 0x7FFFFFFFu)); }  // fable2-nx
 void CondDrawNext(const plume::RenderTexture *image) { g_recorder.D3Ptr(kD3CondDrawNext, image); }  // port 1174
 void CondDrawOverwritten(const plume::RenderTexture *image) { g_recorder.D3Ptr(kD3CondDrawOverwritten, image); }
+void RepeatCopyNext(const plume::RenderTexture *from, const plume::RenderTexture *to) {  // banjo-nx (2026-12-30)
+  g_recorder.D3ResolveLayer(LayerResolveHead{to, from, 0u, 1u});
+}
 void BufferWait(uint32_t invalidate, bool countsAsBufferWait) { g_recorder.D3BufferWait(invalidate, countsAsBufferWait); }
 uint64_t BufferWaits() { return g_recorder.buffer_waits_; }
 void ReportCounter(const plume::RenderQueryPool *pool, uint32_t index, uint32_t counter) {
@@ -1763,7 +1790,8 @@ void WaitStageCall(uint64_t serial) {
   const auto t0 = std::chrono::steady_clock::now();
   {
     ::renut::gpu::render_thread::WaitScope wait("renderer: a call of the command stage's");
-    g_queue.WaitCall(serial);
+    if (g_queue.WaitCall(serial))
+      g_look_wakes.fetch_add(1, std::memory_order_relaxed);
   }
   g_drain_wait_us.Add(uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count()));
 }
@@ -1873,7 +1901,7 @@ void Report(int seconds) {
 #endif
   REXLOG_INFO("[renut] record worker (banjo_renut_record_worker{}): {} lists through it, {} direct; {:.1f} KB of commands in {} "
               "chunks ({} wakes), {} vertex streams in their draw's command (A/B 1155), the draws' layout {} times in one command (A/B 1158); worker playing {:.1f} ms, {} looks in vain, {} sleeps until a hand-over (renut_stage_idle_looks, A/B 1150), {} of them without a look (A/B 1157); "
-              "the render thread waited {:.1f} ms in {} drains; image "
+              "the render thread waited {:.1f} ms in {} drains, {} waits woke the stage from a look (A/B 2363); image "
               "tables' updates {} in the stream, {} direct, {} off the render thread with a stage list open; drains "
               "before an object went {} (buffers {}, textures {}, descriptor sets {}, query pools {}, pipelines {}, views {}, compute {}, framebuffers {}; {} retired "
               "objects went without one); shared copies checked {}, differ {}{}; constant groups read where they were recorded {} "
@@ -1881,7 +1909,7 @@ void Report(int seconds) {
               "(banjo_literals_where_kept, A/B 4201)",
               g_deko3d_stage ? ", banjo_deko3d_command_stage" : "", lists, direct, double(bytes) / 1024.0, chunks, wakes, draw_streams, g_draw_layouts.Take(),
               double(busy_us) / 1000.0, looks, sleeps, g_worker_straight.Take(), double(wait_us) / 1000.0, drains,
-              g_image_tracks.exchange(0, std::memory_order_relaxed),
+              g_look_wakes.exchange(0, std::memory_order_relaxed), g_image_tracks.exchange(0, std::memory_order_relaxed),
               g_image_tracks_direct.exchange(0, std::memory_order_relaxed),
               g_image_tracks_other_thread.exchange(0, std::memory_order_relaxed), destroy_drains, kinds[1], kinds[2],
               kinds[3], kinds[4], kinds[5], kinds[6], kinds[7], kinds[8], retired_skips,

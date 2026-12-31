@@ -46,15 +46,15 @@ public:
     work_.Wake(false);
     return true;
   }
-  // Until 'n' have been played.
-  void WaitPlayed(uint64_t n) {
-    WaitUntil(wait_played_, n, played_);
+  // Until 'n' have been played. Port 2363: answers whether the stage was woken from a look for it (LookAgain), as WaitCall does.
+  bool WaitPlayed(uint64_t n) {
+    return WaitUntil(wait_played_, n, played_);
   }
 
   // ---- Any thread ----
   uint64_t CallsMade() const { return calls_.load(std::memory_order_acquire); }  // the last CallMade
-  void WaitCall(uint64_t serial) {
-    WaitUntil(wait_call_, serial, calls_);
+  bool WaitCall(uint64_t serial) {
+    return WaitUntil(wait_call_, serial, calls_);
   }
   // Everything played before: the stage's thread leaves (Next is null and Stopping), and this returns once it has.
   void Stop() {
@@ -82,6 +82,17 @@ public:
         [&](uint32_t word) { work_.Sleep(word); });
     sleeping_.store(false, std::memory_order_relaxed);
   }
+  // Port 2363 (re_tasm-nx, daitama, 2026-12-11): between two looks, for 'ns' or until a thread begins to wait for the stage. A hand-over alone does
+  // not end it: that saves the wakes. It says that it sleeps, then looks once more; who waits has handed over before, writes what it waits for and
+  // reads that: one of the two sees the other.
+  void LookAgain(int64_t ns) {
+    const Place &place = places_[mine_ & (kPlaces - 1)];
+    const uint32_t word = work_.Read();
+    looking_.store(true, std::memory_order_seq_cst);
+    if (place.number.load(std::memory_order_seq_cst) != mine_ + 1 && !stop_.load(std::memory_order_seq_cst))
+      work_.SleepFor(word, ns);
+    looking_.store(false, std::memory_order_relaxed);
+  }
   void CallMade(uint64_t serial) { calls_.store(serial, std::memory_order_seq_cst); }
   // The one Next gave is played, its calls made. 'always': whoever waits is woken now, whatever for.
   void NextPlayed(bool always) {
@@ -102,7 +113,8 @@ private:
     What what{};
   };
 
-  void WaitUntil(std::atomic<uint64_t> &target, uint64_t want, const std::atomic<uint64_t> &reached) {
+  bool WaitUntil(std::atomic<uint64_t> &target, uint64_t want, const std::atomic<uint64_t> &reached) {
+    bool woke = false;
     while (reached.load(std::memory_order_seq_cst) < want) {
       const uint32_t word = done_.Read();  // (before the target is written: a wake from then on has changed it)
       // (Written again before every sleep: the wake of another's wait has cleared both. With several, the nearest: the others look again then.)
@@ -110,9 +122,14 @@ private:
       while (want < nearest && !target.compare_exchange_weak(nearest, want, std::memory_order_seq_cst)) {
       }
       if (reached.load(std::memory_order_seq_cst) >= want)
-        return;
+        return woke;
+      if (looking_.load(std::memory_order_seq_cst) && looking_.exchange(false, std::memory_order_seq_cst)) {  // port 2363
+        work_.Wake(false);
+        woke = true;
+      }
       done_.Sleep(word);
     }
+    return woke;
   }
   [[gnu::noinline]] void WakeWaiting() {
     wait_played_.store(kNobody, std::memory_order_seq_cst);
@@ -123,7 +140,7 @@ private:
   alignas(64) uint64_t handed_ = 0;             // written by the one that hands over
   alignas(64) uint64_t mine_ = 0;               // by the stage's thread, as the next two
   std::atomic<uint64_t> played_{0}, calls_{0};
-  alignas(64) std::atomic<bool> sleeping_{false}, stop_{false};
+  alignas(64) std::atomic<bool> sleeping_{false}, stop_{false}, looking_{false};
   std::atomic<uint64_t> wait_played_{kNobody}, wait_call_{kNobody};
   std::atomic<bool> left_{false};
   ::renut::gpu::render_thread::WakeWord work_, done_;  // one handed over, or to stop; what somebody waits for

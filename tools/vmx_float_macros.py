@@ -26,11 +26,12 @@ console than today's, but they are not today's results:
     (`frsqrts` / `frecps`);
   - REX_VMX_FUSED_MADD (CMake SASRT_VMX_FUSED_MADD, ON since 2026-11-11, the user's call): one `fmla` (vmaddfp), and
     -(fma(a, b, -c)) for vnmsubfp; REX_VMX_FAST_ESTIMATES also gives vlogefp's NEON estimate.
-  - REX_RSQRT_ONE_STEP (port 2044; brazuca-nx, xsaja, 2026-12-28; CMake RENUT_RSQRT_ONE_STEP, ON at the user's word, 2026-12-28): vrsqrtefp with one Newton step, 16 bits,
+  - REX_RSQRT_ONE_STEP (port 2044; brazuca-nx, xsaja, 2026-12-28; CMake RENUT_RSQRT_ONE_STEP, OFF since port 2241): vrsqrtefp with one Newton step, 16 bits,
     20 cycles shorter. The 360's estimate has 12, and games follow it with a round or two of their own. Against the console's own table and the
     same rounds, over all 2^24 mantissas and parities (tools/tests/rsqrt_steps_test.py): behind two rounds 91.6 % of the numbers are the
     360's to the bit (two steps: 90.3 %), behind one 78.2 % (78.2 %), the rest one or two units off; without a round of the game's own the mean
-    distance is 755 units (744), which is the 360's own error. So it is as near to the console as two steps, but they are not the same numbers.
+    distance is 755 units (744), which is the 360's own error. So it is as near to the console as two steps, but they are not the same numbers: of 1.0 (and every power of 4) it
+    makes 0.9999943 of the root, two steps the root itself, and Tekken 6's 2D on the near plane was clipped by it (port 2241).
     REX_RSQRT_AB (CMake RENUT_RSQRT_AB, OFF, for a timing build alone): both forms in the program, two steps in the off half of A/B 1351.
 Without them the macros are the expressions above (the same code as before). sasrt_test_vmx_fuzz (the app) compares
 each fast form with the exact one on the console itself (x86 cannot reproduce NEON's estimates).

@@ -14,6 +14,9 @@ inline constexpr AbNumbers kAbNamesNothing[] = {
     {1220, 1220},     // renut_state_objects: likewise
     {1310, 1310},     // renut_view_cull: whether a draw is made (port 2166)
     {1311, 1311},     // renut_pre_pass: whether a draw is made in front of the view as well (port 2173)
+    {2337, 2339},     // which of their shaders the passes of CMAA2 and SMAA take
+    {2435, 2435},     // renut_restore_stencil_copy: how the EDRAM depth restore writes the stencil
+    {2471, 2471},     // renut_stage_texel_memo: where a texel step's size comes from (port 2471)
     {3202, 3202},     // renut_records_outside_plain: how a count is read (port 2169)
     {3300, 3302},     // the fetch section the short way, two asks ahead (port 2129)
     {3400, 3405},     // texture slots, the ring's gate, the unlock notes (port 2127)
@@ -31,6 +34,16 @@ inline constexpr AbNumbers kAbNamesNothing[] = {
     {4260, 4261},     // a replayed draw's texture slots by the names of their objects; its float constants' own way
     {4300, 4301},     // a replayed draw's texture slots (port 2133); the length of the shaders' list
     {4310, 4311},     // a replayed draw's shader records from its op; its spec answers and its pipeline by their name in the order of the last frame
+    {4320, 4322},     // which code a pipeline's bind takes (banjo_gpu1_other_cache; banjo_gpu1_point_gs, _vs)
+    {4324, 4324},     // ... and whether a point sprite's is the strip one (banjo_gpu1_point_strip)
+    {4340, 4341},     // draws of a mesh's copies, and of vertices on bones, left out when all of them lie outside the view
+    {4342, 4343},     // depth alone: other indices for the same triangles, and their order
+    {4344, 4344},     // which draws the recording threads ask whether the view sees them
+    {4345, 4346},     // whether a resolve left in a target's image is copied out before a pass over all of it, or a clear of the depth beside it
+    {4420, 4422},     // the images, copies and conversions behind the scene and between the passes
+    {4424, 4425},     // ... (4424: that draw's own pipeline is under a key of its own content)
+    {4450, 4450},     // the words an indexed draw is written with
+    {4454, 4456},     // draws made in parts: which triangles of the same draw
     {4304, 4304},     // one declaration for all shaders that bring the same (2160): its layout's hash is the shader's own
     {4500, 4502},     // broken triangles cut before the short ways (renut_oob_first): which way a draw is asked
     {4600, 4601},     // the chunks every draw looks at, compared where a held draw is queued

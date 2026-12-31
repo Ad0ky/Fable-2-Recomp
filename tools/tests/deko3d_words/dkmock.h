@@ -63,6 +63,9 @@ inline void range(uint32_t slot, uint64_t from, uint32_t size) { call("VtxBuf", 
 // Port 1668: a scissor is written down when it differs from what the register holds (a list may leave out what it has set already).
 inline uint32_t scissorHeld[16][2];
 inline void scissor(uint32_t i, uint32_t x, uint32_t y) { if (scissorHeld[i][0] == x && scissorHeld[i][1] == y) return; scissorHeld[i][0] = x; scissorHeld[i][1] = y; call("Scissor", i, x, y); }
+// Port 2353: the depth image bound, and who is told of a decompression (the driver, when it asks).
+inline const DkImage *depthBound = nullptr;
+inline void (*atDecompress)(const DkImage *) = nullptr;
 inline void push(uint64_t a, uint32_t us, uint32_t o, uint32_t n, const void *d) { call("Push", a, (us + 255u) & ~255u, o, n); bytes(d, n); }
 inline void handles(uint32_t stage, uint32_t f, uint32_t n, const void *h) { call("Tex", stage, f, n); bytes(h, n * 4); }
 void draw(uint32_t p, uint32_t a, uint32_t b, uint32_t c, uint32_t d);
@@ -185,7 +188,7 @@ void dkCmdBufBindTextures(DkCmdBuf obj, DkStage st, uint32_t f, DkResHandle cons
 void dkCmdBufBindImages(DkCmdBuf obj, DkStage st, uint32_t f, DkResHandle const h[], uint32_t n) { REC(Img, uint32_t(st), f, n); mock::bytes(h, n * 4); }
 void dkCmdBufBindImageDescriptorSet(DkCmdBuf obj, DkGpuAddr a, uint32_t n) { REC(ImgSet, a, n); }
 void dkCmdBufBindSamplerDescriptorSet(DkCmdBuf obj, DkGpuAddr a, uint32_t n) { REC(SmpSet, a, n); }
-void dkCmdBufBindRenderTargets(DkCmdBuf obj, DkImageView const *const c[], uint32_t n, DkImageView const *d) { REC(Targets, n); for (uint32_t i = 0; i < n; i++) mock::view(c[i]); mock::view(d); }
+void dkCmdBufBindRenderTargets(DkCmdBuf obj, DkImageView const *const c[], uint32_t n, DkImageView const *d) { mock::depthBound = d ? d->pImage : nullptr; REC(Targets, n); for (uint32_t i = 0; i < n; i++) mock::view(c[i]); mock::view(d); }
 } template <class T> static void state(const char *s, DkCmdBuf obj, const T *p, uint32_t n) { mock::room(obj); mock::call(s, n); mock::bytes(p, sizeof(T) * n); }
 extern "C" {
 void dkCmdBufBindRasterizerState(DkCmdBuf obj, DkRasterizerState const *s) { state("Raster", obj, s, 1); }
@@ -226,7 +229,7 @@ void dkCmdBufSetTileSize(DkCmdBuf obj, uint32_t w, uint32_t h) { REC(TileSize, w
 void dkCmdBufTiledCacheOp(DkCmdBuf obj, DkTiledCacheOp op) { REC(TileOp, uint32_t(op)); }
 void dkCmdBufClearColor(DkCmdBuf obj, uint32_t t, uint32_t m, const void *d) { REC(ClearColor, t, m); mock::bytes(d, 16); }
 void dkCmdBufClearDepthStencil(DkCmdBuf obj, bool d, float v, uint8_t m, uint8_t s) { REC(ClearDepth, d, v, m, s); }
-void dkCmdBufResolveDepthValues(DkCmdBuf obj) { REC(ResolveDepth); }
+void dkCmdBufResolveDepthValues(DkCmdBuf obj) { REC(ResolveDepth); if (mock::atDecompress) mock::atDecompress(mock::depthBound); }
 void dkCmdBufDraw(DkCmdBuf obj, DkPrimitive p, uint32_t a, uint32_t b, uint32_t c, uint32_t d) { mock::room(obj); mock::draw(uint32_t(p), a, b, c, d); }
 void dkCmdBufDrawIndirect(DkCmdBuf obj, DkPrimitive p, DkGpuAddr a) { REC(DrawIndirect, uint32_t(p), a); if (g_drawnFrom) g_drawnFrom->push_back(a); vertexState(); }
 void dkCmdBufDrawIndexed(DkCmdBuf obj, DkPrimitive p, uint32_t a, uint32_t b, uint32_t c, int32_t d, uint32_t e) { mock::room(obj); mock::drawIndexed(uint32_t(p), a, b, c, d, e); }

@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <cstring>
 #include <utility>
+#include <vector>
 
 namespace renut::gpu {
 
@@ -114,6 +115,25 @@ inline uint32_t AliasGuestWord(const uint8_t *texel, bool wide, bool swap, uint3
 // renut_release_replaced_resolves.
 constexpr bool ResolveReplaced(uint64_t bytes, uint64_t newer_bytes, bool copied_back) {
   return copied_back || (bytes && newer_bytes >= bytes);
+}
+
+// Port 2350 (re_tasm2-nx, daitama, 2026-12-22; there every overlap counted, and at any time): the guest bytes of a resolve destination
+// and the frame of its last resolve. A game that makes new textures for each visit to a menu resolves into the same memory at other
+// first pages, which port 1322's look at one page does not see.
+struct ResolvedSpan {
+  uint64_t first = 0, end = 0, frame = 0;
+};
+// Whether each byte of [first, end), last resolved in 'frame', was resolved to in a later frame ('sorted': by their first bytes).
+inline bool ResolvedOverLater(const std::vector<ResolvedSpan> &sorted, uint64_t first, uint64_t end, uint64_t frame) {
+  if (first >= end)
+    return false;
+  for (const ResolvedSpan &s : sorted) {
+    if (s.first > first)
+      return false;  // the ones after begin later still: this byte is nobody's
+    if (s.frame > frame && s.end > first && (first = s.end) >= end)
+      return true;
+  }
+  return false;
 }
 
 }  // namespace renut::gpu

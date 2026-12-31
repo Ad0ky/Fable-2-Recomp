@@ -195,6 +195,7 @@ static void prePassBarriers(Deko3DCommandList *, RenderBarrierStages, uint32_t, 
 static void prePassTargets(Deko3DCommandList *, const Deko3DFramebuffer *) {}
 struct Deko3DCommandList : RenderCommandList {
   void *prePass = nullptr; uint8_t restDraw = 0; void endPrePass(uint32_t) {}
+  bool repeatAny = false; void repeatTargets(const Deko3DFramebuffer *) {} void repeatWritten(const Deko3DTexture *) {} void repeatCleared() {}  // (repeat_copies_test.py's)
   enum NextDraw : uint8_t { kNextPlain, kNextDiscarded, kNextBehind, kNextIndirect, kNextCounts, kNextOver }; uint8_t nextDraw = 0; uint32_t sampleMaskSet = 0xFFFFFFFFu;
   uint16_t sampleMaskAsked = 0xFFFFu; void sampleMaskFor(const Deko3DFramebuffer *) {}  // (sample_mask_targets_test.py's)
   void dropCovered(const Deko3DTexture *);
@@ -208,8 +209,10 @@ struct Deko3DCommandList : RenderCommandList {
   void takeMarksOut(const Deko3DTexture *) {} const Deko3DTexture *countsTaken(Deko3DMarkCounts::Plan &) const { return nullptr; } void leaveCounts(const Deko3DTexture *, const RenderRect *, uint32_t);
   template <int> static void bumpRound() {}
   enum { kDrawNews = 1 }; int drawNews = 0; uint8_t clearKindsNow() const { return @WHICH@; }  // (port 1664: begin()'s own words)
+  struct { bool stale = false; void Targets(const void *) {} } ownDepth;  // (port 2279: own_depth_zcull_test.cpp)
   static void addStat(std::atomic<uint64_t> &c, uint64_t n = 1) { c += n; }
   void restoreScissors() { dkCmdBufSetScissors(cmd, 0, &kept, 1); }
+  void decompressWhole(const Deko3DTexture *) { dkCmdBufResolveDepthValues(cmd); }  // (port 2353: deko3d_words_test.py)
   void emitBarrier(DkBarrier mode, uint32_t invalidate) {
     for (DkImage *i : cmd->images) {
       if (mode >= DkBarrier_Fragments) { i->written = false; if (invalidate & DkInvalidateFlags_Image) i->cached = i->stale = false; }

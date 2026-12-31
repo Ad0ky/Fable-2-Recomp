@@ -83,6 +83,7 @@ template <class R> R *LookAtRecord(u32 va, RecordKind kind) {
   return r->look_mark == ShaderLookMark(va, u32(kind)) ? r : nullptr;
 }
 ShaderRecord *ShaderRecordAt(u32 va, RecordKind kind) { return LookAtRecord<ShaderRecord>(va, kind); }
+inline const VertexDeclarationRecord *ReadStreamsKnown(const VertexDeclarationRecord *d, const ShaderRecord &) { return d; }  // (port 2447: read_streams_test.py)
 }
 #include "ask_ahead.h"
 namespace renut::gpu {

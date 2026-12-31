@@ -62,7 +62,9 @@ struct State {
     struct { uint64_t a = 0; uint32_t n = 0; } ubo[5][32];
     std::unordered_map<uint64_t, uint32_t> constants;
     uint64_t samples = 0;
+    uint32_t base = 0, idBase = 0, instance = 0, first = 0, prim = ~0u;  // the registers of a draw (banjo-nx, 2026-12-30: words::PlainDraws)
 } now;
+inline FILE *kept = nullptr;  // every word run is written here (tools/tests/plain_draws_test.py): a list's count, its words
 inline uint32_t Constant(uint64_t a) { const auto i = now.constants.find(a); if (i != now.constants.end()) return i->second; const uint32_t *p = At(a); return p ? *p : 0u; }
 inline uint32_t Reg(uint32_t m) { const auto i = now.regs.find(m); return i == now.regs.end() ? 0xD7D7D7D7u : i->second; }
 inline float Real(uint32_t m) { const uint32_t v = Reg(m); float f; memcpy(&f, &v, 4); return f; }
@@ -164,7 +166,25 @@ inline void Tell(uint32_t op, const uint32_t *v, uint32_t n) {
     default: now.said[op].assign(v, v + n);
     }
 }
-inline void Write(uint32_t m, uint32_t v) {
+// What deko3d's programs leave behind a draw (plain_draws_test.py runs the programs themselves).
+inline void AfterProgram(bool indexed, uint32_t instances, uint32_t firstInstance) {
+    if (!indexed && (now.base | now.idBase)) Bad("a draw of arrays with a base vertex left in the registers", now.base, now.idBase);
+    if (!instances) return;
+    if (indexed) now.base = now.idBase = 0;
+    now.instance = firstInstance;
+}
+inline void Write(bool aside, uint32_t m, uint32_t v) {
+    switch (m) {
+    case 0x50D: now.base = v; return;
+    case 0x446: now.idBase = v; return;
+    case 0x50E: now.instance = v; return;
+    case 0x5F7: now.first = v; return;
+    case 0x586: if (now.prim != ~0u) Bad("a draw begun in another"); now.prim = v; return;
+    case 0x585: if (now.prim == ~0u) Bad("an end of no draw"); now.prim = ~0u; return;
+    case 0x5F8:
+        if (now.prim == ~0u || now.base != now.idBase) Bad("a plain draw without its beginning, or with one base only", now.base, now.idBase);
+        Draw(aside, true, now.prim, v, 1, now.first, int32_t(now.base), now.instance); return;
+    }
     if (m == 0x8E0 || m == 0x8E1 || m == 0x8E2 || m == 0x8E3) { now.cb[m - 0x8E0] = v; now.toDriver = false; return; }
     if (m == 0x8E4) {
         if (now.toDriver) { if (now.at >= 1024) Bad("the driver's constants"); now.driver[now.at++] = v; return; }
@@ -178,16 +198,21 @@ inline void Write(uint32_t m, uint32_t v) {
 inline void Run(uint32_t id) {
     if (id >= pieces.size()) Bad("a list nobody made", id);
     const Piece &piece = pieces[id];
+    if (kept) {
+        uint32_t n = 0; for (const auto &[from, to] : piece.spans) n += uint32_t(to - from);
+        fwrite(&n, 4, 1, kept); for (const auto &[from, to] : piece.spans) fwrite(from, 4, to - from, kept);
+    }
     for (const auto &[from, to] : piece.spans) for (const uint32_t *w = from; w < to;) {
         const uint32_t h = *w++, type = h >> 29, n = h >> 16 & 0x1FFF, m = h & 0x1FFF, sub = h >> 13 & 7;
         if (type == 7) { Tell(n, w, h & 0xFFFF); w += h & 0xFFFF; }
-        else if (type == 1 || type == 3) { for (uint32_t k = 0; k < n; k++) if (!sub) Write(type == 1 ? m + k : m, w[k]); w += n; }
-        else if (type == 4) { if (!sub) Write(m, n); }
-        else if (type == 5 && h == 0xA0050E00u) { Draw(piece.aside, false, w[0], w[1], w[2], w[3], 0, w[4]); w += 5; }
-        else if (type == 5 && h == 0xA0060E02u) { Draw(piece.aside, true, w[0], w[1], w[2], w[3], int32_t(w[4]), w[5]); w += 6; }
+        else if (type == 1 || type == 3) { for (uint32_t k = 0; k < n; k++) if (!sub) Write(piece.aside, type == 1 ? m + k : m, w[k]); w += n; }
+        else if (type == 4) { if (!sub) Write(piece.aside, m, n); }
+        else if (type == 5 && h == 0xA0050E00u) { Draw(piece.aside, false, w[0], w[1], w[2], w[3], 0, w[4]); AfterProgram(false, w[2], w[4]); w += 5; }
+        else if (type == 5 && h == 0xA0060E02u) { Draw(piece.aside, true, w[0], w[1], w[2], w[3], int32_t(w[4]), w[5]); AfterProgram(true, w[2], w[5]); w += 6; }
         else Bad("words nobody knows", h, *w);
         if (w > to) Bad("a command cut in two", h);
     }
+    if (now.base | now.idBase | uint32_t(now.prim != ~0u)) Bad("a list ends with a base vertex in the registers", now.base, now.idBase);
 }
 inline uint32_t Id(DkImageView const *v) { uint32_t id = ~0u; if (v && v->pImage) memcpy(&id, v->pImage, 4); return id; }
 }  // namespace gpu

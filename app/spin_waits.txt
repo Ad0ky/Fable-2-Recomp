@@ -2,4 +2,6 @@
 # address of each loop's first instruction, one a line. Candidates: python tools/spin_waits.py --gen app/generated --census.
 # Port 2115: a loop that calls a function for ever, the word read in there: the word and the value that means nothing to do, as in
 #   823ADDCC  r31 * 4 + 82E1856C == 0      (the job function of the worker's row; r14-r31 only)
+# Port 2554: a waiting loop of any other shape (a lock, two words) looks again for a while, then rests between two looks, as in
+#   8263D6A0  rest                         (candidates, the first form's too: python tools/poll_loops.py --gen app/generated --show)
 # A code generation step: run tools/post_codegen.py after a change. Empty: no loop is changed.

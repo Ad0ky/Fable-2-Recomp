@@ -9,10 +9,18 @@
  *
  * Port 1254 (nfsmw-nx, 2026-12-26; reworked): which of the two faces' words a draw takes, as the SDK's draw_util has it
  * (GetPreferredFacePolygonOffset). The renderer took the front's for either enable bit and for every primitive.
- * tools/tests/depth_bias_rule_test.cpp checks both.
+ *
+ * Port 2558 (gears-nx, StevensND, 2026-12-30; hardened): the constant term, and a shift for the 24-bit float depth. The 360 adds the
+ * offset itself. The host counts it in steps of its own format, and a step of 32-bit float depth is 2^-24 for depths from 0.5 to 1,
+ * half of that from 0.25 to 0.5 and so on: right in the first, ever smaller towards 0. Where the game's far plane is at 0 (Unreal
+ * Engine 3's reversed depth), decals far from the camera lost almost all of theirs and flickered. Times 2^shift it is the 360's for
+ * depths from half of 2^-shift up to 2^-shift.
+ * tools/tests/depth_bias_rule_test.cpp checks all three.
  */
 #pragma once
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 
 namespace renut::gpu {
@@ -25,6 +33,24 @@ constexpr float DepthBiasSlope(float register_scale, float render_scale) {
 // The render scale used: 1 with the key off, or for a value no render scale has (the bias as before).
 constexpr float DepthBiasRenderScale(bool key_on, float render_scale) {
   return key_on && render_scale > 0.0f && render_scale <= 8.0f ? render_scale : 1.0f;
+}
+
+// Port 2558: renut_float_depth_bias_shift as used: none when the float depth is held in even steps (24-bit unorm).
+constexpr uint8_t DepthBiasFloatShift(int32_t key, bool even_steps) {
+  return even_steps ? 0 : uint8_t(std::clamp(key, 0, 12));
+}
+
+// The constant term in the depth format's steps, rounded away from 0 (GetD3D10IntegerPolygonOffset). No offset gives a number out
+// of range (a word that is no number: 0, as the Switch's conversion had it).
+inline int32_t DepthBiasConstant(float offset, bool float24, uint8_t float_shift) {
+  constexpr int64_t kMost = 0x7FFFFF80;  // (the largest float under 2^31)
+  const float steps = std::ceil(std::fabs(offset) * (float24 ? float(1u << 21) : float((1u << 24) - 1)));
+  if (std::isnan(steps))
+    return 0;
+  int64_t constant = steps < float(kMost) ? int64_t(steps) : kMost;
+  if (float24)
+    constant = std::min(constant << (3 + float_shift), kMost);
+  return int32_t(offset < 0.0f ? -constant : constant);
 }
 
 // Port 1254: the kinds of primitives the rule tells apart (xenos::PrimitiveType's numbers).

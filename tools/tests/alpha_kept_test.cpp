@@ -78,8 +78,9 @@ struct HostVertexStream {
 };
 struct VertexDeclarationRecord {
   u32 elements_id = 0;
-  struct {
+  struct Layout {
     HostVertexStream streams[kMaxVertexStreams];
+    const Layout &Whole() const { return *this; }  // (port 2447: none is left out here)
   } layout;
 };
 struct Buffer {  // of the game

@@ -34,22 +34,32 @@
 #include <rex/types.h>
 
 #include "renut_engine/gpu/banjo_renut_tuning.h"  // port 1554: g_ab_off_plain
+#include "renut_engine/gpu/d3d/hooks/adopted_shaders.h"  // port 2451
 #include "renut_engine/gpu/d3d/hooks/shader_order.h"  // port 1554
 #include "renut_engine/gpu/d3d/hooks/shared_shaders.h"  // banjo-nx (2026-12-29)
 #include "renut_engine/gpu/d3d/state_census.h"  // port 1640
 #include "renut_engine/gpu/render/position_program.h"  // port 2166
 #include "renut_engine/gpu/render/draw.h"
+#include "renut_engine/gpu/render/flat_frame.h"  // port 2281: RecordsWanted
 #include "renut_engine/gpu/render/draw_cover_rule.h"  // port 1175
 #include "renut_engine/gpu/render/alpha_rule.h"  // port 1547
 #include "renut_engine/gpu/render/unseen_rule.h"  // port 1538
 #include "renut_engine/gpu/render/guest_declaration_rule.h"  // port 1088 (tested: tools/tests/guest_declaration_rule_test.cpp)
 #include "renut_engine/gpu/render/own_declaration_rule.h"  // port 1183
+#include "renut_engine/gpu/render/own_shader_rule.h"  // port 2322
 #include "renut_engine/gpu/guest/command_buffers.h"  // banjo-nx (2026-10-27): NoteShaderSortKey
 #include "renut_engine/gpu/guest/guest_memory.h"
 #include "renut_engine/gpu/log.h"
 #include "renut_engine/gpu/backend/queued.h"  // port 1419: NoPlainDraws
 #include "renut_engine/gpu/backend/render_thread.h"
 #include "renut_engine/gpu/guest/resources.h"
+
+REXCVAR_DEFINE_BOOL(renut_adopt_shader_objects, true, "Renut",
+                    "A shader object that no XGRegisterVertexShader / XGRegisterPixelShader call named (the game copied one it had, as Far Cry 4 "
+                    "does) is taken up at its first draw, from its own words; also one that the game's own D3DVertexShader_Bind has patched for a "
+                    "vertex layout: it takes the shader it was made from. false: its draws are left out (things missing, single black frames). "
+                    "From fc4-nx (port 2451)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 // renut-ultimate (2026-11-20, port 196): TFU-nx's (via S4ep1-nx, github.com/FurryLilManChild/S4ep1-nx, GPL-3.0).
 // Port 415 (Fable 2 NX): a declaration record's guest-visible fields (guest/resources.h VertexDeclarationRecord).
@@ -366,6 +376,8 @@ void ForgetShader(u32 shader_va) {
   g_recorded_shaders.Drop(shader_va);  // banjo-nx (2026-12-30): the ops that name what it stood for are not believed any more
 }
 
+void RegisterGuestShader(u32 shader_va, u32 physical_va, bool pixel, bool here = false);  // (below; port 2322 calls it before)
+
 } // namespace
 
 // fable2-nx (2026-12-30): below, for AdoptGuestShaderLocked's record (made as RegisterGuestShader's).
@@ -600,6 +612,7 @@ namespace {
 struct InPlaceShader {
   RecordKind kind;
   const ShaderCacheEntry *entry;
+  u32 physical;  // port 2322: where its microcode is
 };
 LeanSharedMutex g_in_place_mutex;  // blur-nx (2026-11-17, audit #8, blur_renut_lean_rwlock): was std::shared_mutex
 std::unordered_map<u32, InPlaceShader> g_in_place;
@@ -649,10 +662,83 @@ void ForgetInPlaceShader(u32 shader_va) {
   g_in_place_generation.fetch_add(1, std::memory_order_acq_rel);  // blur-nx (2026-11-17)
 }
 
-void NoteInPlaceShader(u32 shader_va, RecordKind kind, const ShaderCacheEntry *entry) {
+void NoteInPlaceShader(u32 shader_va, u32 physical_va, RecordKind kind, const ShaderCacheEntry *entry) {
   std::unique_lock lock(g_in_place_mutex);
-  g_in_place[shader_va] = {kind, entry};
+  g_in_place[shader_va] = {kind, entry, physical_va};
   g_in_place_generation.fetch_add(1, std::memory_order_acq_rel);  // blur-nx (2026-11-17)
+}
+
+// Port 2322 (TD-nx, ramonDias07, 2026-12-30; reworked, render/own_shader_rule.h has the why): the peer looked at every pixel shader the
+// game set, under a lock. Here a draw whose shader nobody knows looks whether the object is one the game laid out itself; from the first
+// such draw on, the draws' hooks look at the two shaders set on the device (as port 1183 does for declarations) and register an object that
+// is new or whose microcode is elsewhere than before, ahead of the draw. The draws up to there go as before: without their pixel shader.
+// Other games: one plain load at a draw that is not the usual one, nothing at the usual draw (NoPlainDraws).
+REXCVAR_DEFINE_BOOL(renut_own_shader_objects, true, "Renut",
+                    "A shader object the game laid out in its own memory, without XGRegisterVertexShader or XGRegisterPixelShader (The "
+                    "Darkness), is known from the first draw with it on. false: such draws have no pixel shader (black), or are left out "
+                    "without a vertex shader, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+std::atomic<bool> g_own_shaders_seen{false};  // resources.h
+static bool OwnShaderObjectsOn() {
+  static std::atomic<int8_t> slot{0};
+  return ::rex::LatchedFlag(slot, [] { return bool(REXCVAR_GET(renut_own_shader_objects)); });
+}
+// Where the microcode of the game's own object at 'shader_va' is; 0: it is none. Any thread.
+static u32 OwnShaderAt(u32 shader_va, bool pixel) {
+  constexpr OwnShaderLayout kVertex{u32(d3d::ResourceType::VertexShader), kVertexShaderPhysical, kVertexShaderContainer};
+  constexpr OwnShaderLayout kPixel{u32(d3d::ResourceType::PixelShader), kPixelShaderPhysical, kPixelShaderContainer};
+  const OwnShaderLayout &layout = pixel ? kPixel : kVertex;
+  const auto *object = GuestPtr<const u8>(shader_va);
+  if (!object || (shader_va & 3) != 0 || shader_va > 0xFFFFFFFFu - OwnShaderBytes(layout) || !GuestBytesThere(object, OwnShaderBytes(layout)))
+    return 0;
+  return OwnShaderPhysical(object, layout, pixel, sizeof(d3d::ShaderContainer));
+}
+[[gnu::cold, gnu::noinline]] static void NoteUnknownShader(u32 shader_va, RecordKind kind) {
+  if (g_own_shaders_seen.load(std::memory_order_relaxed) || !OwnShaderObjectsOn() || !OwnShaderAt(shader_va, kind == RecordKind::PixelShader))
+    return;
+  g_own_shaders_seen.store(true, std::memory_order_relaxed);
+  NoPlainDraws();  // (port 1419: the draws' hooks look at it again)
+  RGPU_INFO("[renut] the game lays its shader objects out itself ({} shader {:08X}): looked at at every draw from now on (renut_own_shader_objects)",
+            kind == RecordKind::PixelShader ? "pixel" : "vertex", shader_va);
+}
+void TakeOwnShaders(u32 device_va) {
+  struct Known {
+    uint64_t generation = 0;
+    u32 va = 0, physical = 0;
+  };
+  thread_local Known known[2];
+  for (const bool pixel : {false, true}) {
+    const auto *word = device_va ? GuestPtr<const be_u32>(device_va + (pixel ? d3d::kDeviceOffsetPixelShader : d3d::kDeviceOffsetVertexShader)) : nullptr;
+    const u32 va = word ? u32(*word) : 0;
+    const RecordKind kind = pixel ? RecordKind::PixelShader : RecordKind::VertexShader;
+    if (!va || FindRecord<ShaderRecord>(va, kind))  // (none, or Renut's own)
+      continue;
+    Known &k = known[pixel];
+    const uint64_t generation = g_in_place_generation.load(std::memory_order_acquire);
+    const auto *object = GuestPtr<const u8>(va);
+    if (k.generation == generation && k.va == va && k.physical == GuestDeclarationWord(object + (pixel ? kPixelShaderPhysical : kVertexShaderPhysical)))
+      continue;
+    const u32 physical = OwnShaderAt(va, pixel);
+    if (!physical)
+      continue;
+    bool same;
+    {
+      std::shared_lock lock(g_in_place_mutex);
+      const auto it = g_in_place.find(va);
+      same = it != g_in_place.end() && it->second.kind == kind && it->second.physical == physical;
+    }
+    if (same) {
+      k = {generation, va, physical};
+      continue;
+    }
+    const auto *header = GuestPtr<const d3d::ShaderContainer>(va + (pixel ? kPixelShaderContainer : kVertexShaderContainer));
+    const u8 *microcode = physical < 0x20000000u ? GuestPhysicalPtr<const u8>(physical) : GuestPtr<const u8>(physical);
+    if (!GuestBytesThere(header, u32(header->virtualSize)) || !GuestBytesThere(microcode, u32(header->physicalSize)))
+      continue;
+    RegisterGuestShader(va, physical, pixel);
+    // A draw may have asked for this address before and found nothing; the words of the device are the same since.
+    render_thread::Queue([] { InvalidateFastDrawLocked(true); });
+  }
 }
 
 // Port 1640: the ways of an address that is no live record of the renderer's own (a shader in place, none at all), or all with the
@@ -687,6 +773,8 @@ static ShaderRecord *FindShaderInTables(u32 shader_va, RecordKind kind) {
       if (record && record->kind != kind)
         record = nullptr;
     }
+    if (!record) [[unlikely]]
+      NoteUnknownShader(shader_va, kind);  // port 2322
     found = {shader_va, 0, record};
   }
   for (u32 i = hit; i > 0; --i)
@@ -734,13 +822,26 @@ void ReleaseGuestShaderLocked(u32 shader_va) {
 }
 
 // Port 1732 (2026-12-27): VertexDeclarationRecord::elements_id. Any thread.
-[[gnu::cold]] static u32 DeclarationElementsId(const std::vector<GuestVertexElement> &elements) {
+[[gnu::cold]] static u32 DeclarationElementsId(const std::vector<GuestVertexElement> &elements, uint64_t layout_hash, uint64_t copy_hash) {
   static std::mutex mutex;
   static auto &ids = *new std::unordered_map<uint64_t, u32>;
   const uint64_t hash = XXH3_64bits(elements.data(), elements.size() * sizeof(GuestVertexElement));
   std::lock_guard lock(mutex);
-  return ids.try_emplace(hash, u32(ids.size() + 1)).first->second;
+  const auto [it, first_time] = ids.try_emplace(hash, u32(ids.size() + 1));
+  if (first_time) {  // port 2352: said when a game has two that would have shared their converted vertices
+    static auto &copies = *new std::unordered_map<uint64_t, uint64_t>;
+    static u32 logged = 0;
+    if (const auto [at, alone] = copies.try_emplace(layout_hash, copy_hash); !alone && at->second != copy_hash && logged++ < 8)
+      RGPU_INFO("[declaration] two declarations of one host layout ({:016X}) read the game's vertices differently: each has converted copies "
+                "of its own (renut_copies_by_guest_elements; #{})", layout_hash, logged);
+  }
+  return it->second;
 }
+
+REXCVAR_DEFINE_BOOL(renut_copies_by_guest_elements, true, "Renut",
+                    "Vertices converted for one vertex declaration are drawn with another only when both read the game's buffer at the "
+                    "same places in the same way, not when just the host's layout is the same (re_tasm-nx). false: as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 void BuildDeclarationLayout(VertexDeclarationRecord &declaration) {
   declaration.layout =
@@ -757,6 +858,8 @@ void BuildDeclarationLayout(VertexDeclarationRecord &declaration) {
   for (u32 s = 0; s < kMaxVertexStreams; ++s)
     mix(declaration.layout.streams[s].host_stride);
   declaration.layout_hash = hash;
+  static const bool by_elements = REXCVAR_GET(renut_copies_by_guest_elements);
+  declaration.layout.copy_hash = by_elements ? ConvertedCopyHash(declaration.layout, hash) : hash;  // port 2352
   // banjo-nx (2026-10-23, batch 6): VertexDeclarationRecord::stream_order.
   u32 seen = 0;
   declaration.stream_count = 0;
@@ -767,7 +870,7 @@ void BuildDeclarationLayout(VertexDeclarationRecord &declaration) {
     seen |= 1u << stream;
     declaration.stream_order[declaration.stream_count++] = u8(stream);
   }
-  declaration.elements_id = DeclarationElementsId(declaration.elements);
+  declaration.elements_id = DeclarationElementsId(declaration.elements, declaration.layout_hash, declaration.layout.copy_hash);
 }
 
 // Port 624 (nier-nx, LoLrD/nier-nx 112a0aa8, 2026-12-07): a vertex declaration the game initialised in its own memory.
@@ -1364,6 +1467,17 @@ static u32 LastBindingOfImpl(u32 shader_va, int8_t known) {
   return it != g_last_binding.end() ? it->second : 0;
 }
 
+const VertexDeclarationRecord *BindingDeclaration(u32 id, u32 (&strides)[d3d::kMaxStreams]) {  // port 2474
+  if (!id)
+    return nullptr;
+  std::lock_guard lock(g_bindings_mutex);
+  if (id > g_bindings.size())
+    return nullptr;
+  const RecordedBinding &b = g_bindings[id - 1];
+  std::memcpy(strides, b.strides, sizeof(strides));
+  return b.declaration.get();
+}
+
 void ApplyBindingLocked(u32 id) {
   const RecordedBinding *b = nullptr;
   if (BindingsLockFree() && id < kBindingPtrs)  // blur-nx (2026-11-17): stored before the id was handed out
@@ -1477,10 +1591,13 @@ const position_program::Program *ViewProgramOf(uint64_t hash, const uint8_t *con
       return it->second.get();
   }
   const auto *header = reinterpret_cast<const d3d::ShaderContainer *>(container);
+  const bool count = BoneCountWanted(), copies = RowProgramWanted(true), bones = RowProgramWanted(false);
   auto program = std::make_unique<position_program::Program>(
-      position_program::Make(container, size_t(u32(header->virtualSize)) + u32(header->physicalSize)));
+      position_program::Make(container, size_t(u32(header->virtualSize)) + u32(header->physicalSize), copies || bones));
   const bool plain = std::none_of(program->ops.begin(), program->ops.end(), [](const position_program::Op &o) { return o.condition != 0; });
-  if (!*program || !plain)  // (none of six games' has an instruction of it under a bool constant: not read at a draw)
+  if (!plain)  // (none of six games' has an instruction of it under a bool constant: not read at a draw)
+    program->refusal = position_program::Refusal::Flow;
+  if (!count && (!*program || (program->copies.on && !copies) || (program->skin.influences && !bones)))
     program.reset();
   std::lock_guard lock(mutex);
   return programs.try_emplace(hash, std::move(program)).first->second.get();
@@ -1521,11 +1638,13 @@ u32 CreateShaderRecord(const be_u32 *function, bool pixel) {
   shader->export_only = !pixel && ContainerIsExportOnly(container);  // vivapinata-nx (2026-11-03)
   shader->fetch_filters = ScanFetchFilters(container);  // port 145 (tw2de_nx's, 2026-10-31)
   if (!pixel && CoverProofWanted())  // port 1175
-    shader->position = ScanPositionProgram(container);
-  if (!pixel && ViewCullWanted())  // port 2166
+    shader->position = CoverProgramOf(shader->hash, container);
+  if (!pixel && (ViewCullWanted() || flat_frame::RecordsWanted()))  // ports 2166 and 2281
     shader->view_program = ViewProgramOf(shader->hash, container);
-  if (CopyScanWanted())  // port 1181 (1533)
+  if (CopyScanWanted() || flat_frame::RecordsWanted())  // port 1181 (1533), port 2281
     ScanRestoreShader(container, pixel, shader->texcoord0, shader->copies_fetch);
+  if (!pixel)
+    AlphaTexelNoteVertex(shader->hash, container);  // banjo-nx (2026-12-30)
   if (pixel && (UnseenPassesWanted() || UnreadTexturesWanted())) {  // ports 1538 and 1549
     shader->unseen = ScanUnseenShader(container);
     shader->unread_ask = shader->unseen && shader->unseen->kind == PixelProgram::Kind::kMix;
@@ -1544,7 +1663,34 @@ u32 CreateShaderRecord(const be_u32 *function, bool pixel) {
 
 // The host side of a shader object the guest set up in place: its container is
 // the virtual part inside the object followed by the physical part.
-void RegisterGuestShader(u32 shader_va, u32 physical_va, bool pixel) {
+// Port 2451: 'here': on the render thread, for the draw that asks (AdoptGuestShaderLocked): done at once, and a vertex shader the game has bound
+// itself takes the one it was made from.
+static adopted_shaders::Watch g_adopted;  // the render thread's (State().mutex), as the one behind it
+static ShaderBytesReadable g_shader_readable = nullptr;
+static bool AdoptShadersOn() {
+  static const bool on = REXCVAR_GET(renut_adopt_shader_objects);
+  return on;
+}
+static uint64_t UnboundHash(std::vector<uint8_t> container) {
+  return adopted_shaders::UnbindContainer(container.data(), container.size()) ? HashShaderContainer(container.data()) : 0;
+}
+// The shaders registered so far that the cache has, by their unbound containers (each is read once: a game registers one for every mesh). Any
+// thread. (No draw can want one before it was registered: a copy is made from it.)
+static std::mutex g_originals_mutex;
+static adopted_shaders::Originals g_originals;
+static void NoteOriginal(uint64_t hash, const std::vector<uint8_t> &container) {
+  std::lock_guard lock(g_originals_mutex);
+  if (g_originals.New(hash))
+    if (const uint64_t unbound = UnboundHash(container))
+      g_originals.Note(unbound, hash);
+}
+// The shader a bound copy was made from; 0: none, or more than one.
+static uint64_t OriginalOfBound(const std::vector<uint8_t> &container) {
+  const uint64_t unbound = UnboundHash(container);
+  std::lock_guard lock(g_originals_mutex);
+  return unbound ? g_originals.Find(unbound) : 0;
+}
+void RegisterGuestShader(u32 shader_va, u32 physical_va, bool pixel, bool here) {
   const u32 container_va = shader_va + (pixel ? kPixelShaderContainer : kVertexShaderContainer);
   const auto *header = GuestPtr<const d3d::ShaderContainer>(container_va);
   const u8 *physical = physical_va < 0x20000000u ? GuestPhysicalPtr<const u8>(physical_va)
@@ -1554,10 +1700,7 @@ void RegisterGuestShader(u32 shader_va, u32 physical_va, bool pixel) {
   const u32 flags = header->flags;
   const u32 virtual_size = header->virtualSize;
   const u32 physical_size = header->physicalSize;
-  if (((flags & 0xFFFFFF00u) != 0x102A1100u && (flags & 0xFFFFFF00u) != 0x102A0E00u &&
-       (flags & 0xFFFFFF00u) != 0x102A1000u) || ((flags & 1) != 0) == pixel ||  // kameo-nx; culdcept-nx: 0x10
-      virtual_size < sizeof(d3d::ShaderContainer) || virtual_size > 0x10000 ||
-      physical_size == 0 || physical_size > 0x100000) {
+  if (!ShaderContainerFits(flags, virtual_size, physical_size, pixel, sizeof(d3d::ShaderContainer))) {  // (own_shader_rule.h, port 2322)
     RGPU_ERROR("XGRegister{}Shader {:08X}: no shader container at {:08X} (flags {:08X})",
                pixel ? "Pixel" : "Vertex", shader_va, container_va, flags);
     return;
@@ -1565,32 +1708,42 @@ void RegisterGuestShader(u32 shader_va, u32 physical_va, bool pixel) {
   std::vector<uint8_t> container(size_t(virtual_size) + physical_size);
   std::memcpy(container.data(), header, virtual_size);
   std::memcpy(container.data() + virtual_size, physical, physical_size);
-  const uint64_t hash = HashShaderContainer(container.data());
+  uint64_t hash = HashShaderContainer(container.data());
+  if (here && !pixel && !FindShaderEntry(hash)) {
+    if (const uint64_t original = OriginalOfBound(container))
+      hash = original;
+  }
   const RecordKind kind = pixel ? RecordKind::PixelShader : RecordKind::VertexShader;
   const bool export_only = !pixel && ContainerIsExportOnly(container.data());  // vivapinata-nx (2026-11-03)
   // Captured here, where its container is at hand, only when the cache lacks it.
   const ShaderCacheEntry *const sort_entry = FindShaderEntry(hash);
   if (!sort_entry)
     CaptureMissingShader(container.data(), pixel, hash);
+  else if (!pixel && !here && AdoptShadersOn())
+    NoteOriginal(hash, container);  // port 2451
   NoteShaderSortKey(shader_va, hash, ShaderSortableByHash(hash, sort_entry, pixel));  // banjo-nx (2026-10-27)
 
   // In order with the draws that use it (render thread).
   const FetchFilterOverrides fetch_filters = ScanFetchFilters(container.data());  // port 145 (tw2de_nx's)
   std::shared_ptr<const PositionProgram> position =  // port 1175
-      !pixel && CoverProofWanted() ? ScanPositionProgram(container.data()) : nullptr;
+      !pixel && CoverProofWanted() ? CoverProgramOf(hash, container.data()) : nullptr;
   const position_program::Program *const view_program =  // port 2166
-      !pixel && ViewCullWanted() ? ViewProgramOf(hash, container.data()) : nullptr;
+      !pixel && (ViewCullWanted() || flat_frame::RecordsWanted()) ? ViewProgramOf(hash, container.data()) : nullptr;  // (or port 2281)
   std::shared_ptr<const PositionProgram> texcoord0;  // port 1181
   int8_t copies_fetch = -1;
-  if (CopyScanWanted())
+  if (CopyScanWanted() || flat_frame::RecordsWanted())  // (port 2281)
     ScanRestoreShader(container.data(), pixel, texcoord0, copies_fetch);
+  if (!pixel)
+    AlphaTexelNoteVertex(hash, container.data());  // banjo-nx (2026-12-30)
   std::shared_ptr<const PixelProgram> unseen =  // ports 1538 and 1549
       pixel && (UnseenPassesWanted() || UnreadTexturesWanted()) ? ScanUnseenShader(container.data()) : nullptr;
   NoteUnseenShader(unseen.get());
   std::shared_ptr<const StraightShader> straight = StraightShaderWanted(container.data());  // ports 1547 and 1978
   static const bool ab = banjo::renut_gpu::AbListed(4101);  // banjo-nx (2026-12-29): then each has a record of its own as well
-  render_thread::Queue([shader_va, pixel, hash, kind, fetch_3d_mask = Fetch3DMask(container.data()), export_only,
-                        fetch_filters, position, view_program, texcoord0, copies_fetch, unseen, straight] {
+  auto put = [shader_va, pixel, hash, kind, fetch_3d_mask = Fetch3DMask(container.data()), export_only,
+              fetch_filters, position, view_program, texcoord0, copies_fetch, unseen, straight, here] {
+    if (!here)
+      g_adopted.Remove(shader_va);  // port 2451
     if (const ShaderRecord *const now = g_guest_shaders.Find(shader_va, true); now && now->hash == hash && now->kind == kind)
       return;
     // A different shader in the same memory: pipelines keep their own compiled
@@ -1616,9 +1769,93 @@ void RegisterGuestShader(u32 shader_va, u32 physical_va, bool pixel) {
     PipelineShaderLoaded(shader->entry);
     g_guest_shaders.Put(shader_va, std::move(shader), SharedShaderRecordsOn(), ab);
     NoteRecordedShader(shader_va);  // banjo-nx (2026-12-30)
-  });
-  NoteInPlaceShader(shader_va, kind, sort_entry);  // blur-nx (2026-11-13, #13's fix): after the item above is queued
+  };
+  if (here)
+    return put();  // (not in g_in_place: a capture's narrowing takes it for a shader it does not know)
+  render_thread::Queue(std::move(put));
+  NoteInPlaceShader(shader_va, physical_va, kind, sort_entry);  // blur-nx (2026-11-13, #13's fix): after the item above is queued
 }
+
+// Port 2451: a shader object as it lies in guest memory; false: none there that can be read.
+struct ShaderObject {
+  u32 physical_va = 0;
+  std::vector<uint8_t> container;  // empty with 'whole' false
+  uint64_t brief = 0;
+};
+static bool ReadShaderObjectLocked(u32 shader_va, bool pixel, bool whole, ShaderObject &o) {
+  const u32 container_offset = pixel ? kPixelShaderContainer : kVertexShaderContainer;
+  const u32 head_size = container_offset + u32(sizeof(d3d::ShaderContainer));
+  if (!shader_va || (shader_va & 3) || shader_va > 0xFFFFFFFFu - 0x20000u || !g_shader_readable)
+    return false;
+  const auto *bytes = GuestPtr<const u8>(shader_va);
+  if (!bytes || !g_shader_readable(bytes, head_size, true))
+    return false;
+  const auto word = [bytes](u32 offset) { return adopted_shaders::WordAt(bytes + offset); };
+  if ((word(0) & 0xF) != u32(pixel ? d3d::ResourceType::PixelShader : d3d::ResourceType::VertexShader))
+    return false;
+  o.physical_va = word(pixel ? kPixelShaderPhysical : kVertexShaderPhysical);
+  const u32 flags = word(container_offset), virtual_size = word(container_offset + 4), physical_size = word(container_offset + 8);
+  if (((flags & 0xFFFFFF00u) != 0x102A1100u && (flags & 0xFFFFFF00u) != 0x102A0E00u && (flags & 0xFFFFFF00u) != 0x102A1000u) ||
+      ((flags & 1) != 0) == pixel || virtual_size < sizeof(d3d::ShaderContainer) || virtual_size > 0x10000 || physical_size == 0 ||
+      physical_size > 0x100000 || !o.physical_va)
+    return false;
+  const u8 *physical = o.physical_va < 0x20000000u ? GuestPhysicalPtr<const u8>(o.physical_va) : GuestPtr<const u8>(o.physical_va);
+  if (!physical)
+    return false;
+  uint64_t head[6];
+  static_assert(sizeof(d3d::ShaderContainer) <= sizeof(uint64_t) * 5);
+  head[5] = o.physical_va;
+  head[4] = 0;
+  std::memcpy(head, bytes + container_offset, sizeof(d3d::ShaderContainer));
+  o.brief = XXH3_64bits(head, sizeof(head)) | 1;
+  if (!whole)
+    return true;
+  if (!g_shader_readable(bytes + container_offset, virtual_size, true) || !g_shader_readable(physical, physical_size, true))
+    return false;
+  o.container.resize(size_t(virtual_size) + physical_size);
+  std::memcpy(o.container.data(), bytes + container_offset, virtual_size);
+  std::memcpy(o.container.data() + virtual_size, physical, physical_size);
+  return true;
+}
+} // namespace
+namespace renut::gpu {  // (render/draw.cpp and surfaces.cpp call these two)
+ShaderRecord *AdoptGuestShaderLocked(u32 shader_va, RecordKind kind, ShaderBytesReadable readable) {
+  static adopted_shaders::Asked asked;
+  if (!AdoptShadersOn() || !shader_va || !asked.Again(shader_va, TextureFrameLocked()))
+    return nullptr;
+  g_shader_readable = readable;
+  const bool pixel = kind == RecordKind::PixelShader;
+  ShaderObject o;
+  if (g_guest_shaders.Find(shader_va, true) || !ReadShaderObjectLocked(shader_va, pixel, true, o))  // (one of the other kind stands there)
+    return nullptr;
+  RegisterGuestShader(shader_va, o.physical_va, pixel, true);
+  ShaderRecord *const shader = FindShaderLocked(shader_va, kind);
+  if (!shader)
+    return nullptr;
+  const uint64_t own = HashShaderContainer(o.container.data());
+  g_adopted.Add(shader_va, pixel, {o.brief, own | 1});
+  static uint64_t count = 0;
+  if (++count <= 16 || (count & (count - 1)) == 0)
+    RGPU_INFO("[renut] {} shader {:08X} ({:016X}{}) taken up at its first draw: no XGRegister call named it ({} so far, {} now; "
+              "renut_adopt_shader_objects)",
+              pixel ? "pixel" : "vertex", shader_va, shader->hash,
+              shader->hash != own ? ", bound by the game" : shader->entry ? "" : ", not in the shader cache", count, g_adopted.size());
+  return shader;
+}
+void CheckAdoptedShadersLocked() {
+  g_adopted.Check(
+      [](u32 va, bool pixel) {
+        ShaderObject o;
+        return ReadShaderObjectLocked(va, pixel, false, o) ? o.brief : 0;
+      },
+      [](u32 va, bool pixel) {
+        ShaderObject o;
+        return ReadShaderObjectLocked(va, pixel, true, o) ? HashShaderContainer(o.container.data()) | 1 : 0;
+      },
+      [](u32 va) { ReleaseGuestShaderLocked(va); });
+}
+} // namespace renut::gpu
+namespace {
 
 // void XGRegisterVertexShader(D3DVertexShader *pShader, void *pPhysicalPart) [0x826376C8]
 // As the original: the header (a vertex shader of one reference), and for

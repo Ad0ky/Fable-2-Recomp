@@ -132,7 +132,7 @@ def main():
         'loadCode asks before it copies the code': re.search(r'if \(!Deko3DProgramEnds\(dksh\.data\(\), dksh\.size\(\)\)\) \{[^}]*return false;', load)
         and load.index('Deko3DProgramEnds(') < load.index('memcpy(static_cast<uint8_t *>(dkMemBlockGetCpuAddr'),
         'the only way a shader object is made': plume.count('dkShaderInitialize(') == 1 and 'dkShaderInitialize(' in load,
-        "the cache's lookup asks": re.search(r'SetDeko3DShaderCache\(\s*OnlyWhatEnds\(\[\]\(uint64_t key', engine),
+        "the cache's lookup asks": re.search(r'SetDeko3DShaderCache\(\s*(OrOtherCache\()?OnlyWhatEnds\(\[\]\(uint64_t key', engine),  # (a trial's second file: loadCode asks)
         'a record that never ends is dropped': re.search(r'bool CachedProgramEnds\([^{]*\{[^}]*return true;[^}]*\{[^}]*c\.index\.erase\(key\);', engine),
     }
     for name, ok in checks.items():

@@ -44,10 +44,51 @@ inline bool VertexFetchSwizzleRepresentable(uint32_t original, uint32_t patched)
 // candidate of the same size and still be accepted. Without it such a draw is dropped (no VS identified).
 inline std::atomic<uint32_t> g_vs_identity_alu_tolerance{0};
 
+// Port 2475 (mirrorsedge-nx, etonedemid, 2026-12-18; found there on 28 November): whether the shader's control flow
+// runs `instruction` (three-word index) as an ALU instruction. False for a fetch, for a control flow word and for
+// words that no block runs.
+inline bool RunsAsAlu(std::span<const uint32_t> words, size_t instruction) {
+  size_t control_end = words.size() / 3;  // the control flow ends where the first block's instructions begin
+  bool alu = false;
+  for (size_t at = 0; at < control_end * 2; ++at) {
+    const uint32_t* w = &words[at / 2 * 3];
+    const uint32_t low = at & 1 ? (w[1] >> 16) | (w[2] << 16) : w[0];
+    const uint32_t opcode = at & 1 ? w[2] >> 28 : (w[1] >> 12) & 0xFu;
+    if (!((opcode >= 1 && opcode <= 6) || opcode == 13 || opcode == 14)) continue;  // not one of the exec forms
+    const size_t first = low & 0xFFFu, count = (low >> 12) & 7u;
+    if (!count) continue;
+    if (first < control_end) control_end = first;
+    if (instruction < first || instruction - first >= count) continue;
+    if ((low >> (16 + 2 * (instruction - first))) & 1u) return false;  // a fetch
+    alu = true;
+  }
+  return alu && instruction >= control_end;
+}
+
+// Port 2475: Direct3D strips an interpolator export that the bound pixel shader does not read (with no pixel shader,
+// all of them): the instruction becomes one that writes nothing (no export bit, both write masks 0, the scalar unit
+// keeps its last result). The library's form only writes that interpolator, which nothing reads, so both are the same
+// program. More than the peer asks: the library's instruction must have no effect besides the export either, that is
+// no predicate, kill or address register in both units, and the triple must be an ALU instruction in both programs.
+inline bool StrippedInterpolatorExport(std::span<const uint32_t> loaded, std::span<const uint32_t> selected,
+                                       size_t instruction) {
+  const uint32_t* l = &loaded[instruction * 3];
+  const uint32_t* s = &selected[instruction * 3];
+  constexpr uint32_t kFirstVectorWithEffects = 20;  // kSetpEqPush; the plain ones lie below
+  constexpr uint32_t kRetainPrev = 50, kExport = 0x8000u;
+  if ((l[0] & 0x00FF8000u) || (l[0] >> 26) != kRetainPrev || ((l[2] >> 24) & 0x1Fu) >= kFirstVectorWithEffects)
+    return false;
+  if (!(s[0] & kExport) || (s[0] & 0x3Fu) >= 16u || ((s[2] >> 24) & 0x1Fu) >= kFirstVectorWithEffects) return false;
+  const uint32_t scalar = s[0] >> 26;
+  if (scalar == 23 || scalar == 24 || (scalar >= 27 && scalar <= 39)) return false;  // maxas, maxasf, setp, kills
+  return RunsAsAlu(loaded, instruction) && RunsAsAlu(selected, instruction);
+}
+
 // selected.words must be the library's normalized VS words. Only the declared
 // fetch triples may differ in the SAME loader-masked fields or in a swizzle
 // proven representable by the existing typed input ABI above.
-// No fetch permutation or ALU/CF exception is allowed. Projection returns a
+// No fetch permutation or ALU/CF exception is allowed but a stripped export
+// (above). Projection returns a
 // three-word instruction index (not a word offset). Avoids allocation per draw.
 template <class FetchRange, class Projection>
 inline bool VertexShaderIdentityMatches(ShaderIdentityView loaded, ShaderIdentityView selected,
@@ -79,6 +120,11 @@ inline bool VertexShaderIdentityMatches(ShaderIdentityView loaded, ShaderIdentit
       }
     }
     if (!declared_fetch) {
+      if (word / 3 * 3 + 3 <= loaded.words.size() &&
+          StrippedInterpolatorExport(loaded.words, selected.words, word / 3)) {  // Port 2475
+        word = word / 3 * 3 + 2;  // the whole instruction
+        continue;
+      }
       if (tolerance_left == 0) return false;
       --tolerance_left;
     }

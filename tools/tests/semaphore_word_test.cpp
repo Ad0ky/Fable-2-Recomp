@@ -108,11 +108,14 @@ std::atomic<uint64_t> Sem::mseq{0};
 
 static void Rules() {
   std::mt19937 r(7);
+  for (const bool hand_over : {true, false})  // (port 2393: units beside blocked threads are kept for them)
   for (uint32_t max : {1u, 2u, 5u, 1000u, 0x7FFFFFFFu}) {
     uint32_t model = r() % (max < 1000 ? max + 1 : 1000), slow = 0, blocked = 0;
     uint32_t number = 0;  // (port 1677: what the blocked threads compare, beside the counts)
     const auto high = [&] { return slow | blocked << 12 | (number & 0x7FF) << 21; };
-    SemaphoreWord w(model, max);
+    const auto free = [&] { const uint32_t kept = hand_over ? blocked : 0; return model > kept ? model - kept : 0u; };
+    const auto over = [&](uint32_t n) { return n > max - free() || n > 0x7FFFFFFFu - model; };
+    SemaphoreWord w(model, max, false, hand_over);
     for (int i = 0; i < 400000; ++i) {
       int32_t prev = -1;
       int32_t wake = -1;
@@ -120,7 +123,7 @@ static void Rules() {
       switch (r() % 12) {
         case 0: case 1: case 2: {
           const bool t = w.TryTake();
-          CHECK(t == (slow == 0 && model > 0));
+          CHECK(t == (slow == 0 && free() > 0));
           model -= t;
           break;
         }
@@ -135,18 +138,18 @@ static void Rules() {
         case 5: if (slow < 3) { w.Enter(); ++slow; } else { w.Leave(); --slow; } break;
         case 6: if (slow) { w.Leave(); --slow; } break;
         case 7:
-          if (r() & 1) { const uint32_t left = w.TakeLocked(); if (model) --model; CHECK(left == model); }
+          if (r() & 1) { const uint32_t left = w.TakeLocked(); if (model) --model; CHECK(left == free()); }
           else {
             const bool g = w.GiveLocked(2, &prev, &wake);
-            CHECK(g == (2 <= max - model));
-            if (g) { CHECK(prev == int32_t(model) && wake == int32_t(std::min(2u, blocked))); model += 2; number += blocked != 0; }
+            CHECK(g == !over(2));
+            if (g) { CHECK(prev == int32_t(free()) && wake == int32_t(std::min(2u, blocked))); model += 2; number += blocked != 0; }
           }
           break;
         case 8: {  // the start of a wait
           const bool held = r() & 1;
           const auto step = w.Enter(&seen, held);
-          if (model && slow && !held) CHECK(step == rex::thread::SemaphoreStep::kMutex);
-          else if (model) { CHECK(step == rex::thread::SemaphoreStep::kTaken); --model; }
+          if (free() && slow && !held) CHECK(step == rex::thread::SemaphoreStep::kMutex);
+          else if (free()) { CHECK(step == rex::thread::SemaphoreStep::kTaken); --model; }
           else if (blocked == SemaphoreWord::kMostBlocked) CHECK(step == rex::thread::SemaphoreStep::kRefused);
           else { ++blocked; CHECK(step == rex::thread::SemaphoreStep::kBlocked && seen == high()); }
           break;
@@ -166,9 +169,9 @@ static void Rules() {
           const uint32_t n = 1 + r() % 3;
           const auto g = w.GiveBlocked(n, &prev, &wake);
           if (slow) CHECK(g == SemaphoreWord::Give::kSlow);
-          else if (n > max - model) CHECK(g == SemaphoreWord::Give::kLimit);
+          else if (over(n)) CHECK(g == SemaphoreWord::Give::kLimit);
           else {
-            CHECK(g == SemaphoreWord::Give::kDone && prev == int32_t(model) && wake == int32_t(std::min(n, blocked)));
+            CHECK(g == SemaphoreWord::Give::kDone && prev == int32_t(free()) && wake == int32_t(std::min(n, blocked)));
             model += n;
             number += blocked != 0;
           }
@@ -176,7 +179,7 @@ static void Rules() {
         }
         case 11: CHECK(w.Interrupt() == (blocked != 0)); number += blocked != 0; break;
       }
-      CHECK(w.Empty() == (model == 0) && w.Count() == model && w.address()->load() == high());
+      CHECK(w.Empty() == (free() == 0) && w.Count() == free() && w.address()->load() == high());
       if (g_bad > 5) return;
     }
   }

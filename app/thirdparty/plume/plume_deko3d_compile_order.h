@@ -67,7 +67,13 @@ namespace plume {
         return pick;
     }
 
-    // The short rest after a compile of 'ns': a quarter of it, a second at most (a fifth of the core's time left to the
-    // threads beside it).
-    constexpr uint64_t Deko3DDrawsRestNs(uint64_t ns) { return ns / 4 < 1000000000ull ? ns / 4 : 1000000000ull; }
+    // The short rest after a compile of 'ns'. A share of 80 %: a quarter of it, a second at most (a fifth of the core's time left
+    // to the threads beside it). Port 2237: less than 80: as much as keeps the compiles to that share of a core, a minute at most.
+    constexpr uint64_t Deko3DDrawsRestNs(uint64_t ns, int share = 80) {
+        if (share >= 80)
+            return ns / 4 < 1000000000ull ? ns / 4 : 1000000000ull;
+        const uint64_t part = share < 1 ? 1 : uint64_t(share);
+        const uint64_t rest = ns * (100 - part) / part;
+        return rest < 60000000000ull ? rest : 60000000000ull;
+    }
 }

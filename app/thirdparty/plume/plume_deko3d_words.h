@@ -219,6 +219,21 @@ namespace plume::words {
         return w + 6;
     }
 
+    // banjo-nx (2026-12-30, plume_deko3d_repeat.inl): conditional rendering (SET_RENDER_ENABLE_A to _C; deko3d has no call for it). DrawIfDiffer,
+    // 4 words: from here on draws and clears are made only if the 8 bytes at 'address' are not those 16 further on, read when the GPU comes
+    // here. DrawAlways, 1 word: always again.
+    [[gnu::always_inline]] inline uint32_t *DrawIfDiffer(uint32_t *w, uint64_t address) {
+        w[0] = Each(0x554, 3);
+        w[1] = uint32_t(address >> 32);
+        w[2] = uint32_t(address);
+        w[3] = 4;
+        return w + 4;
+    }
+    [[gnu::always_inline]] inline uint32_t *DrawAlways(uint32_t *w) {
+        *w = Value(0x556, 1);
+        return w + 1;
+    }
+
     // dkCmdBufDrawIndexed: at most 8 words.
     [[gnu::always_inline]] inline uint32_t *DrawIndexed(uint32_t *w, uint32_t primitive, uint32_t indices, uint32_t instances, uint32_t firstIndex,
                                                         int32_t baseVertex, uint32_t firstInstance) {
@@ -233,6 +248,74 @@ namespace plume::words {
         w[6] = firstInstance;
         return w + 7;
     }
+
+    // banjo-nx (2026-12-30, g7; Deko3DOptions::plainDraws, banjo_gpu7_plain_draws, A/B 4450): an indexed draw of one instance without deko3d's
+    // program for it. The program (macro 0xE02 of the 3D engine, in libdeko3d.a) runs 24 instructions a draw, with a base vertex 39, and then
+    // writes the base into the driver's constants before the draw and zeros behind it: two updates of a constant buffer between draws. What it
+    // tells the 3D engine for one instance is six registers (NVB197's names): SET_INDEX_BUFFER_F (0x5F7), BEGIN (0x586), DRAW_INDEX_BUFFER (0x5F8,
+    // which draws), END (0x585), and SET_GLOBAL_BASE_VERTEX_INDEX (0x50D) with SET_VERTEX_ID_BASE (0x446), only when the base is another.
+    // Left out: the two words of the driver's constants, which only gl_BaseVertex and gl_BaseInstance read (tools/deko3d_glsl.py takes no shader with them;
+    // uam's old dFdy read one too: the key is off with it).
+    //
+    // deko3d's programs count on what this changes: the one for arrays writes neither base, so both have to be 0 for it, for whatever a later list or
+    // deko3d's own draws, and at each list's end (Rest). The indexed one writes both itself and leaves 0. The base instance (0x50E) is what each of
+    // deko3d's draws wrote last and is not put back: a plain draw goes only where it is known to be 0 (kReady).
+    // tools/tests/plain_draws_test.py: random frames through plume's lists with both ways, run by deko3d's programs themselves.
+    struct PlainDraws {
+        enum : uint8_t { kOff, kAsk, kReady };
+        static constexpr uint32_t kRoom = 10, kRestRoom = 2;
+        uint32_t base = 0;     // what 0x50D and 0x446 hold
+        uint8_t state = kOff;  // kAsk: the base instance is not known
+        uint32_t drawn = 0, bases = 0, byProgram[2] = {};  // draws, those with another base; draws with indices that went by the program: more instances, unknown
+
+        void Begin(bool on) {  // a list
+            base = 0;
+            state = on ? kAsk : kOff;
+        }
+        void Forget() { state = state ? kAsk : kOff; }
+        [[gnu::always_inline]] inline bool Takes(uint32_t instances, uint32_t firstInstance) const {
+            return !(uint32_t(state ^ kReady) | (instances ^ 1u) | firstInstance);
+        }
+        // At most kRoom words.
+        [[gnu::always_inline]] inline uint32_t *Indexed(uint32_t *w, uint32_t primitive, uint32_t indices, uint32_t firstIndex, int32_t baseVertex) {
+            const uint32_t b = uint32_t(baseVertex), other = b != base;
+            w[0] = Each(0x50D, 1);  // (written over where the GPU has them)
+            w[1] = b;
+            w[2] = Each(0x446, 1);
+            w[3] = b;
+            w += 4 * other;
+            base = b;
+            drawn++;
+            bases += other;
+            w[0] = Each(0x5F7, 1);
+            w[1] = firstIndex;
+            w[2] = Value(0x586, primitive);
+            w[3] = Each(0x5F8, 1);
+            w[4] = indices;
+            w[5] = Value(0x585, 0);
+            return w + 6;
+        }
+        // deko3d's program draws (arrays: behind Rest). Without an instance it ends before it writes any of this.
+        [[gnu::always_inline]] inline void Program(uint32_t instances, uint32_t firstInstance) {
+            if (!instances)
+                return;
+            base = 0;
+            state = !state ? kOff : firstInstance ? kAsk : kReady;
+        }
+        [[gnu::always_inline]] inline void ProgramIndexed(uint32_t instances, uint32_t firstInstance) {
+            byProgram[!((instances ^ 1u) | firstInstance)] += state != kOff;
+            Program(instances, firstInstance);
+        }
+        // Both bases 0 again, as deko3d has them: at most kRestRoom words.
+        [[gnu::always_inline]] inline uint32_t *Rest(uint32_t *w) {
+            if (!base)
+                return w;
+            base = 0;
+            w[0] = Value(0x50D, 0);
+            w[1] = Value(0x446, 0);
+            return w + 2;
+        }
+    };
 
     // dkCmdBufSetScissors, one of them: 3 words.
     [[gnu::always_inline]] inline uint32_t *SetScissor(uint32_t *w, uint32_t index, uint32_t x, uint32_t y, uint32_t width, uint32_t height) {

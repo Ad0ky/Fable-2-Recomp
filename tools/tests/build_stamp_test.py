@@ -41,7 +41,8 @@ def stamp(repo, out, code_only=None):
     if code_only is not None:
         cmd.append(f'-DCODE_ONLY={code_only}')
     cmd += ['-P', SCRIPT]
-    subprocess.run(cmd, check=True, capture_output=True)
+    # (the temporary folder may lie inside a repository: git must not look above it)
+    subprocess.run(cmd, check=True, capture_output=True, env=dict(ENV, GIT_CEILING_DIRECTORIES=os.path.realpath(tmp).replace('\\', '/')))
     return re.search(r'build ([0-9a-z-]+(?:\+changes)?)"', open(out).read()).group(1)
 
 

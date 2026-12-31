@@ -42,8 +42,12 @@
 
 #include "code_swap_rule.h"  // port 1275
 #include "switch_old_copy.h"  // port 1214
+#include <rex/switch_program_pack.h>  // port 2257
 
 // ssasr-nx (2026-11-25): the player's toml next to the NRO (app/CMakeLists.txt sets it per port).
+#ifndef REX_CODE_BLOCKS_SELF_TEST
+#define REX_CODE_BLOCKS_SELF_TEST 0  // port 2454
+#endif
 #ifndef REX_SWITCH_TOML_NAME
 #define REX_SWITCH_TOML_NAME "katamari.toml"
 #endif
@@ -237,6 +241,7 @@ bool TomlSays(const char* key, const char* word) {
  * wrong old copy and a new copy that isn't heap, then ran the wrong page, although its source says it refuses both
  * (not explained). What the put-back path does has only been read, never run.
  */
+#if REX_CODE_BLOCKS_SELF_TEST
 void SelfTest(Handle proc) {
   static const u32 kReturns1[] = {0x52800020, 0xd65f03c0};  // mov w0, #1; ret
   static const u32 kReturns2[] = {0x52800040, 0xd65f03c0};  // mov w0, #2; ret
@@ -269,6 +274,7 @@ void SelfTest(Handle proc) {
   free(code.heap);
   UnmapCodePage(proc, stub);
 }
+#endif
 
 bool TurnedOffInToml(const char* key) { return TomlSays(key, "false"); }
 
@@ -414,10 +420,39 @@ void Apply(Handle proc, bool with_data) {
   }
 }
 
+// Port 2257: a packed NRO's loader has put the program on 2 MB blocks already (sdk/switch_pack): nothing to copy, nothing to swap.
+bool CamePacked() {
+  const RexProgramPack p = RexProgramPackInfo();
+  if (!p.mapped) return false;
+  snprintf(g_status, sizeof(g_status),
+           "[code blocks] the NRO was packed: %llu KB unpacked to %llu KB in %llu ms, on %llu blocks of 2 MB (0x%llX, its memory 0x%llX); "
+           "%llu KB in front of it free for small blocks",
+           static_cast<unsigned long long>(p.packed_bytes >> 10), static_cast<unsigned long long>(p.bytes >> 10),
+           static_cast<unsigned long long>(armTicksToNs(p.ticks) / 1000000), static_cast<unsigned long long>(Blocks(p.mapped, p.bytes)),
+           static_cast<unsigned long long>(p.mapped), static_cast<unsigned long long>(p.source),
+           static_cast<unsigned long long>(p.spare_bytes >> 10));
+  return true;
+}
+
 __attribute__((constructor(101))) void RexCodeBlocksInit() {
+  if (CamePacked()) return;
   const Handle proc = envGetOwnProcessHandle();
   if (proc == INVALID_HANDLE) {
+    // Port 2454 (fc4-nx, Steammaker212, 2026-12-30): the self-test only in a build made for it (REX_CODE_BLOCKS_SELF_TEST=1). Eden takes the
+    // pseudo-handle that Ryujinx refuses, runs the swap on code pages of its own and ends with an access violation, before any line in the log
+    // (the peer's finding). It told a player nothing.
+#if REX_CODE_BLOCKS_SELF_TEST
     SelfTest(CUR_PROCESS_HANDLE);
+#else
+    snprintf(g_status, sizeof(g_status), "[code blocks] no loader (an emulator), left where it is");
+#endif
+    return;
+  }
+  // Port 2360 (re_tasm2-nx, daitama, 2026-12-22): not in applet mode (the NRO opened from the Album). The copy, as big as the program,
+  // came out of the few hundred MB an applet has: a long black screen before main, for a game that cannot run there anyway. __appInit
+  // has been here already, so the type is known.
+  if (const AppletType applet = appletGetAppletType(); applet != AppletType_Application && applet != AppletType_SystemApplication) {
+    snprintf(g_status, sizeof(g_status), "[code blocks] left where they are: applet mode");
     return;
   }
   if (TurnedOffInToml("banjo_code_blocks")) {
@@ -532,12 +567,18 @@ extern "C" unsigned int RexCodeBlocksRestoreOrdered(void) { return Restore(1); }
  * write. The data's copy behind it is not handed out: RexCodeBlocksRestore writes it back whole, and the rest from the
  * running code. Not for memory the kernel or a device is lent for long (a transfer in flight, nvmap): the way back
  * maps these pages as code, which the kernel refuses for lent ones.
+ * Port 2257: with a packed NRO it is the memory in front of the program (the pack's own pages and what follows them). The same rules hold for it:
+ * the loader maps its pages again before it goes back to hbloader.
  */
 extern "C" void* RexCodeBlocksTakeOldCopy(size_t bytes, size_t align) {
-  if (!g_swapped) return nullptr;
-  rex::old_copy::Piece pieces[4];
-  for (u32 i = 0; i < g_swap.count; ++i) pieces[i] = {g_swap.seg[i].old_src, g_swap.seg[i].size};
-  const rex::old_copy::Piece range = rex::old_copy::Range(pieces, static_cast<int>(g_swap.count), g_swap_data);
+  rex::old_copy::Piece range;
+  if (const RexProgramPack p = RexProgramPackInfo(); p.mapped) {
+    range = {p.spare, p.spare_bytes};
+  } else if (g_swapped) {
+    rex::old_copy::Piece pieces[4];
+    for (u32 i = 0; i < g_swap.count; ++i) pieces[i] = {g_swap.seg[i].old_src, g_swap.seg[i].size};
+    range = rex::old_copy::Range(pieces, static_cast<int>(g_swap.count), g_swap_data);
+  }
   u64 next = __atomic_load_n(&g_old_next, __ATOMIC_ACQUIRE);
   for (;;) {
     const u64 at = rex::old_copy::Take(range, next, bytes, align < kPage ? kPage : align, [](u64 address) {

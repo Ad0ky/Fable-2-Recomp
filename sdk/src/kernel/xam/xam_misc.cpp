@@ -769,7 +769,10 @@ REX_EXPORT_STUB(__imp__XamWebInstrumentationSetUserVarNoEscape);
 REX_EXPORT_STUB(__imp__XamWriteBiometricData);
 REX_EXPORT_STUB(__imp__XamWriteGamerTileEx);
 REX_EXPORT_STUB(__imp__XamWriteTile);
-REX_EXPORT_STUB(__imp__XamXStudioRequest);
+// Port 2232 (fh2-recompiled, Gabrick75, 36300482b; 2026-12-30; xam_offline_answers): the plain stub left the request's number in r3,
+// which reads as success, and the game went on with results nobody wrote (Forza Horizon 2: its garage and paint shop could stay
+// behind the loading picture). E_INVALIDARG: a request this console does not know; the game then takes its older call.
+REX_EXPORT_STUB_RETURN_IF(__imp__XamXStudioRequest, REXCVAR_GET(xam_offline_answers), 0x80070057u);
 REX_EXPORT_STUB(__imp__XamXgiBlobTrackerSetMockInfo);
 REX_EXPORT_STUB(__imp__XamXlfsInitializeUploadQueue);
 REX_EXPORT_STUB(__imp__XamXlfsInitializeUploadQueueWithTestHooks);

@@ -590,6 +590,21 @@ guest's stack. Without that test the game went from 55.2 to 59.9 fps.
 5. After each step: PGO cycle, guard on the emulator, one console race with stack samples, the numbers recorded with the
    noise level stated.
 
+### 4.1 A main thread that waits for its workers can take jobs itself (port 2254)
+
+From Free-Riders-Recompiled (YuutaTsubasa) by way of sonic-free-riders-nx (boraeskicioglu, 2026-12-30). Many games hand a frame's work
+(physics, animation, collision) to a queue that two to five workers empty, and their main thread then waits for the end. On the 360 it has a
+hardware thread of its own to wait on; the Switch has three cores for all of them, so the wait costs a wake at each end, and work lies in the
+queue while the thread that needs it sleeps. The hook on the wait takes jobs off the queue with the game's own two functions ("is it empty",
+"take one"), calls them as a worker would, and waits only when the queue is empty. Nothing in it is general but the pattern: look for it when
+the profiler shows the main thread long in one wait while a worker runs. What the two ports had to get right:
+
+- The worker's call exactly: its registers, `lr`, a stack frame below r1 of its own; the caller's r1, r3 to r5, `lr` and `ctr` back afterwards.
+- Only jobs that may run on the main thread: none that asks which thread it is on, waits for the main thread, or has thread-local storage of its own.
+- A wait with a short limit (16 ms in Free Riders) is often followed by code that takes the jobs for done. On the 360 they are; when one is
+  slower here, its memory is used again under it. Give such a wait a long limit, and let nothing free a job while a worker still holds it.
+- Count both ways on the console, whole frames, with a key to turn it off: a short queue is emptied by the workers before the main thread is there.
+
 ## 5. Checklist for one function
 
 - [ ] In the library already? (`natives_find.py`)

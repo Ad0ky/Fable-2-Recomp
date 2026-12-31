@@ -17,6 +17,7 @@
 #include <rex/filesystem/mods.h>  // port 1950
 #include <rex/filesystem/no_throw.h>  // port 2071
 #include <rex/filesystem/vfs.h>
+#include <rex/filesystem/write_behind.h>  // port 2592
 #include <rex/logging.h>
 #include <rex/perf/counter.h>
 #include <rex/ppc/context.h>          // PPCFuncMapping
@@ -34,9 +35,22 @@
 REXCVAR_DEFINE_STRING(game_data_root, "", "Runtime", "Override game data path");
 REXCVAR_DEFINE_STRING(user_data_root, "", "Runtime", "Override user data path");
 REXCVAR_DEFINE_STRING(update_data_root, "", "Runtime", "Override update data path");
+// Port 2632 (fnxf_xiii-2, recomp-nx, 2026-12-30; theirs of 2026-12-05): see Runtime::SetupVfs.
+REXCVAR_DEFINE_BOOL(update_from_game_folder, true, "Runtime",
+                    "A title update whose files were put into the game's folder (its default.xexp is there) and no update folder: UPDATE: is "
+                    "the game's folder, as on the console, where a game with its update always has UPDATE:. Off: UPDATE: is not there, and "
+                    "what the updated game reads from it (its patch archives) fails to open. Read at start");
 REXCVAR_DEFINE_STRING(cache_root, "", "Runtime", "Override shader cache path");
 REXCVAR_DEFINE_STRING(metadata_root, "", "Runtime", "Override metadata path");
 // Port 1950 (rex/filesystem/mods.h).
+// Port 2314 (TD-nx, ramonDias07, 2026-12-30): The Darkness runs without the console's cache only when the raw partition cannot be opened;
+// with the null device it took a cache for there, and a file asked for through it ended in the dirty-disc screen.
+REXCVAR_DEFINE_BOOL(raw_cache_null_device, true, "Runtime",
+                    "The raw partitions of the console's disk (\\Device\\Harddisk0\\Partition0, Cache0, Cache1) can be opened, read (zeros) "
+                    "and written (nothing is kept). false: they are not there, for a game that then goes on without its cache (The "
+                    "Darkness)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
 REXCVAR_DEFINE_STRING(mods_folder, "mods", "Filesystem",
                       "The folder of the player's mods, beside the program unless it is a whole path. Each folder in it is a mod: its files are "
                       "used in place of the game's files with the same path, or the same name where the game has only one such file; the game's "
@@ -309,6 +323,7 @@ void Runtime::Shutdown() {
   kernel_state_.reset();
   function_dispatcher_.reset();
   export_resolver_.reset();
+  rex::filesystem::FinishWriteBehind(std::chrono::seconds(3));  // port 2592
   file_system_.reset();
   memory_.reset();
 
@@ -410,6 +425,14 @@ bool Runtime::SetupVfs() {
       }
     }
   }
+  // Port 2632: Final Fantasy XIII-2's update reads four patch archives from UPDATE:/; without the device they failed to open and the
+  // game ran on the disc's data alone. A second name for the game's device (the peer scanned the folder again, for every game).
+  std::string update_target;
+  if (REXCVAR_GET(update_from_game_folder) && !file_system_->FindSymbolicLink("update:", update_target) &&
+      file_system_->ResolvePath("game:\\default.xexp")) {
+    file_system_->RegisterSymbolicLink("update:", mount_path);
+    REXSYS_INFO("The title update is in the game's folder (default.xexp): update: is that folder (update_from_game_folder)");
+  }
 
   if (mods) {
     mods->Report();
@@ -424,7 +447,9 @@ bool Runtime::SetupVfs() {
   auto null_paths = {std::string("\\Partition0"), std::string("\\Cache0"), std::string("\\Cache1")};
   auto null_device =
       std::make_unique<rex::filesystem::NullDevice>("\\Device\\Harddisk0", null_paths);
-  if (null_device->Initialize()) {
+  if (!REXCVAR_GET(raw_cache_null_device)) {
+    REXSYS_INFO("  No raw disk partitions (raw_cache_null_device false): the game runs without the console's cache");
+  } else if (null_device->Initialize()) {
     file_system_->RegisterDevice(std::move(null_device));
     REXSYS_DEBUG("  Registered NullDevice for \\Device\\Harddisk0\\{{Partition0,Cache0,Cache1}}");
   }

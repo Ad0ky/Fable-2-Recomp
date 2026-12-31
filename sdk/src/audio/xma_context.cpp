@@ -32,6 +32,7 @@
 #include <rex/audio/xma/decoder.h>
 #include <rex/audio/xma/helpers.h>
 #include <rex/audio/xma/output_rule.h>  // port 1029
+#include <rex/audio/xma/packet_step.h>  // port 2392 (tested)
 #include <rex/dbg.h>
 #include <rex/logging.h>
 #include <rex/memory/ring_buffer.h>
@@ -185,6 +186,12 @@ REXCVAR_DEFINE_BOOL(xma_loop_count_guest_kept, true, "Audio",
 REXCVAR_DEFINE_BOOL(xma_offset_past_end_swaps, true, "Audio",
                     "XMA: a read offset at or past the end of the input buffer ends that buffer and goes on in the other "
                     "one (upstream ReXGlue v0.15.0). false: the context stops with an error, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// Port 2392: rex/audio/xma/packet_step.h.
+REXCVAR_DEFINE_BOOL(xma_scan_by_skip_count, true, "Audio",
+                    "XMA: from a packet no frame starts in, the decoder goes on to its own stream's next packet (the packet's skip "
+                    "count), also over the end of the buffer. false: to the next packet in the buffer, as before, which in a buffer "
+                    "shared by several streams is another one's (LEGO The Lord of the Rings: the sound and the cutscene stop)")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 // blur-nx (2026-11-12, CPU batch 3; port 111): 24 filled in Blur's first race minute and answered 26 % of the frames; 256
 // answered 65 % (the XMA Decoder 15.2 -> 10.9 ms a frame, 23.84 -> 24.77 fps on the console, 0 differences in the sampled
@@ -2031,22 +2038,15 @@ const uint8_t* XmaContext::GetNextPacket(XMA_CONTEXT_DATA* data, uint32_t next_p
 }
 
 uint32_t XmaContext::GetNextPacketReadOffset(uint8_t* buffer, uint32_t next_packet_index,
-                                             uint32_t current_input_packet_count) {
-  while (next_packet_index < current_input_packet_count) {
-    uint8_t* next_packet = buffer + (next_packet_index * kBytesPerPacket);
-    const uint32_t packet_frame_offset = xma::GetPacketFrameOffset(next_packet);
-
-    // The helper already includes the 32-bit header. Compare with the packet size,
-    // not with its payload: a frame can start in the last bits and continue in the
-    // next packet (Decode handles that split header).
-    if (packet_frame_offset < kBitsPerPacket) {
-      return (next_packet_index * kBitsPerPacket) + packet_frame_offset;
-    }
-    next_packet_index++;
-  }
-
-  // 32 is a valid offset: the first frame of the first packet.
-  return UINT32_MAX;
+                                             uint32_t current_input_packet_count, uint32_t* carry) {
+  static_assert(kBytesPerPacket == 2048);
+  // Port 2392 (rex/audio/xma/packet_step.h): from a packet no frame starts in, on by its skip count.
+  static std::atomic<int8_t> by_skip_slot{0};
+  const bool by_skip = ::rex::LatchedFlag(by_skip_slot, [] { return bool(REXCVAR_GET(xma_scan_by_skip_count)); });
+  const xma::FrameStart start = xma::NextFrameStart(buffer, next_packet_index, current_input_packet_count, by_skip);
+  if (carry) *carry = start.carry;
+  // 32 is a valid offset: the first frame of the first packet. None: UINT32_MAX.
+  return start.bit;
 }
 
 void XmaContext::AdvanceInputPacket(XMA_CONTEXT_DATA* data, uint32_t next_packet_index) {
@@ -2062,13 +2062,14 @@ void XmaContext::AdvanceInputPacket(XMA_CONTEXT_DATA* data, uint32_t next_packet
       return;
     }
     if (next_packet_index < count) {
+      uint32_t carry = 0;  // port 2392
       const uint32_t offset = GetNextPacketReadOffset(
-          GetCurrentInputBuffer(data), next_packet_index, count);
+          GetCurrentInputBuffer(data), next_packet_index, count, &carry);
       if (offset != UINT32_MAX) {
         data->input_buffer_read_offset = offset;
         return;
       }
-      next_packet_index = 0;
+      next_packet_index = carry;
     } else {
       next_packet_index -= count;
     }

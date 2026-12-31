@@ -133,6 +133,18 @@ void RexGmSetLazyCommit(size_t min_bytes);
 bool RexGmAnyLazy(size_t offset, size_t length);
 size_t RexGmLazyBytes(void);
 
+/*
+ * Port 2431 (fc4-nx, Steammaker212, 2026-12-30; commit_fallback.h), switch_gm_commit_fallback: a commit the heap has no whole 2 MB for
+ * takes smaller pieces, at last only the pages asked for; with none at all it is tried again for up to 3 s, the callback asked each time
+ * for memory (from any thread, also inside the exception handler, and under this file's lock: it may only set a flag). The figures: pieces
+ * smaller than asked, commits that got their memory by waiting, commits that waited in vain.
+ */
+/* RexGmCommitTouched: a first touch's commit; [offset, offset + length) holds `touched`, whose 64 KB are enough. */
+bool RexGmCommitTouched(size_t offset, size_t length, size_t touched);
+void RexGmSetCommitFallback(bool on);
+void RexGmSetPressureCallback(void (*callback)(void));
+void RexGmCommitFallbacks(uint64_t* smaller, uint64_t* waited, uint64_t* failed);
+
 /* The reverse. Frees the backing. */
 bool RexGmDecommit(size_t offset, size_t length);
 
@@ -250,9 +262,16 @@ int RexGmProtectionMode(void);
  */
 uint32_t RexGmLastResult(void);
 
-/* port 832 (pes13-nx): how the real process handle was had without a loader (REX_GM_SELF_HANDLE=1): 0 = a real handle
+/* port 832 (pes13-nx): how the real process handle was had without a loader (port 2510: where it is needed): 0 = a real handle
  * (the loader's, or the pseudo-handle copied over IPC to ourselves), else the failing result; 0xFFFFFFFF not tried. */
 uint32_t RexGmSelfHandleResult(void);
+/* Port 2510 (Transformers2ROTF-NX, 2026-12-30), before RexGmInit: without a loader's handle the kernel is asked whether it takes
+ * the pseudo-handle for a map, and a real one is made where it does not (switch_self_handle). RexGmPseudoHandleResult: its
+ * answer (0xE401: refused; 0xFFFFFFFF: not asked). */
+void RexGmSetSelfHandle(bool on);
+uint32_t RexGmPseudoHandleResult(void);
+/* Port 2510: true where no data abort reaches the program (an emulator): every view is filled when memory is committed. */
+bool RexGmEagerViews(void);
 
 /* port 56 (mk9-nx's boot-hang fallbacks): the waits of 100 ms for the kernel's memory blocks (RexGmCommit), the
  * chunks FaultIn mapped page by page, the unmaps done page by page and their failed pages, and the result of the first

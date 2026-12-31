@@ -7,6 +7,7 @@
 #include "rex_macros.h"
 #include "globals.h"
 #include "me/me_native_system.h"
+#include "renut_engine/gpu/d3d/particles_once.h"
 #include <rex/logging.h>
 #include <rex/graphics/flags.h>
 #include <rex/hook.h>
@@ -184,8 +185,9 @@ bool disable_screen_glow() {
 bool disable_particles_sim()   { return REXCVAR_GET(disable_particles); }
 bool disable_particles_spawn() { return REXCVAR_GET(disable_particles); }
 
-bool disable_particles_draw0() { return REXCVAR_GET(disable_particles); }
-bool disable_particles_draw1() { return REXCVAR_GET(disable_particles); }
+// banjo-nx (2026-12-30): sub_821F9DC8's loop over the tiles, before its two draws of each: drawn once over all tiles (particles_once.h).
+bool disable_particles_draw0() { return REXCVAR_GET(disable_particles) || renut::gpu::ParticlesOnce(0); }
+bool disable_particles_draw1() { return REXCVAR_GET(disable_particles) || renut::gpu::ParticlesOnce(1); }
 bool disable_particles_draw2() { return REXCVAR_GET(disable_particles); }
 bool disable_particles_draw3() { return REXCVAR_GET(disable_particles); }
 

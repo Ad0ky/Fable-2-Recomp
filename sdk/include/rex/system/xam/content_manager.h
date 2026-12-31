@@ -21,6 +21,7 @@
 #include <rex/memory.h>
 #include <rex/string/key.h>
 #include <rex/string.h>
+#include <rex/system/xam/save_set_aside.h>  // port 2325
 #include <rex/system/xcontent.h>
 #include <rex/system/xtypes.h>
 #include <rex/thread/mutex.h>
@@ -215,9 +216,9 @@ class ContentManager {
  private:
   std::filesystem::path ResolvePackageRoot(uint64_t xuid, XContentType content_type,
                                            uint32_t title_id = -1);
-  // blur-nx 1.0.2 (SetAsideContent): where a save being written again waits, and the putting back of one whose
-  // rewrite never closed (none while a package of that folder is open: its rewrite is still going on).
-  static std::filesystem::path ResolveSetAsidePath(const std::filesystem::path& package_path);
+  // blur-nx 1.0.2 (SetAsideContent): the putting back of a save whose rewrite never closed (none while a package of that folder is open: its
+  // rewrite is still going on), and the end of a rewrite.
+  void FinishRewrite(const std::filesystem::path& path, const std::string_view name);
   bool IsPackagePathOpen(const std::filesystem::path& package_path);
   void PutBackInterrupted(const std::filesystem::path& package_path);
   void PutBackInterruptedUnder(const std::filesystem::path& package_root);
@@ -240,9 +241,8 @@ class ContentManager {
       open_packages_;
   // rr6-nx (2026-11-18): RegisterPackageFile's packages, by file name, in the order registered.
   std::vector<std::pair<std::string, std::filesystem::path>> package_files_;
-  // blur-nx 1.0.2 (SetAsideContent): the saves set aside in this run whose new one is not closed yet (their set-aside
-  // folder is not an unfinished write from an earlier run, so nothing puts it back).
-  std::vector<std::filesystem::path> rewriting_;
+  // blur-nx 1.0.2 (SetAsideContent): the saves set aside in this run whose new one is not written yet.
+  SaveSetAside set_aside_;
 };
 
 }  // namespace xam

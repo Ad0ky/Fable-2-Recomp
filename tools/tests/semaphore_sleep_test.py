@@ -28,6 +28,17 @@ MUTANTS = [
     ('bool leave = interrupt && interrupt->load(std::memory_order_seq_cst);', 'bool leave = false;'),
     # a thread that leaves with its time over does not look for a unit
     ('      if (uint32_t(s) != 0) {\n        if (!held && (s', '      if (uint32_t(s) != 0 && !leave) {\n        if (!held && (s'),
+    # port 2393: units are not kept for the threads blocked
+    ('hand_over_ ? Blocked(s) : 0', '0'),
+    # ... and a poll takes one of theirs
+    ('    while (Free(s) != 0 && (s & kShut) == 0) {', '    while (uint32_t(s) != 0 && (s & kShut) == 0) {'),
+    # ... the limit and the count before a release are those with theirs in them
+    ('n > maximum_ - Free(s) || n > kMost - uint32_t(s)', 'n > maximum_ - uint32_t(s)'),
+    ('*previous = int32_t(Free(s));', '*previous = int32_t(uint32_t(s));'),
+    # ... a wait that begins takes one of theirs
+    ('      unit = Free(s) != 0;', '      unit = uint32_t(s) != 0;'),
+    # ... a wait on several objects does
+    ('uint32_t Count() const { return Free(', 'uint32_t Count() const { return uint32_t('),
 ]
 
 
@@ -45,6 +56,7 @@ def main():
     semaphore = src[a:src.index('\n};\n', a) + 4]
     keys = ''.join('constexpr bool %s = %s;\n' % k for k in (('thread_semaphore_fast', 'true'), ('thread_semaphore_open_word', 'true'),
                                                              ('thread_semaphore_wake_one', 'true'), ('thread_event_address_wait', 'true'),
+                                                             ('thread_semaphore_hand_over', 'true'),
                                                              ('thread_semaphore_address_wait', 'false')))
     part = (hold + in_time + base + keys + 'constexpr int64_t kTestSafetyNs = 60\'000\'000\'000;\n'
             'class Semaphore;\ntemplate <typename T>\nclass PosixCondition;\n' + semaphore)

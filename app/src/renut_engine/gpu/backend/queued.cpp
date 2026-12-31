@@ -3553,11 +3553,14 @@ void FlushHeldTwin() {
     return;
   DrawCapture *held = g_twin_held.capture;
   g_twin_held = {};
-  g_twin_holding.store(false, std::memory_order_release);
   g_twin_flush_hook.fetch_add(1, std::memory_order_relaxed);
   t_twin_queueing = true;
   QueueCapture(held);
   t_twin_queueing = false;
+  // Port 2326 (LP3-nx's review, ramonDias07, 2026-12-30): the flag goes once the held draw is queued. It went first: another drawing thread
+  // then saw nothing held, without the lock, and queued its newer delta before this one (deltas applied in the wrong order: a draw with
+  // another's textures or constants until the next whole copy).
+  g_twin_holding.store(false, std::memory_order_release);
 }
 
 // QueueDraw's capture (made under the chain's lock): true when it was taken (held, or queued with the held one).
@@ -3600,7 +3603,6 @@ bool TakeTwinCapture(u32 device_va, const DrawCall &call, DrawCapture *capture) 
   if (DrawCapture *held = g_twin_held.capture) {
     const HeldTwin h = g_twin_held;
     g_twin_held = {};
-    g_twin_holding.store(false, std::memory_order_release);
     const DrawCall &c = held->call;
     if (tile >= 0 && h.device_va == device_va && h.tile != tile && c.primitive == call.primitive &&
         c.indexed == call.indexed && c.start_vertex == call.start_vertex && c.count == call.count &&
@@ -3608,12 +3610,14 @@ bool TakeTwinCapture(u32 device_va, const DrawCall &call, DrawCapture *capture) 
         c.own_declaration == call.own_declaration) {  // (port 1183)
       QueueTwinPair(held, capture);
       t_twin_queueing = false;
+      g_twin_holding.store(false, std::memory_order_release);  // port 2326: after the push, as in FlushHeldTwin
       return true;
     }
     g_twin_flush_draw.fetch_add(1, std::memory_order_relaxed);
     if (call.tessellation)
       g_twin_flush_draw_tess.fetch_add(1, std::memory_order_relaxed);
     QueueCapture(held);
+    g_twin_holding.store(false, std::memory_order_release);  // port 2326
   }
   if (tile >= 0 && u32(tile) + 1 < tiles) {
     g_twin_holds.fetch_add(1, std::memory_order_relaxed);

@@ -94,6 +94,13 @@ REXCVAR_DEFINE_BOOL(xam_message_box_pad, true, "Kernel",
 REXCVAR_DEFINE_BOOL(switch_message_box_focused, true, "Kernel",
                     "Switch: a system message box (XamShowMessageBoxUI) is answered at once with the button the game "
                     "focused, as with headless, and logged. false = the SDK's ImGui dialog (never shown on the console)");
+// Port 2251 (sonic-free-riders-nx, boraeskicioglu, 2026-12-30): see XamShowNuiMessageBoxUI_entry.
+REXCVAR_DEFINE_BOOL(xam_nui_dialogs, true, "Kernel",
+                    "The system's dialogs in their Kinect form (XamShowNui...UI) are answered: the message box, the device selector, "
+                    "the sign-in screen and the disc error as the ones a controller opens, the others with \"function failed\" (no such screen "
+                    "here). false: a title gets its own first argument back as the result and nothing happens, so one that waits for "
+                    "the message box's answer waits for ever, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 namespace rex {
 namespace kernel {
@@ -1007,6 +1014,44 @@ u32 XamShowCommunitySessionsUI_entry(u32 r3, u32 r4) {
   return X_ERROR_FUNCTION_FAILED;
 }
 
+// Port 2251 (sonic-free-riders-nx, boraeskicioglu, 2026-12-30; that port answered them in a copy of its own): a title made for Kinect
+// opens the system's dialogs by XShowNui...UI, which take the player's tracking id (0: opened from a controller) in front of what the
+// others take. They were stubs that left r3 as it was and never completed the overlapped: the game waited for ever for the answer to
+// its first question. The id says whose hands the console's screen follows; here a controller answers either way.
+u32 XamShowSigninUI_entry(u32 unk, u32 unk_mask);  // xam_user.cpp
+
+u32 XamShowNuiMessageBoxUI_entry(u32 tracking_id, u32 user_index, mapped_wstring title_ptr, mapped_wstring text_ptr, u32 button_count,
+                                 mapped_u32 button_ptrs, u32 active_button, u32 flags, mapped_u32 result_ptr,
+                                 mapped_void overlapped) {
+  if (!REXCVAR_GET(xam_nui_dialogs)) {
+    return tracking_id;
+  }
+  return XamShowMessageBoxUI_entry(user_index, title_ptr, text_ptr, button_count, button_ptrs, active_button, flags, result_ptr,
+                                   overlapped);
+}
+
+u32 XamShowNuiDeviceSelectorUI_entry(u32 tracking_id, u32 user_index, u32 content_type, u32 content_flags, u64 total_requested,
+                                     mapped_u32 device_id_ptr, mapped_void overlapped) {
+  if (!REXCVAR_GET(xam_nui_dialogs)) {
+    return tracking_id;
+  }
+  return XamShowDeviceSelectorUI_entry(user_index, content_type, content_flags, total_requested, device_id_ptr, overlapped);
+}
+
+u32 XamShowNuiSigninUI_entry(u32 tracking_id, u32 panes, u32 flags) {
+  if (!REXCVAR_GET(xam_nui_dialogs)) {
+    return tracking_id;
+  }
+  return XamShowSigninUI_entry(panes, flags);
+}
+
+u32 XamShowNuiDirtyDiscErrorUI_entry(u32 tracking_id, u32 user_index) {
+  if (REXCVAR_GET(xam_nui_dialogs)) {
+    XamShowDirtyDiscErrorUI_entry(user_index);  // (does not return)
+  }
+  return tracking_id;
+}
+
 uint32_t XamShowMessageBoxUIEx_entry() {
   // TODO(tomc): implement properly
   static bool warned = false;
@@ -1032,7 +1077,8 @@ REX_EXPORT(__imp__XamShowMessageBoxUIEx, rex::kernel::xam::XamShowMessageBoxUIEx
 
 REX_EXPORT_STUB(__imp__XamIsGuideDisabled);
 REX_EXPORT_STUB(__imp__XamIsMessageBoxActive);
-REX_EXPORT_STUB(__imp__XamIsNuiUIActive);
+// Port 2251: it takes no argument, so r3 held whatever the call before left there. A Kinect dialog here is one of the others.
+REX_EXPORT(__imp__XamIsNuiUIActive, rex::kernel::xam::XamIsUIActive_entry)
 REX_EXPORT_STUB(__imp__XamIsSysUiInvokedByTitle);
 REX_EXPORT_STUB(__imp__XamIsSysUiInvokedByXenonButton);
 REX_EXPORT_STUB(__imp__XamIsUIThread);
@@ -1098,26 +1144,27 @@ REX_EXPORT_STUB(__imp__XamShowMessagesUIEx);
 REX_EXPORT_STUB(__imp__XamShowMessengerUI);
 REX_EXPORT_STUB(__imp__XamShowMultiplayerUpgradeUI);
 REX_EXPORT_STUB(__imp__XamShowNetworkStorageSyncUI);
-REX_EXPORT_STUB(__imp__XamShowNuiAchievementsUI);
-REX_EXPORT_STUB(__imp__XamShowNuiCommunitySessionsUI);
-REX_EXPORT_STUB(__imp__XamShowNuiControllerRequiredUI);
-REX_EXPORT_STUB(__imp__XamShowNuiDeviceSelectorUI);
-REX_EXPORT_STUB(__imp__XamShowNuiDirtyDiscErrorUI);
-REX_EXPORT_STUB(__imp__XamShowNuiFriendRequestUI);
-REX_EXPORT_STUB(__imp__XamShowNuiFriendsUI);
-REX_EXPORT_STUB(__imp__XamShowNuiGameInviteUI);
-REX_EXPORT_STUB(__imp__XamShowNuiGamerCardUIForXUID);
-REX_EXPORT_STUB(__imp__XamShowNuiGamesUI);
-REX_EXPORT_STUB(__imp__XamShowNuiGuideUI);
-REX_EXPORT_STUB(__imp__XamShowNuiHardwareRequiredUI);
-REX_EXPORT_STUB(__imp__XamShowNuiJoinSessionInProgressUI);
-REX_EXPORT_STUB(__imp__XamShowNuiMarketplaceDownloadItemsUI);
-REX_EXPORT_STUB(__imp__XamShowNuiMarketplaceUI);
-REX_EXPORT_STUB(__imp__XamShowNuiMessageBoxUI);
-REX_EXPORT_STUB(__imp__XamShowNuiMessagesUI);
-REX_EXPORT_STUB(__imp__XamShowNuiPartyUI);
-REX_EXPORT_STUB(__imp__XamShowNuiSigninUI);
-REX_EXPORT_STUB(__imp__XamShowNuiVideoRichPresenceUI);
+// Port 2251: the screens there are none of here say so at once (X_ERROR_FUNCTION_FAILED, not "pending", so nobody waits for an overlapped).
+REX_EXPORT_STUB_RETURN_IF(__imp__XamShowNuiAchievementsUI, REXCVAR_GET(xam_nui_dialogs), 0x0000065Bu);
+REX_EXPORT_STUB_RETURN_IF(__imp__XamShowNuiCommunitySessionsUI, REXCVAR_GET(xam_nui_dialogs), 0x0000065Bu);
+REX_EXPORT_STUB_RETURN_IF(__imp__XamShowNuiControllerRequiredUI, REXCVAR_GET(xam_nui_dialogs), 0x0000065Bu);
+REX_EXPORT(__imp__XamShowNuiDeviceSelectorUI, rex::kernel::xam::XamShowNuiDeviceSelectorUI_entry)
+REX_EXPORT(__imp__XamShowNuiDirtyDiscErrorUI, rex::kernel::xam::XamShowNuiDirtyDiscErrorUI_entry)
+REX_EXPORT_STUB_RETURN_IF(__imp__XamShowNuiFriendRequestUI, REXCVAR_GET(xam_nui_dialogs), 0x0000065Bu);
+REX_EXPORT_STUB_RETURN_IF(__imp__XamShowNuiFriendsUI, REXCVAR_GET(xam_nui_dialogs), 0x0000065Bu);
+REX_EXPORT_STUB_RETURN_IF(__imp__XamShowNuiGameInviteUI, REXCVAR_GET(xam_nui_dialogs), 0x0000065Bu);
+REX_EXPORT_STUB_RETURN_IF(__imp__XamShowNuiGamerCardUIForXUID, REXCVAR_GET(xam_nui_dialogs), 0x0000065Bu);
+REX_EXPORT_STUB_RETURN_IF(__imp__XamShowNuiGamesUI, REXCVAR_GET(xam_nui_dialogs), 0x0000065Bu);
+REX_EXPORT_STUB_RETURN_IF(__imp__XamShowNuiGuideUI, REXCVAR_GET(xam_nui_dialogs), 0x0000065Bu);
+REX_EXPORT_STUB_RETURN_IF(__imp__XamShowNuiHardwareRequiredUI, REXCVAR_GET(xam_nui_dialogs), 0x0000065Bu);
+REX_EXPORT_STUB_RETURN_IF(__imp__XamShowNuiJoinSessionInProgressUI, REXCVAR_GET(xam_nui_dialogs), 0x0000065Bu);
+REX_EXPORT_STUB_RETURN_IF(__imp__XamShowNuiMarketplaceDownloadItemsUI, REXCVAR_GET(xam_nui_dialogs), 0x0000065Bu);
+REX_EXPORT_STUB_RETURN_IF(__imp__XamShowNuiMarketplaceUI, REXCVAR_GET(xam_nui_dialogs), 0x0000065Bu);
+REX_EXPORT(__imp__XamShowNuiMessageBoxUI, rex::kernel::xam::XamShowNuiMessageBoxUI_entry)
+REX_EXPORT_STUB_RETURN_IF(__imp__XamShowNuiMessagesUI, REXCVAR_GET(xam_nui_dialogs), 0x0000065Bu);
+REX_EXPORT_STUB_RETURN_IF(__imp__XamShowNuiPartyUI, REXCVAR_GET(xam_nui_dialogs), 0x0000065Bu);
+REX_EXPORT(__imp__XamShowNuiSigninUI, rex::kernel::xam::XamShowNuiSigninUI_entry)
+REX_EXPORT_STUB_RETURN_IF(__imp__XamShowNuiVideoRichPresenceUI, REXCVAR_GET(xam_nui_dialogs), 0x0000065Bu);
 REX_EXPORT_STUB(__imp__XamShowOptionalMediaUpdateRequiredUI);
 REX_EXPORT_STUB(__imp__XamShowOptionalMediaUpdateRequiredUIEx);
 REX_EXPORT_STUB(__imp__XamShowOptionsUI);

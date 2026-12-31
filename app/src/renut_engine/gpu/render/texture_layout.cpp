@@ -233,11 +233,12 @@ void GetTextureDataSizes(const TextureFetch &fetch, u32 &base_bytes, u32 &mip_by
   fetch.Size(width, height, depth);
   const bool layered = dimension == TextureDimension::Cube || fetch.Stacked();
   base_bytes = LevelBytes(base, dimension, bpp) * (layered ? depth : 1);
-  for (u32 level = 1; level <= fetch.MaxMipLevel(); ++level) {
-    const TextureLevelLayout mip = GetTextureLevelLayout(fetch, level);
+  // Port 2317 (DI-nx, ramonDias07, 2026-12-30): one walk. Each level was asked for in turn, from the first again, and only the last
+  // answer (the last level's, or the packed tail's) was kept; the walk to the last level goes past the others and stops at the tail
+  // itself, whose storage is the same for every level in it. The same bytes (tools/tests/texture_sizes_test.cpp).
+  if (const u32 last = fetch.MaxMipLevel()) {
+    const TextureLevelLayout mip = GetTextureLevelLayout(fetch, last);
     mip_bytes = mip.offset + LevelBytes(mip, dimension, bpp) * slices;
-    if (mip.in_tail)
-      break;
   }
 }
 

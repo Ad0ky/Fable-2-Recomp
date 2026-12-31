@@ -277,9 +277,10 @@ template <class Thread> void Threads(uint32_t w, uint32_t h, const Thread &threa
 // 'points': by the compute passes, the corners as points (port 2065). 'corners': as if there were room for so few of them.
 // 'ready': the corners' colours by a compute pass (port 2067). 'halves': the sum in 16-bit floats, as the target holds it.
 struct Form {
-  bool points = true, ready = true, halves = false, shared = true;  // (shared: port 2068)
+  bool points = true, ready = true, halves = false;
+  int shared = 2;  // (the edges: 1 port 2068, 2 port 2337, 0 the form before them)
   Form(bool p) : points(p), ready(p) {}
-  Form(bool p, bool r, bool h, bool s = true) : points(p), ready(r), halves(h), shared(s) {}
+  Form(bool p, bool r, bool h, int s = 2) : points(p), ready(r), halves(h), shared(s) {}
 };
 Ours BySwitch(Picture &p, Form form, uint32_t room = 0, Sizes textures = {}, uint32_t few_corners = 0) {
   Ours o;
@@ -301,15 +302,18 @@ Ours BySwitch(Picture &p, Form form, uint32_t room = 0, Sizes textures = {}, uin
   if (points) {
     edges_cs::t_colour = &colour, edges_cs::u_edges = &o.edges;
     edges_shared_cs::t_colour = &colour, edges_shared_cs::u_edges = &o.edges;
-    if (form.shared) {  // (port 2068: groups of 8 x 4, which share a pixel's brightness)
+    edges_gathered_cs::t_colour = &colour, edges_gathered_cs::u_edges = &o.edges;
+    if (form.shared) {  // (groups of 8 x 4, which share a pixel's brightness)
+      const bool gathered = form.shared == 2;
       for (uint32_t group = 0, across = (z.EdgesWidth() + 7) / 8; group < across * ((z.EdgesHeight() + 3) / 4); ++group) {
         std::fill(std::begin(edges_shared_cs::bright), std::end(edges_shared_cs::bright), NAN);
+        std::fill(std::begin(edges_gathered_cs::bright), std::end(edges_gathered_cs::bright), NAN);
         for (int half = 0; half < 2; ++half)
           for (uint32_t i = 0; i < 32; ++i) {
             gl_WorkGroupID = {group % across, group / across}, gl_LocalInvocationID = {i % 8, i / 8}, gl_LocalInvocationIndex = i;
             gl_GlobalInvocationID = {group % across * 8 + i % 8, group / across * 4 + i / 8};
             g_first_half = !half, g_reads = 0;
-            g_point = true, edges_shared_cs::main_(), g_point = false;
+            g_point = true, gathered ? edges_gathered_cs::main_() : edges_shared_cs::main_(), g_point = false;
           }
       }
     } else
@@ -440,7 +444,7 @@ int main(int argc, char **argv) {
     Sizes larger;
     SizesOf(uint32_t(p.w) + n % 23, uint32_t(p.h) + n % 17, larger);
     // the compute passes and the corners as points; and pixel passes with cells, which give the same bits
-    const Ours b = BySwitch(p, {true, false, false, n / 2 % 2 == 1}, 0, n % 2 ? larger : Sizes{}), c = BySwitch(p, false, 0, n % 2 ? larger : Sizes{});
+    const Ours b = BySwitch(p, {true, false, false, n / 2 % 3}, 0, n % 2 ? larger : Sizes{}), c = BySwitch(p, false, 0, n % 2 ? larger : Sizes{});
     for (size_t i = 0; i < p.texels.size(); ++i)
       forms_apart += b.changed[i] != c.changed[i] || std::memcmp(&b.out[i], &c.out[i], sizeof(vec4));
     // port 2067, with the sum in 16-bit floats, against 2065 so: the picture as it is stored

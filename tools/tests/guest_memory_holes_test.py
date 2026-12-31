@@ -13,10 +13,33 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 CORE = ROOT / 'sdk/src/core'
 
 
+def compiler():
+    return os.environ.get('CXX') or shutil.which('clang++') or shutil.which('g++') or \
+        next((p for p in (r'C:\devkitPro\msys2\clang64\bin\clang++.exe', r'C:\Program Files\LLVM\bin\clang++.exe') if os.path.exists(p)), None)
+
+
+def build(t, cxx, mutate=lambda text: text):
+    """The test's program in the folder t, from the tree's guest_memory_switch.cpp (mutate: a planted mistake, port 2510)."""
+    src = mutate((CORE / 'guest_memory_switch.cpp').read_text('utf-8'))
+    start = src.index('#if defined(__SWITCH__)') + len('#if defined(__SWITCH__)')
+    end = src.rindex('}  // extern "C"', 0, src.index('extern "C" char _start;')) + len('}  // extern "C"')
+    src = src[start:end].replace('#include <switch.h>', '').replace('#include <malloc.h>', '')
+    hdr = (CORE / 'guest_memory_switch.h').read_text('utf-8').replace('#if defined(__SWITCH__)', '#if 1')
+    t = pathlib.Path(t)
+    (t / 'guest_memory_cut.inc').write_text(src, 'utf-8')
+    (t / 'guest_memory_switch.h').write_text(hdr, 'utf-8')
+    for h in ('lazy_ranges.h', 'page_runs.h', 'window_tls_rule.h', 'commit_fallback.h'):  # ports 993, 1488, 1300 and 2431
+        (t / h).write_text((CORE / h).read_text('utf-8'), 'utf-8')
+    exe = t / 'test.exe'
+    subprocess.run([cxx, '-std=c++20', '-O1', '-w', f'-I{t}', '-I', str(ROOT / 'sdk/include'),
+                    *(['-static'] if os.name == 'nt' else ['-pthread']),
+                    str(pathlib.Path(__file__).with_suffix('.cpp')), '-o', str(exe)], check=True)
+    return exe
+
+
 def main():
     old = '--old' in sys.argv
-    cxx = os.environ.get('CXX') or shutil.which('clang++') or shutil.which('g++') or \
-        next((p for p in (r'C:\devkitPro\msys2\clang64\bin\clang++.exe', r'C:\Program Files\LLVM\bin\clang++.exe') if os.path.exists(p)), None)
+    cxx = compiler()
     handler = (CORE / 'exception_handler_switch.cpp').read_text('utf-8')
     body = handler[handler.index('[[noreturn]] void HandleSwitchException'):]
     assert body.count('RexGmFaultInResult(far, &map_failure)') == 2 and 'RexGmFaultIn(far)' not in body
@@ -25,20 +48,8 @@ def main():
     if not cxx:
         print('SKIP: no host C++ compiler')
         return 0
-    src = (CORE / 'guest_memory_switch.cpp').read_text('utf-8')
-    start = src.index('#if defined(__SWITCH__)') + len('#if defined(__SWITCH__)')
-    end = src.rindex('}  // extern "C"', 0, src.index('extern "C" char _start;')) + len('}  // extern "C"')
-    src = src[start:end].replace('#include <switch.h>', '').replace('#include <malloc.h>', '')
-    hdr = (CORE / 'guest_memory_switch.h').read_text('utf-8').replace('#if defined(__SWITCH__)', '#if 1')
     with tempfile.TemporaryDirectory() as t:
-        t = pathlib.Path(t)
-        (t / 'guest_memory_cut.inc').write_text(src, 'utf-8')
-        (t / 'guest_memory_switch.h').write_text(hdr, 'utf-8')
-        for h in ('lazy_ranges.h', 'page_runs.h', 'window_tls_rule.h'):  # ports 993, 1488 and 1300
-            (t / h).write_text((CORE / h).read_text('utf-8'), 'utf-8')
-        exe = t / 'test.exe'
-        subprocess.run([cxx, '-std=c++20', '-O1', '-w', f'-I{t}', *(['-static'] if os.name == 'nt' else ['-pthread']),
-                        str(pathlib.Path(__file__).with_suffix('.cpp')), '-o', str(exe)], check=True)
+        exe = build(t, cxx)
         r = subprocess.run([str(exe)] + (['old'] if old else []), capture_output=True, text=True, timeout=120)
     print(r.stdout.strip())
     if r.returncode not in (0, 1):

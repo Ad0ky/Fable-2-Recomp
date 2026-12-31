@@ -39,6 +39,7 @@ HEAD = r'''
 #include <random>
 #include <string>
 #include <vector>
+#include "renut_engine/gpu/render/recorded_view_rule.h"
 #define PLUME_DEKO3D 1
 #define REXCVAR_GET(x) g_key_##x
 using u8 = uint8_t;
@@ -64,7 +65,28 @@ namespace native { bool g_occlusion_query_open = false; }
 namespace renut::gpu::census { enum { kDrawState }; bool On() { return false; } struct Scope { explicit Scope(int) {} }; }
 struct DrawCall { u32 own_declaration = 0, primitive = 4, count = 9; bool indexed = false; const void *up_indices = nullptr; };
 struct ReplayConstants { int n = 0; u32 view = 0; };
-namespace recorded_view { constexpr u32 kAsk = 0, kDrawn = 1; }
+namespace recorded_view = renut::gpu::recorded_view;  // (the program's: recorded_view_rule.h)
+bool BoneCountWanted() { return false; }
+bool TwinCountWanted() { return false; }
+// The other indices of a draw that writes depth alone (depth_twins.inl): here only what the draws find of the word they go by.
+namespace depth_twins {
+struct Twin { u32 w[8]; };
+Twin g_table[1 << recorded_view::kBoxBits];
+struct State { Twin *twins = g_table; } g_state;
+u32 g_draw_twin = 0;
+const u8 *g_draw_device = nullptr;
+}
+u32 g_twin_found = 0;  // ... by a draw that was made
+bool g_twin_device = true;  // ... and the device's state that it finds is its own
+// The pieces of a draw that its recording cut (range_cull.inl, banjo_gpu7_index_ranges): likewise.
+namespace range_cull {
+enum { kNotFast = 8, kNotCount };
+struct { uint64_t not_taken[kNotCount] = {}; } g_state;
+const recorded_view::Cut *g_draw = nullptr;
+}
+const recorded_view::Cut *g_cut_found = nullptr;
+struct { bool stand = true, takes = true; u32 asked = 0, view = 0; const recorded_view::Cut *cut = nullptr; } g_parts;
+void FindCut() { if (range_cull::g_draw) { g_cut_found = range_cull::g_draw; if (g_parts.takes) range_cull::g_draw = nullptr; } }
 struct MadeGeometry { int n = 0; };
 struct Restate;
 struct ReplayWay { uint64_t fw = 0, ft = 0; bool direct = false, split = false, split_gate = false, unlock_relaxed = false, small = false, check = false, view_cull = false; u8 views = 0; };
@@ -119,6 +141,8 @@ bool AnyPendingExports() { return g_exports; }
 struct { bool behind_pass = false; } g_state_objects;
 struct { bool want = false; } g_state_head;
 struct { const void *target = nullptr; } g_smaa_strips;
+namespace flat_frame { uint8_t g_look = 0; }  // (port 2281: no frames are generated here)
+template <class D, class C, class R> void FlatNoteLocked(D, const C &, R) {}
 struct { u32 target_va = 0, face = 0; uint64_t draws_skipped = 0; } g_cube_half;
 bool g_cube_key = false;
 bool Pgr3CubeHalfOn() { return g_cube_key; }
@@ -167,6 +191,9 @@ bool SteadyFieldsLocked(FastState &f, u32 fields) { if (!(fields & ~kFieldsStead
 void AskDrawShaders(const u8 *) {}
 bool DrawAnyNotedLocked(const u8 *d, const DrawCall &c, const ReplayConstants *r, const MadeGeometry *made) { Say("noted", uint64_t(d), uint64_t(&c) ^ uint64_t(r), Kept()); Say("noted's", uint64_t(made), g_fast_single.surface_epoch); return true; }
 template <bool kUsual> int FastDrawLocked(const u8 *d, const DrawCall &c, const ReplayConstants *r, const MadeGeometry *made, uint64_t fw, uint64_t ft) {
+  g_twin_found |= depth_twins::g_draw_twin;
+  g_twin_device &= !depth_twins::g_draw_twin || depth_twins::g_draw_device == d;
+  FindCut();
   Say(kUsual ? "fast" : "fast, any", uint64_t(d), uint64_t(&c) ^ uint64_t(r), Kept());
   Say("fast's", uint64_t(made), fw, ft);
   if (g_run) g_fast_single.seq = g_chain_hint.seq;
@@ -191,15 +218,22 @@ bool Outside(const u8 *d, const DrawCall &c, const ReplayConstants *r) {
   g_cull.checked = g_answers.checked && !g_answers.outside;
   return g_answers.outside && !(g_run && (g_chain_hint.fields & kFieldTargets));  // (a pass's first draw is made whatever it shows)
 }
-void After(const u8 *d, const DrawCall &c, bool drawn) { Say("after", drawn, uint64_t(d), uint64_t(&c)); }
+void After(const u8 *d, const DrawCall &c, const ReplayConstants *, bool drawn) { Say("after", drawn, uint64_t(d), uint64_t(&c)); }
 void Compare(u32 view, const DrawCall &) { Say("compare", view, g_cull.proven); g_cull.proven = false; }
-bool LeftOutAsRecorded(const DrawCall &, const ReplayConstants &, u32, bool first) { return g_answers.left_out && !first; }
+bool LeftOutAsRecorded(const u8 *, const DrawCall &, const ReplayConstants &, u32, bool first) { return g_answers.left_out && !first; }
+void InPart(const u8 *, const DrawCall &, const ReplayConstants &replay, const recorded_view::Cut &cut) {
+  ++g_parts.asked, g_parts.view = replay.view, g_parts.cut = &cut;
+  if (g_parts.stand) range_cull::g_draw = &cut;
+}
 // (Take, Skipped and Seen are the program's: view_cull.inl.)
 '''
 
 HEAD_BEHIND = r'''
 }  // view_cull
 int ShortDrawLocked(const u8 *d, const DrawCall &c, const ReplayConstants &r, const ReplayWay &, const MadeGeometry *&made) {
+  g_twin_found |= depth_twins::g_draw_twin;
+  g_twin_device &= !depth_twins::g_draw_twin || depth_twins::g_draw_device == d;
+  FindCut();
   Say("short", uint64_t(d), uint64_t(&c) ^ uint64_t(&r));
   if (!g_answers.small && g_answers.small_made) made = &g_made;
   g_short.draws += g_answers.small > 0;
@@ -218,6 +252,7 @@ void NoteAnyTwin(const u8 *, const DrawCall &, const ReplayConstants *) {}
 void SmaaAfterStripsLocked(const u8 *) { Say("strips"); }
 bool SasrtCullBothLocked(const u8 *, const DrawCall &) { return true; }
 bool SasrtInertDrawLocked(const u8 *) { return true; }
+struct { const void *texture = nullptr; } g_alpha_texel_open; void AlphaTexelBackLocked() {}  // (banjo_gpu4_alpha_from_texel: alpha_texel_test.py)
 void InertDrawSkipped(const u8 *) { Say("inert"); }
 int DrawOobTriangles(const u8 *, const DrawCall &, const ReplayConstants *, uint64_t) { return 1; }
 struct { u32 list_draws = 0; } g_list;
@@ -235,7 +270,7 @@ MAIN = r'''
 template <typename Wrong> void RunsOfOps(std::mt19937 &rng, bool verify, Wrong wrong) {
   auto below = [&](u32 n) { return u32(rng() % n); };
   auto &w = banjo::renut_gpu::g_draw_switches.w;
-  uint64_t between_shorts = 0, told_behind = 0, verified = 0;
+  uint64_t between_shorts = 0, told_behind = 0, verified = 0, in_parts = 0;
   view_cull::g_cull = {};  // (its count goes on from run to run, as in a frame)
   for (int turn = 0; turn < 30000; ++turn) {
     const bool cull = below(6) != 0;
@@ -256,6 +291,7 @@ template <typename Wrong> void RunsOfOps(std::mt19937 &rng, bool verify, Wrong w
     DrawCall call;
     ReplayConstants constants;
     struct { int n; } resources;
+    struct { std::vector<recorded_view::Cut> cuts; } buffer;
     uint64_t hint_last = 0, hint_plain = 0;
     u32 hint_fields = 0;
     // What the drawn draws are to find.
@@ -270,14 +306,21 @@ template <typename Wrong> void RunsOfOps(std::mt19937 &rng, bool verify, Wrong w
       op->fields = below(8) ? rng() & 11 : rng() & 15, op->plain = rng() & 0xFFFF;
       // The recording's word, whether the replay finds something against it, and the replay's own look.
       op->call.other = below(3), op->call.other = op->call.other == 2 ? 0x80000001u : op->call.other;
+      const bool parts = below(4) == 0;  // (cut by its recording: to be drawn, by the word beside the pieces)
+      if (parts) {
+        op->call.other = recorded_view::InParts(u32(buffer.cuts.size()));
+        buffer.cuts.emplace_back().view = below(2) ? 1 : recorded_view::Twin(below(8192), below(1 << 17));
+      }
+      g_parts = {below(4) != 0, below(4) != 0}, g_cut_found = nullptr;
+      const uint64_t not_taken = range_cull::g_state.not_taken[range_cull::kNotFast];
       g_answers.left_out = below(4) != 0, g_answers.outside = below(3) == 0;
       const bool in_half = cull && ab != 1310, recorded = in_half && ab != 4110;
       const bool first = !hint_last || gap || ((want_fields | op->fields) & kFieldTargets);
       want_fields |= op->fields, want_plain |= op->plain;
       if (gap || !any) want_fields = kFieldsAll, want_plain = ~0ull;
       any = true;
-      const bool out = recorded && !verify && op->call.other > 1 && g_answers.left_out && !first;
-      const bool asked = in_half && (!recorded || verify || op->call.other != 1);
+      const bool out = recorded && !verify && op->call.other > 1 && !parts && g_answers.left_out && !first;
+      const bool asked = in_half && (!recorded || verify || (op->call.other != 1 && !parts));
       const bool drawn = !out && !(asked && g_answers.outside && !(want_fields & kFieldTargets));
       // (Under banjo_renut_fast_draw_verify one short draw in four goes the general way.)
       g_answers.small = 1, g_answers.fast = 1;
@@ -285,10 +328,14 @@ template <typename Wrong> void RunsOfOps(std::mt19937 &rng, bool verify, Wrong w
       g_trace.clear();
       for (int once = 0; once < 1; ++once) {
 LEAN_LINES
-        if (way.direct) DrawReplayedLocked(state, call, constants, way);
-        else DrawStateLocked(state, call, &constants);
       }
       const bool drew = g_trace.find("short ") != std::string::npos || g_trace.find("fast ") != std::string::npos;
+      const recorded_view::Cut *const own = parts && recorded ? &buffer.cuts.back() : nullptr;
+      if (g_parts.asked != (own != nullptr) || (own && (g_parts.cut != own || g_parts.view != own->view)) || g_cut_found != (own && g_parts.stand && drawn ? own : nullptr))
+        wrong("a run: the pieces of a draw not asked for, or another's, or its word", g_trace);
+      if (range_cull::g_draw || range_cull::g_state.not_taken[range_cull::kNotFast] - not_taken != (own && g_parts.stand && !(drawn && g_parts.takes)))
+        wrong("a run: pieces that no draw took left for the next, or not counted", g_trace);
+      in_parts += g_cut_found && g_parts.takes;
       if (drew != drawn)
         wrong("a run: a draw left out that is to be drawn, or drawn that is not", g_trace);
       if (!drawn) {
@@ -313,17 +360,17 @@ LEAN_LINES
     }
   }
   g_run = g_fast_verify = false;
-  if (between_shorts < 2000 || (told_behind < 2000) != verify || verified < 2000)
+  if (in_parts < 2000 || between_shorts < 2000 || (told_behind < 2000) != verify || verified < 2000)
     wrong("(hardly a draw left out between two short ones: this test shows nothing)");
-  printf("runs of ops: %llu short draws behind another with draws left out between, %llu told by their recording behind such, %llu looked at by the fast draws' verify\n",
-         (unsigned long long)between_shorts, (unsigned long long)told_behind, (unsigned long long)verified);
+  printf("runs of ops: %llu short draws behind another with draws left out between, %llu told by their recording behind such, %llu looked at by the fast draws' verify, %llu drawn in pieces\n",
+         (unsigned long long)between_shorts, (unsigned long long)told_behind, (unsigned long long)verified, (unsigned long long)in_parts);
 }
 int main(int argc, char **) {
   std::mt19937 rng(4103);
   auto below = [&](u32 n) { return u32(rng() % n); };
   auto &w = banjo::renut_gpu::g_draw_switches.w;
   int bad = 0;
-  uint64_t kinds[8] = {}, ways[2] = {}, shorts[3] = {}, views[3] = {}, hashed = 0;
+  uint64_t kinds[8] = {}, ways[2] = {}, shorts[3] = {}, views[3] = {}, hashed = 0, twins = 0;
   // (The verify's process: every draw is asked as well.)
   const bool verify = argc > 1;
   g_key_banjo_renut_view_cull_recorded_verify = verify;
@@ -368,7 +415,7 @@ int main(int argc, char **) {
     w[banjo::renut_gpu::kDwFastDraw] = 1 + below(100);
     w[banjo::renut_gpu::kDwFastDrawTail] = (uint64_t(1 + below(100)) << 8) | (below(30) != 0);
     g_cube_key = below(40) == 0;
-    const int ab = banjo::renut_gpu::g_ab_off_plain = below(30) == 0 ? 4103 : below(8) == 0 ? 4110 : below(12) == 0 ? 1310 : 0;
+    const int ab = banjo::renut_gpu::g_ab_off_plain = below(30) == 0 ? 4103 : below(8) == 0 ? 4110 : below(12) == 0 ? 1310 : below(6) == 0 ? 4342 : 0;
     const bool usual = !(rare & ~uint64_t(kEwSplit | kEwSplitGate | kEwUnlockRelaxed)) && (w[banjo::renut_gpu::kDwFastDrawTail] & 1) && !g_cube_key && ab != 4103;
     g_stage = below(2), g_states = below(2);
     const ReplayWay way = ReplayWayLocked();
@@ -388,11 +435,12 @@ int main(int argc, char **) {
     const auto run = g_short;
     if (way.view_cull != ((ew & kEwViewCull) != 0))
       wrong("the view not asked");
-    if (way.views != (way.view_cull && !ab ? verify ? 2 : 1 : 0))
+    if (way.views != (way.view_cull && ab != 4110 && ab != 1310 ? verify ? 2 : 1 : 0))
       wrong("the recordings' words gone by when they may not be, or not");
     // What its recording said of it (A/B 4110); told that it is to be drawn: no look. (Not for a declaration of the game's own: the general entries'.)
-    replay.view = !way.views ? 0 : below(3) == 0 ? 0 : below(4) ? 1 : 0x80000005u;
-    const bool told = replay.view == 1 && !verify && !(call.own_declaration | last_own), cull = way.view_cull && ab != 1310;
+    replay.view = !way.views ? 0 : below(3) == 0 ? 0 : below(4) == 0 ? 0x80000005u : below(3) ? 1 : recorded_view::Twin(below(8192), below(1 << 17));
+    // (One with other indices for it is to be drawn as one told so is; what draws it finds the word, but not in A/B 4342's off half.)
+    const bool twin = recorded_view::IsTwin(replay.view), told = (replay.view == 1 || twin) && !verify && !(call.own_declaration | last_own), cull = way.view_cull && ab != 1310;
     if (told || !cull)
       g_answers.outside = g_answers.checked = false;
     const bool in_view = !g_answers.outside && !g_answers.checked;
@@ -417,7 +465,7 @@ int main(int argc, char **) {
     bool answers[2];
     u32 own[2], seen[2], looked[2];
     for (int k = 0; k < 2; ++k) {
-      g_fast_single = f, g_chain_hint = raw, view_cull::g_cull = before, g_short = run, g_short.shut = u8(g_shut), g_short_kept = 0, g_last_own_declaration = last_own, g_unlock_notes.seen = 0, g_looked = 0, g_hashed = 0;
+      g_fast_single = f, g_chain_hint = raw, view_cull::g_cull = before, g_short = run, g_short.shut = u8(g_shut), g_short_kept = 0, g_last_own_declaration = last_own, g_unlock_notes.seen = 0, g_looked = 0, g_hashed = 0, g_twin_found = 0, g_twin_device = true, depth_twins::g_draw_device = nullptr;
       g_trace.clear();
       answers[k] = k ? DrawReplayedLocked(state, call, replay, way) : DrawStateLocked(state, call, &replay);
       traces[k] = g_trace, ends[k] = g_fast_single, own[k] = g_last_own_declaration, seen[k] = g_unlock_notes.seen, looked[k] = g_looked, hints[k] = g_chain_hint, culls[k] = view_cull::g_cull;
@@ -441,6 +489,14 @@ int main(int argc, char **) {
     const size_t compared = traces[1].find("compare ");
     if ((compared != std::string::npos) != (way.views == 2 && !(call.own_declaration | last_own)))
       wrong("the verify's comparison", traces[1]);
+    if (twin && compared != std::string::npos && traces[1].compare(compared, 10, "compare 1 ") != 0)
+      wrong("the verify asked of another word than that it is to be drawn", traces[1]);
+    const bool made_fast = traces[1].find("short ") != std::string::npos || traces[1].find("fast ") != std::string::npos;
+    if (depth_twins::g_draw_twin || g_twin_found != (twin && ab != 4342 && made_fast && !(call.own_declaration | last_own) ? replay.view : 0u))
+      wrong("the word of other indices not found by its draw, or by another, or left standing", traces[1]);
+    if (!g_twin_device)
+      wrong("another device's state than the draw's for the lists' verify", traces[1]);
+    twins += g_twin_found != 0;
     if (compared != std::string::npos)
       traces[1].erase(compared, traces[1].find(';', compared) + 1 - compared);
     // The short form: asked for a draw right behind the kept one and no other; in front of it all that the general entries do in front of the fast
@@ -503,6 +559,7 @@ int main(int argc, char **) {
     if (views[n] < 2000) wrong("(hardly a draw left out, or told to be drawn: this test shows nothing)");
   for (const uint64_t n : shorts)
     if (n < 2000) wrong("(hardly a short draw: this test shows nothing)");
+  if (twins < 2000) wrong("(hardly a draw with other indices: this test shows nothing)");
   if (hashed < 2000) wrong("(hardly a short draw under the stage's verify: this test shows nothing)");
   RunsOfOps(rng, verify, wrong);
   printf("%llu draws the direct way (steady %llu, a state taken up again %llu, fast %llu, whole %llu, split %llu, own declaration %llu, from its state's object %llu, noted %llu)\n",
@@ -524,7 +581,7 @@ def build_and_run(cxx, parts):
     env = dict(os.environ, PATH=os.path.dirname(cxx) + os.pathsep + os.environ.get('PATH', ''))
     with tempfile.TemporaryDirectory() as d:
         open(d + '/test.cpp', 'w', encoding='utf-8').write('\n'.join(parts))
-        r = subprocess.run([cxx, '-std=c++20', '-O1', '-w', '-static', '-o', d + '/test.exe', d + '/test.cpp'], capture_output=True, text=True, env=env)
+        r = subprocess.run([cxx, '-std=c++20', '-O1', '-w', '-static', '-I', ROOT + '/app/src', '-o', d + '/test.exe', d + '/test.cpp'], capture_output=True, text=True, env=env)
         if r.returncode:
             return -1, 'does not compile:\n' + r.stderr[:3000]
         said = []
@@ -549,7 +606,7 @@ def main():
            'uint64_t EntrySwitches() { return ::banjo::renut_gpu::g_draw_switches.w[0]; }\nuint64_t FdlWord() { return ::banjo::renut_gpu::g_draw_switches.w[1]; }\n'
            'uint64_t FdlTailWord() { return ::banjo::renut_gpu::g_draw_switches.w[2]; }\n',
            between(source, 'inline void SplitWhenLongLocked() {', '\n}\n'),
-           between(source, 'inline bool DrawOneLocked(', '\n}\n'),
+           between(source, 'inline bool DrawWholeLocked(', '\n}\n'), between(source, 'inline bool DrawOneLocked(', '\n}\n'),
            between(source, 'bool DrawAnyLocked(const u8 *device_state, const DrawCall &call, const ReplayConstants *replay, const MadeGeometry *made) {', '\n}\n'),
            between(source, '[[gnu::always_inline]] inline bool DrawBehindEntryLocked(', '\n}\n'), between(source, 'struct ViewCullTurn {', '\n};\n'),
            between(source, '[[gnu::noinline]] bool DrawSeenLocked(', '\n}\n'),
@@ -558,13 +615,14 @@ def main():
     head = [HEAD, between(cull, 'inline void Take(uint64_t &raw) {\n', '\n}\n').replace('{\n', '{\n  Say("take");\n', 1),
             between(cull, 'inline void Skipped(uint64_t raw) {\n', '\n}\n').replace('{\n', '{\n  Say("skipped");\n', 1),
             between(cull, 'inline void Seen() {', '\n}\n'), HEAD_BEHIND]
-    lines = between(lean, '    constants.view = way.views ?', '    g_draw_slot_extents = (extents.mask', False)
+    lines = between(lean, '    constants.view = way.views ?', '    g_draw_slot_extents = (extents.mask', False) + between(lean, '    if (cut) [[unlikely]]', '      DrawStateLocked(state, call, &constants);\n')
     new = [between(source, 'ReplayWay ReplayWayLocked() {', '\n}\n'), between(short, '[[gnu::noinline]] bool ShortNotLocked(', '\n}\n'),
            between(short, 'bool ShortStageCheckedLocked(', ';'), between(short, '[[gnu::cold, gnu::noinline]] bool ShortCheckedLocked(', '\n}\n'),
            between(source, '[[gnu::always_inline]] inline bool DrawReplayedSeenLocked(', '\n}\n'),
            between(source, '[[gnu::cold, gnu::noinline]] bool ShortStageCheckedLocked(', '\n}\n'),
-           between(source, '[[gnu::noinline]] static bool DrawReplayedAskedLocked(', '\n}\n'), between(source, 'bool DrawReplayedLocked(', '\n}\n'),
-           between(source, 'bool LeftOutAsRecordedLocked(', '\n}\n'),
+           between(source, '[[gnu::noinline]] static bool DrawReplayedAskedLocked(', '\n}\n'), between(source, '[[gnu::noinline]] static bool DrawTwinLocked(', '\n}\n'),
+           between(source, 'bool DrawReplayedLocked(', '\n}\n'),
+           between(source, 'bool LeftOutAsRecordedLocked(', '\n}\n'), between(source, '[[gnu::noinline]] bool DrawInPartsLocked(', '\n}\n'),
            '//@@', lines]  # (ReplayLean's lines around a draw: into the runs of ops)
     forms = [
         (None, '', ''),
@@ -594,13 +652,24 @@ def main():
         ('the view not asked of a replayed draw', 'if (way.view_cull) {', 'if (false) {'),
         ('the view not asked where the recording said nothing', 'replay.view != recorded_view::kDrawn', 'replay.view > recorded_view::kDrawn'),
         ('the verify going by the recording', ' || way.views > 1) [[unlikely]]', ') [[unlikely]]'),
-        ('the numbers of the draws left out before it not taken off', '    view_cull::Seen();\n', ''),
+        ('the numbers of the draws left out before it not taken off', '    view_cull::Seen();\n  }\n', '  }\n'),
+        ('... before one with other indices', '    view_cull::Seen();\n    drawn', '    drawn'),
+        ('other indices in the half without them', ' && banjo::renut_gpu::g_ab_off_plain != 4342', ''),
+        ('the lists\' verify without the draw\'s device', '    depth_twins::g_draw_device = device_state;\n', ''),
+        ('the word of other indices left standing', '  depth_twins::g_draw_twin = 0;\n', ''),
+        ('the view asked of a draw with other indices', 'recorded_view::IsTwin(replay.view) ? DrawTwinLocked(device_state, call, replay, way) : ', ''),
+        ('the verify asked of the word of other indices', 'recorded_view::IsTwin(replay.view) ? recorded_view::kDrawn : replay.view', 'replay.view'),
         ('the recordings\' words gone by in the half without them', ' && ab != 4110', ''),
         ('the numbers of the draws left out taken off twice (the fast draws\' verify)',
          'DrawBehindEntryLocked(device_state, call, &replay, EntrySwitches()))\n    return false;', 'DrawStateLocked(device_state, call, &replay))\n    return false;'),
         ('what a draw left out by its recording changed not kept for the next', '        continue;\n', '        { hint_fields = 0, hint_plain = 0; continue; }\n'),
         ('a pass\'s first draw left out', ' || (hint_fields & kFieldTargets), way)', ', way)'),
-        ('a draw behind others\' left out', 'hint_last != g_draw_side.seq_last || ', '')]
+        ('a draw behind others\' left out', 'hint_last != g_draw_side.seq_last || ', ''),
+        ('pieces that a draw did not take left for the next', 'std::exchange(range_cull::g_draw, nullptr)', 'range_cull::g_draw'),
+        ('the pieces not asked for', '  view_cull::InPart(device_state, call, replay, cut);\n', ''),
+        ('a cut draw asked about like one its recording said nothing of', 'constants.view = cut->view;', 'constants.view = recorded_view::kAsk;'),
+        ('another draw\'s pieces', 'recorded_view::PlaceOf(constants.view)', 'recorded_view::PlaceOf(constants.view) / 2'),
+        ('pieces in the half without the recordings\' words', 'recorded_view::IsInParts(constants.view)', 'recorded_view::IsInParts(op->call.other)')]
     text = '\n'.join(new)
     bad = 0
 

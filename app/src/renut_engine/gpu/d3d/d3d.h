@@ -402,11 +402,15 @@ struct SurfaceDesc {
 };
 static_assert(sizeof(SurfaceDesc) == 24);
 
-inline u32 SurfaceWidth(u32 size) {
-  return ((size >> 18) & 0x3FFF) + 1;
+// Port 2274 (devilmc-nx, jetstrike94, 2026-12-30): a side of 0 (its field all ones, by the - 1) counts as 1: no surface is 16384 wide or
+// 32768 high. Devil May Cry 4 clears a 256 x 1 colour table through a 4x view of 128 x 0, and that clear was refused as larger than any target.
+inline constexpr u32 SurfaceWidth(u32 size) {
+  const u32 less_one = (size >> 18) & 0x3FFF;
+  return less_one == 0x3FFF ? 1 : less_one + 1;
 }
-inline u32 SurfaceHeight(u32 size) {
-  return ((size >> 3) & 0x7FFF) + 1;
+inline constexpr u32 SurfaceHeight(u32 size) {
+  const u32 less_one = (size >> 3) & 0x7FFF;
+  return less_one == 0x7FFF ? 1 : less_one + 1;
 }
 // D3DFORMAT low 6 bits of the two depth formats (D24S8, D24FS8).
 inline bool IsDepthFormat(u32 d3d_format) {

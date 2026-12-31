@@ -6,6 +6,10 @@ param([string]$Rexglue = "", [string]$Log = "")
 $root = Split-Path -Parent $PSScriptRoot
 if (-not $Rexglue) { $Rexglue = Join-Path $root "sdk\out\win-amd64\rexglue.exe" }
 if (-not $Log) { $Log = Join-Path $root "out\codegen.log" }
+# Port 2312 (after lp2-nx, 2026-12-30): both from the folder the script was called in: with a relative -Log the generator wrote it below
+# app and the last line looked for it here.
+$Rexglue = [IO.Path]::Combine((Get-Location).Path, $Rexglue)
+$Log = [IO.Path]::Combine((Get-Location).Path, $Log)
 $env:REXGLUE_DUMP_IMAGE = Join-Path $root "out\renut_image.bin"
 Push-Location (Join-Path $root "app")
 try {

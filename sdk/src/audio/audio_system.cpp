@@ -283,7 +283,9 @@ void AudioSystem::WorkerThreadMain() {
       break;
     }
 
-    if (!pumped) {
+    // Port 2514 (FNV-NX, CypherNoodle, 2026-12-30): a timeout has waited its 500 ms, and an APC delivered to this thread is no reason to
+    // wait at all: another half second asleep here left the frames asked for meanwhile unmade (loading screens, a client that registers).
+    if (!pumped && result.first != rex::thread::WaitResult::kTimeout && result.first != rex::thread::WaitResult::kUserCallback) {
       SCOPE_profile_cpu_i("apu", "Sleep");
       rex::thread::Sleep(std::chrono::milliseconds(500));
     }

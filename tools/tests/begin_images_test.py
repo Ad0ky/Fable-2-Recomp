@@ -171,6 +171,7 @@ TouchSlot g_touch[16];
 u32 g_log_slot = ~0u;
 uint64_t g_log_raw = 0;
 u32 TouchSlotOf(u32 va) { return va; }
+void ApplyRingRegisters(u32) {}  // fable2-nx (2026-12-31): the ring's constant registers, no part of this
 uint64_t TagChunks(uint64_t states, uint64_t fetch, uint64_t misc, bool = false) { return states * 3 | fetch << 7 | misc; }
 }
 struct {  // the layout guard: what it was shown

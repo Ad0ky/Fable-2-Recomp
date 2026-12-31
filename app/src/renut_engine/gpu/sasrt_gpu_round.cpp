@@ -232,6 +232,12 @@ REXCVAR_DEFINE_BOOL(sasrt_gpu_readback_fence_flush, true, "SASRT/GPU",
                     "out before the fence signals). The same bytes: same pixels")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
+REXCVAR_DEFINE_BOOL(renut_readback_copy_fence_flush, true, "Renut/GPU",
+                    "deko3d (port 2319, DI-nx's di_readback_no_l2; A/B 2319): with sasrt_gpu_readback_fence_flush, an image copied into a buffer for the "
+                    "CPU is followed by no L2 flush of its own either (Dead Island copies about 14 a frame, the peer's count): the fence the CPU "
+                    "waits for writes the cache out first. The same bytes. false: a flush behind every copy, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
 REXCVAR_DEFINE_BOOL(sasrt_gpu_convert_tail_vertex_only, true, "SASRT/GPU",
                     "deko3d renderer (second GPU round, item 24, A/B 114): the barrier between an exported stream "
                     "conversion and its draw (85 a race frame) waits for the 3D engine and drops the texture cache, as it "
@@ -751,6 +757,10 @@ REXCVAR_DEFINE_BOOL(banjo_deko3d_cached_commands_with_stage, true, "Banjo/Enhanc
   plume::g_deko3dOptions.preciseDepthResolve = On(kPreciseDepth);
   plume::g_deko3dOptions.decompressMerge = On(kDecompressMerge);
   plume::g_deko3dOptions.readbackMerge = On(kReadbackMerge);
+  {
+    static const bool copies = REXCVAR_GET(renut_readback_copy_fence_flush);  // port 2319
+    plume::g_deko3dOptions.readbackFenceFlush = copies && On(kFenceFlush) && banjo::renut_gpu::g_ab_off.load(std::memory_order_relaxed) != 2319;
+  }
   plume::g_deko3dOptions.dataOnlyInvalidate = On(kDataInvalidate);
   plume::g_deko3dOptions.tiledCache = On(kTiledCache);
   plume::g_deko3dOptions.lazyDepthResolve = On(kLazyDepth);
@@ -766,6 +776,8 @@ REXCVAR_DEFINE_BOOL(banjo_deko3d_cached_commands_with_stage, true, "Banjo/Enhanc
     plume::g_deko3dOptions.sunkClears = sunk_clears && banjo::renut_gpu::g_ab_off.load(std::memory_order_relaxed) != 664;
     static const bool sunk_stencil = banjo::renut_gpu::Deko3DSunkStencilOn();  // port 1530
     plume::g_deko3dOptions.sunkStencil = sunk_stencil && banjo::renut_gpu::g_ab_off.load(std::memory_order_relaxed) != 630;
+    static const bool own_depth = banjo::renut_gpu::Deko3DOwnDepthZcullOn();  // port 2279
+    plume::g_deko3dOptions.ownDepthZcull = own_depth && banjo::renut_gpu::g_ab_off.load(std::memory_order_relaxed) != 2279;
     static const bool covered_clears = banjo::renut_gpu::Deko3DCoveredClearsOn();  // port 1545
     plume::g_deko3dOptions.coveredClears = covered_clears && banjo::renut_gpu::g_ab_off.load(std::memory_order_relaxed) != 670;
     static const bool opaque_blend_off = REXCVAR_GET(renut_diag_opaque_blend_off);  // port 1532 (a measurement)

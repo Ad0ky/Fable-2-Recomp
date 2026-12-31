@@ -280,6 +280,7 @@ int main() {
             for (int out = 0; out < 2; ++out) {
               SemaphoreWord word(0, 5, true);
               uint32_t seen = 0;
+              const uint32_t over = units > asleep ? units - asleep : 0;  // (port 2393: the others are theirs)
               for (uint32_t i = 0; i < asleep; ++i) CHECK(word.Enter(&seen, false) == rex::thread::SemaphoreStep::kBlocked);
               if (slow) word.Enter();
               const uint32_t before = word.address()->load();
@@ -298,7 +299,7 @@ int main() {
               uint32_t written;
               std::memcpy(&written, g_memory + kOut, 4);
               const bool done = units >= 1 && units <= 5 && !slow && (asleep == 0 || plain);
-              CHECK((g_full == nullptr) == done && ctx.r3.u32 == (done ? 0u : 0xF00u) && word.Count() == (done ? units : 0));
+              CHECK((g_full == nullptr) == done && ctx.r3.u32 == (done ? 0u : 0xF00u) && word.Count() == (done ? over : 0));
               CHECK(written == (done && out && !by_header ? 0 : mark));
               CHECK(g_woken == int32_t(done ? std::min(units, asleep) : 0));
               CHECK((word.address()->load() != before) == (done && asleep != 0));

@@ -197,6 +197,9 @@ namespace plume {
         R16G16_USCALED,
         R8G8B8A8_SSCALED,
         R8G8B8A8_USCALED,
+        // Port 2316 (DI-nx, ramonDias07, 2026-12-30): the same, 10:10:10:2 bits (renut_packed_integer_vertices).
+        R10G10B10A2_SSCALED_VERTEX,
+        R10G10B10A2_USCALED_VERTEX,
         MAX
     };
 
@@ -604,6 +607,8 @@ namespace plume {
         case RenderFormat::B8G8R8A8_UNORM_SRGB:  // dmc_devil-nx
         case RenderFormat::R10G10B10A2_SNORM_VERTEX:  // pgr3-nx (2026-12-14)
         case RenderFormat::R10G10B10A2_UNORM_VERTEX:
+        case RenderFormat::R10G10B10A2_SSCALED_VERTEX:  // port 2316
+        case RenderFormat::R10G10B10A2_USCALED_VERTEX:
         case RenderFormat::R16G16_SSCALED:
         case RenderFormat::R16G16_USCALED:
         case RenderFormat::R8G8B8A8_SSCALED:
@@ -1380,6 +1385,7 @@ namespace plume {
         bool dynamicStencilReferenceEnabled = false;
         bool depthEnabled = false;
         bool depthWriteEnabled = false;
+        bool pixelShaderDepth = false;  // port 2279 (deko3d): the pixel shader gives the depth
         bool stencilEnabled = false;
         uint32_t stencilReadMask = 0xFFFFFFFF;
         uint32_t stencilWriteMask = 0xFFFFFFFF;

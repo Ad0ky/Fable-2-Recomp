@@ -29,7 +29,14 @@
  *  - A thread is counted as blocked by the same change that found no unit (Enter), then sleeps while the high half is what it
  *    saw. A release afterwards changes the number, so it either does not go to sleep or is asleep and is woken: one of
  *    them for each unit, chosen by the kernel (the highest priority first), as the condition's variable did.
- *  - A woken thread takes a unit like any other and may find it gone to a thread that came by, as before; then it sleeps on.
+ *  - Port 2393 (legobatman3-nx, 16bryxn, 2026-12-25): a unit given while threads are blocked is theirs, as on the console,
+ *    whose release satisfies a waiting thread at once and leaves the count alone: as many units as there are threads
+ *    blocked are kept for them, and whoever comes by (a poll, a new wait, a wait on several objects) takes only what is over
+ *    that. No bits of its own: before a thread blocks the count is 0 (or all of it is kept already), so units beside blocked
+ *    threads are always ones given to them. It was: a woken thread takes a unit like any other and may find it gone. LEGO
+ *    Batman 3's job system released a unit and polled the semaphore about 890 times a second: it had the unit back
+ *    before the woken worker ran, every time, and the load never ended. The count before a release and the limit are the
+ *    console's too: what blocked threads were given and have not fetched yet does not count.
  *  - While a thread is in a slow section units are taken under the mutex only, by the blocked threads as well.
  * Nobody needs to pass a wake on: a unit is left over only when every thread still blocked has yet to look at the word.
  *
@@ -69,23 +76,32 @@ class SemaphoreWord {
   static constexpr uint32_t Blocked(uint64_t s) { return uint32_t(s >> 44) & kMostBlocked; }
 
   // lasting: made by LastingWords (rex/thread/lasting_words.h), so its address may be kept where nobody counts who has it.
-  SemaphoreWord(uint32_t count, uint32_t maximum, bool lasting = false)
-      : word_(count), maximum_(maximum), lasting_(lasting) {}
+  // hand_over: port 2393's rule.
+  SemaphoreWord(uint32_t count, uint32_t maximum, bool lasting = false, bool hand_over = true)
+      : word_(count), maximum_(maximum), lasting_(lasting), hand_over_(hand_over) {}
+
+  // The units a thread that is not blocked here may take.
+  uint32_t Free(uint64_t s) const {
+    const uint32_t count = uint32_t(s);
+    if (count == 0) return 0;
+    const uint32_t kept = hand_over_ ? Blocked(s) : 0;
+    return count > kept ? count - kept : 0;
+  }
   SemaphoreWord(const SemaphoreWord&) = delete;
   SemaphoreWord& operator=(const SemaphoreWord&) = delete;
 
   // One unit, if there is one and nobody is in a slow section.
   [[gnu::always_inline]] inline bool TryTake() {
 #if defined(__aarch64__) && defined(__GNUC__) && !defined(REX_SEMAPHORE_WORD_PLAIN)
-    // (the word less one has bits 31..43 all 0 exactly when no thread is in a slow section, the word is not retired and the
-    // count is not 0, or the subtraction would have borrowed: one subtraction and one test inside the exclusive pair,
-    // where a compare-exchange loop reads the word twice)
+    // (the word less one has bits 31..52 all 0 exactly when no thread is in a slow section or blocked, the word is not retired
+    // and the count is not 0, or the subtraction would have borrowed: one subtraction and one test inside the exclusive
+    // pair, where a compare-exchange loop reads the word twice)
     uint64_t next;
     uint32_t failed;
     asm goto(
         "1: ldaxr %x[next], [%[word]]\n"
         "   sub %x[next], %x[next], #1\n"
-        "   tst %x[next], #0xfff80000000\n"
+        "   tst %x[next], #0x1fffff80000000\n"
         "   b.ne %l[none]\n"
         "   stlxr %w[failed], %x[next], [%[word]]\n"
         "   cbnz %w[failed], 1b\n"
@@ -95,18 +111,23 @@ class SemaphoreWord {
         : none);
     return true;
   none:
-    return false;
+    if (uint32_t(next) == 0xFFFFFFFFu) [[likely]] return false;  // (no unit at all)
+    return TakeBesideBlocked();
 #else
+    return TakeBesideBlocked();
+#endif
+  }
+  // TryTake where threads may be blocked: one of the units that are not theirs.
+  [[gnu::noinline]] bool TakeBesideBlocked() {
     uint64_t s = word_.load(std::memory_order_relaxed);
-    while (uint32_t(s) != 0 && (s & kShut) == 0) {
+    while (Free(s) != 0 && (s & kShut) == 0) {
       if (word_.compare_exchange_weak(s, s - 1, std::memory_order_seq_cst, std::memory_order_relaxed)) return true;
     }
     return false;
-#endif
   }
 
-  // Exactly nothing to take now (whoever waits): a poll's answer.
-  [[gnu::always_inline]] inline bool Empty() const { return uint32_t(word_.load(std::memory_order_acquire)) == 0; }
+  // Exactly nothing to take now for a thread that is not blocked here: a poll's answer.
+  [[gnu::always_inline]] inline bool Empty() const { return Free(word_.load(std::memory_order_acquire)) == 0; }
 
   enum class Give { kDone, kLimit, kSlow };
   // n units (1 .. kMost), if nobody is in a slow section or blocked: kDone (the count before in *previous), kLimit (it would
@@ -153,8 +174,10 @@ class SemaphoreWord {
   // The start of a wait that has time: a unit, or this thread counted as blocked.
   Step Enter(uint32_t* seen, bool held) {
     uint64_t s = LoadPlain(word_), next;
+    bool unit;
     do {
-      if (uint32_t(s) != 0) {
+      unit = Free(s) != 0;
+      if (unit) {
         if ((s & (held ? kRetired : kShut)) != 0) [[unlikely]] return (s & kRetired) != 0 ? Step::kRefused : Step::kMutex;
         next = s - 1;
       } else {
@@ -163,7 +186,7 @@ class SemaphoreWord {
       }
     } while (!word_.compare_exchange_weak(s, next, std::memory_order_seq_cst, std::memory_order_relaxed));
     *seen = uint32_t(next >> 32);
-    return uint32_t(s) != 0 ? Step::kTaken : Step::kBlocked;
+    return unit ? Step::kTaken : Step::kBlocked;
   }
   // A blocked thread that runs again: a unit, or on to sleep. `leave`: its time is over or it was interrupted; then it is not
   // counted afterwards, whatever it found. (Of a retired word too: what was given before the semaphore went.)
@@ -201,13 +224,14 @@ class SemaphoreWord {
   void Enter() { word_.fetch_add(kSlowOne, std::memory_order_seq_cst); }
   void Leave() { word_.fetch_sub(kSlowOne, std::memory_order_seq_cst); }
 
-  // Under the condition's mutex, inside a slow section.
-  uint32_t Count() const { return uint32_t(word_.load(std::memory_order_seq_cst)); }
-  // The count after it. Never below 0 (a WaitAll that names one semaphore twice and finds one unit).
+  // Under the condition's mutex, inside a slow section: what is there for the threads that wait or poll that way. (It cannot
+  // shrink while the mutex is held: the blocked threads fetch theirs only, and nobody else takes any without it.)
+  uint32_t Count() const { return Free(word_.load(std::memory_order_seq_cst)); }
+  // What is there after it. Never below 0 (a WaitAll that names one semaphore twice and finds one unit).
   uint32_t TakeLocked() {
     uint64_t s = word_.load(std::memory_order_relaxed);
     while (uint32_t(s) != 0) {
-      if (word_.compare_exchange_weak(s, s - 1, std::memory_order_seq_cst, std::memory_order_relaxed)) return uint32_t(s) - 1;
+      if (word_.compare_exchange_weak(s, s - 1, std::memory_order_seq_cst, std::memory_order_relaxed)) return Free(s - 1);
     }
     return 0;
   }
@@ -225,18 +249,19 @@ class SemaphoreWord {
     uint64_t s = word_.load(std::memory_order_relaxed), next;
     do {
       if ((s & refuse) != 0) [[unlikely]] return Give::kSlow;
-      if (n > maximum_ - uint32_t(s)) return Give::kLimit;
+      if (n > maximum_ - Free(s) || n > kMost - uint32_t(s)) return Give::kLimit;
       next = s + n;
       if (Blocked(s) != 0) next += kWakeOne;
     } while (!word_.compare_exchange_weak(s, next, std::memory_order_seq_cst, std::memory_order_relaxed));
     *wake = int32_t(std::min(n, Blocked(s)));
-    if (previous) *previous = int32_t(uint32_t(s));
+    if (previous) *previous = int32_t(Free(s));
     return Give::kDone;
   }
 
   std::atomic<uint64_t> word_;
   const uint32_t maximum_;
   const bool lasting_;
+  const bool hand_over_;
   void* owner_ = nullptr;  // port 1677
 };
 

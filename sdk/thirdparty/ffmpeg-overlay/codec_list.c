@@ -19,4 +19,7 @@ static const AVCodec* const codec_list[] = {
 #if CONFIG_WMV3_DECODER && !defined(RENUT_WITHOUT_WMV3)  /* port 1929: CMake RENUT_WMV3_DECODER (app/CMakeLists.txt) */
     &ff_wmv3_decoder,
 #endif
+#if CONFIG_VC1_DECODER && !RENUT_NAMED_DECODERS_ONLY  /* port 2278: movies of the advanced profile (WVC1); CMake RENUT_VC1_DECODER (app/CMakeLists.txt) */
+    &ff_vc1_decoder,
+#endif
     NULL};

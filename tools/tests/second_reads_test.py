@@ -126,6 +126,26 @@ try:
 except SystemExit as e:
     check('a line that matches nothing stops the run', 'has no lwz r11,0(r29) #3' in str(e), e)
 
+# A tree without tools/guest_fences.py's macros (a game's second program, pgr4-nx 2026-12-30): the generator's own form, and the list alone.
+whole = 'DEFINE_REX_FUNC(sub_82000000) {\n' + dai + '}\n'
+for sync, line in ((sr.FENCE, 'lwz r11,0(r29)'), (sr.FULL, 'lwz r11,0(r29) @sync')):
+    done = collections.Counter()
+    new = sr.file_text(whole, False, {'sub_82000000': [(2, line)]}, done, True)
+    check('the plain form: ' + line, done['fences'] == 1 and done['loads'] == 0 and 'LOADV' not in new and 'REX_GUEST_' not in new and
+          sr.MARK + '\n' + sr.PLAIN[sync] + '\n\t// lwz r11,0(r29)\n' in new and new.count('atomic_thread_fence') == whole.count('atomic_thread_fence') + 1, new)
+    check('... a second run gives the same', sr.file_text(new, False, {'sub_82000000': [(2, line)]}, collections.Counter(), True) == new)
+    check('... and it goes out again', sr.file_text(new, False, {}, collections.Counter()) == whole)
+with tempfile.TemporaryDirectory() as gen:
+    files = {'gw_recomp.0.cpp': whole, 'gw_pch.h': '// no macros here\n'}
+    for name, text in files.items():
+        open(os.path.join(gen, name), 'w', encoding='utf-8', newline='').write(text)
+    lists = os.path.join(gen, 'order.txt')
+    open(lists, 'w').write('82000000 2 lwz r11,0(r29)   # a remark\n')
+    r = subprocess.run([sys.executable, sr.__file__, '--gen', gen, '--order', lists, '--order-only'], capture_output=True, text=True)
+    got = {n: open(os.path.join(gen, n), encoding='utf-8', newline='').read() for n in files}
+    check('--order-only: the one file with the fence, the header untouched', r.returncode == 0 and got['gw_pch.h'] == files['gw_pch.h'] and
+          got['gw_recomp.0.cpp'] == sr.file_text(whole, False, {'sub_82000000': [(2, 'lwz r11,0(r29)')]}, collections.Counter(), True), r.stdout + r.stderr)
+
 # What the Switch compiler makes of it.
 if os.path.isfile(GXX):
     HEAD = '''

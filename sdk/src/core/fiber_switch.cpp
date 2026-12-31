@@ -37,6 +37,19 @@
 #include <cstdint>
 #include <cstdlib>
 
+#include <rex/cvar.h>
+#include <rex/logging.h>
+
+// Port 2439 (farcry3-nx, markaurel13, 2026-11-24): port 893's key and what it guards, which only fiber_posix.cpp had (one of
+// the two files is built). XThread::~XThread destroys the thread's fiber on whichever thread lets go of it last (NtClose): that
+// thread lost its own current fiber, and its next SwitchTo saved its registers through a null pointer.
+REXCVAR_DEFINE_BOOL(fiber_guard_no_context, true, "Threading",
+                    "Fiber::SwitchTo from a thread with no fiber context (after ConvertFiberToThread or a self DeleteFiber) "
+                    "is refused with a log line instead of writing through a null pointer, and Fiber::Destroy clears the "
+                    "thread-local current-fiber pointer only when it points at the fiber destroyed (it may be called from "
+                    "a thread that does not own the fiber). false: as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
 namespace {
 
 using Ctx = rex::thread::Fiber::Context;
@@ -148,12 +161,22 @@ Fiber* Fiber::Create(size_t stack_size, void (*entry)(void*), void* arg) {
 
 void Fiber::SwitchTo(Fiber* target) {
   Fiber* from = tls_current_;
+  if (!from && target && REXCVAR_GET(fiber_guard_no_context)) [[unlikely]] {  // port 2439: nowhere to save this thread
+    REXLOG_ERROR(
+        "Fiber::SwitchTo with no current fiber - refusing the switch. The calling thread has no fiber context, "
+        "probably after ConvertFiberToThread or a self DeleteFiber.");
+    return;
+  }
   tls_current_ = target;
   rex_fiber_swap(&from->context_, &target->context_);
 }
 
 void Fiber::Destroy() {
-  if (is_thread_fiber_) {
+  if (REXCVAR_GET(fiber_guard_no_context)) {  // port 2439
+    if (tls_current_ == this) {
+      tls_current_ = nullptr;
+    }
+  } else if (is_thread_fiber_) {
     tls_current_ = nullptr;
   } else {
     assert(this != tls_current_ && "Destroy on the fiber that is running");

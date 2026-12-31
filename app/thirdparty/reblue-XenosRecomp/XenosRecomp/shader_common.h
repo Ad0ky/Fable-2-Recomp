@@ -180,6 +180,23 @@
 #define RENUT_VERTEX_INPUT_BLENDINDICES1_ROW(X)
 #endif
 
+// Port 2334 (di-nx, ramonDias07, 2026-12-11 there): COLOR3 alone. 155 of Dead Island's vertex shaders read it and 190 BLENDWEIGHT1, so the
+// COLORS set, which gives up BLENDWEIGHT1-3, is not for it; with no row COLOR3 had no vk::location and DXC refused the SPIR-V, as NORMAL2's.
+// Location 29. A port switch like those, off by default (every pipeline would get one more zero-stream attribute; di-nx: 1); with a set
+// that takes 29 on it is an error, not a silent drop of the row.
+#ifndef RENUT_VERTEX_INPUT_COLOR3
+#define RENUT_VERTEX_INPUT_COLOR3 0
+#endif
+#if RENUT_VERTEX_INPUT_COLOR3 && (defined(RENUT_VERTEX_INPUTS_MORPH) || RENUT_VERTEX_INPUTS_POSITION5_7 || RENUT_VERTEX_INPUT_NORMAL2 || \
+                                  RENUT_VERTEX_INPUTS_COLORS || RENUT_VERTEX_INPUT_PSIZE || RENUT_VERTEX_INPUT_BLENDINDICES1)
+#error "RENUT_VERTEX_INPUT_COLOR3 shares location 29 with MORPH, POSITION5_7, NORMAL2, COLORS, PSIZE and BLENDINDICES1"
+#endif
+#if RENUT_VERTEX_INPUT_COLOR3
+#define RENUT_VERTEX_INPUT_COLOR3_ROW(X) X(Color, 3, 29)
+#else
+#define RENUT_VERTEX_INPUT_COLOR3_ROW(X)
+#endif
+
 // SPIR-V vertex input locations for reNut, shared with its host input-layout
 // builder. Covers every vertex element N&B's shaders declare. Like reblue's
 // above, only a define: the recompiler reads it under RENUT_RECOMP.
@@ -214,7 +231,8 @@
     RENUT_VERTEX_INPUTS_POSITION5_6_ROWS(X) \
     RENUT_VERTEX_INPUT_NORMAL3_ROW(X) \
     RENUT_VERTEX_INPUT_PSIZE_ROWS(X) \
-    RENUT_VERTEX_INPUT_BLENDINDICES1_ROW(X)
+    RENUT_VERTEX_INPUT_BLENDINDICES1_ROW(X) \
+    RENUT_VERTEX_INPUT_COLOR3_ROW(X)
 
 // SPEC_CONSTANTS_ONLY keeps the HLSL below out of host C++ TUs, which IntelliSense would otherwise parse.
 #if (!defined(__cplusplus) || defined(__INTELLISENSE__)) && !defined(SHADER_COMMON_SPEC_CONSTANTS_ONLY)

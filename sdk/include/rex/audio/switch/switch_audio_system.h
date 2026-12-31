@@ -17,6 +17,7 @@
 #include <rex/audio/audio_system.h>
 #include <rex/audio/downmix.h>
 #include <rex/audio/pcm_out.h>
+#include <rex/audio/pump_refill.h>  // port 2351
 #include <rex/audio/sound_ways.h>  // port 1680
 #include <rex/audio/stereo_out.h>  // port 1680
 #include <rex/thread.h>
@@ -59,6 +60,7 @@ class SwitchAudioDriver final : public AudioDriver {
   bool DropOldestFrame();
   // Port 1030: frames in a row this client had none of (the output thread's).
   uint32_t missing_run = 0;
+  PumpRefill refill;  // port 2351 (the output thread's too)
 
  private:
   // Port 1473 (host code round, 2026-12-27): the frames are linked (rex/audio/frame_lists.h), not held in a std::queue and a std::stack (two

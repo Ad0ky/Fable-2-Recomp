@@ -44,11 +44,14 @@ def code(draw, surfaces, header, main=None, more=()):
              'enum PassBit : unsigned {' + between(draw, '\n  kPwMade,', '[[gnu::cold, gnu::noinline]] uint64_t PassWordMake();'), PASS_WORD,
              between(draw, 'struct HandedRef {', '[[gnu::always_inline]] inline void CountHanded('), between(draw, 'REXCVAR_DEFINE_BOOL(renut_handover_share,', '// Port 1174 (mf2_nx, MasaGratoR'),
              MIDDLE, between(draw, 'constexpr uint64_t kExchangeFrames', '[[gnu::noinline]] bool ResolveIntoImageLocked(')]
-    for name in ('bool ColourLeavesLocked(', '[[gnu::noinline]] bool ResolveIntoImageLocked(', '[[gnu::noinline]] void UnhandQuietLocked(', 'void UnhandLocked(', 'bool MaterialiseLocked(', '[[gnu::noinline]] bool HeldBackLocked(', '[[gnu::always_inline]] inline void LeaveInTargetLocked(', 'bool HandOverResolveLocked(', '[[gnu::noinline]] bool HeldForTakeLocked(', 'bool TakeImageLocked(', 'void StaysHandedLocked(', 'bool ShareableLocked(',
+    for name in ('bool ColourLeavesLocked(', '[[gnu::noinline]] bool ResolveIntoImageLocked(', '[[gnu::noinline]] void UnhandQuietLocked(', 'void UnhandLocked(', 'bool MaterialiseLocked(', '[[gnu::noinline]] bool HeldBackLocked(', '[[gnu::always_inline]] inline void LeaveInTargetLocked(', '[[gnu::noinline]] void EndHeldForDrawnLocked(', 'bool HandOverResolveLocked(', '[[gnu::noinline]] bool HeldForTakeLocked(', 'bool TakeImageLocked(', 'void StaysHandedLocked(', 'bool ShareableLocked(',
                  'void ShareImageLocked(', 'bool RestorePossibleLocked(', 'void RestoreImageLocked(', 'void DepthHandOverBeforeBindLocked(', 'void HandOverManyLocked(',
                  '[[gnu::noinline]] bool RestoreExchangeLocked(',
                  'void DepthHandOverForgetLocked(', 'void DepthHandOverBeforeRetireLocked('):
         parts.append(function(draw, name))
+    # Port 2354: what the colour resolves do before one that HandOverResolveLocked is not asked about (an exponent bias, a 7e3 encode).
+    parts += ['static void DrawnEndsHeld(HostTexture *dest, const ClearRect &src, i32 dest_x, i32 dest_y, i32 slice = 0, i32 z = 0, u32 dest_level = 0) {\n',
+              between(draw, '    if (dest->handed_from || dest->held_current) [[unlikely]] {\n      if (slice', '    const uint64_t prev_sig = dest->resolve_signature;'), '}\n']
     parts += more
     return PRELUDE + '\n'.join(parts) + (main or MAIN)
 
@@ -71,6 +74,8 @@ static int failures = 0;
 #define CHECK(c, ...) do { if (!(c)) { if (++failures <= 5) { std::printf("line %d: %s: ", __LINE__, #c); std::printf(__VA_ARGS__); std::printf("\n"); } } } while (0)
 namespace plume { struct RenderTexture; }
 static bool (*g_may_write)(const plume::RenderTexture *) = nullptr;
+static struct { bool active = false; const void *ui = nullptr; } g_uip;  // (the UI depth target filled in parts: ui_depth_corners_test.py)
+static void UiDepthCompleteLocked() {}
 namespace plume {
 enum class RenderTextureLayout { UNKNOWN, PRESENT, SHADER_READ, COPY_SOURCE, COPY_DEST, RESOLVE_SOURCE, RESOLVE_DEST };
 enum class RenderFormat { UNKNOWN, A, B, R8G8B8A8_UNORM = A };
@@ -166,7 +171,7 @@ static void Pgr3PendingFillLocked(const plume::RenderRect *) {} static void Pgr3
 static plume::RenderRect ScaleRect(plume::RenderRect r, Scale) { return r; }
 static bool HandOverSizeEnough(uint32_t, uint32_t, int64_t) { return true; }
 static bool ResolveCopyPossible(const HostSurface *, const HostTexture *) { return true; }
-static bool IsFixed16Surface(const HostSurface *) { return false; } static bool S4ep2ResolveClamp7e3On() { return false; } static bool S4ep2Is7e3Surface(const HostSurface *) { return false; }
+static bool IsFixed16Surface(const HostSurface *) { return false; } static bool S4ep2ResolveClamp7e3On() { return false; } static bool S4ep2Is7e3Surface(const HostSurface *) { return false; } static bool TdResolve7e3RangeOn() { return false; } static float TdResolveAfter(const HostSurface *, const HostTexture *, int32_t) { return 0.0f; }
 struct Safety { uint64_t quarantined_targets = 0, drawn_quarantined = 0, drawn_seeding = 0, test_lost = 0; }; static Safety g_hos;
 static void HandOverSafetyReport() {}
 static bool IsDeko3DSw() { return true; }
@@ -264,6 +269,14 @@ struct World {
     t[k].last_src[2] = int32_t(s[i].width); t[k].last_src[3] = 64;
     it[k] = is[i]; lost[k] = false;
   }
+  void biased(int i, int k, bool part) {  // port 2354: drawn, and nobody asks whether it may be left in the target's image
+    if (t[k].width != s[i].width || lost[k]) return;
+    const ClearRect r{0, 0, int32_t(s[i].width), part ? 32 : 64}; const uint64_t had = sees(k);
+    DrawnEndsHeld(&t[k], r, 0, 0);
+    CHECK(!part || t[k].texture->content == had, "a resolve into a part of a texture loses the rest");
+    t[k].texture->content = it[k] = next++; t[k].handover_seeded = true; ++g_drawn; ++g_biased;
+  }
+  static inline int g_biased = 0;
   void stencil(int i, bool clear) {  // a clear or a draw that writes the depth target's stencil alone
     const plume::RenderRect r(0, 0, int32_t(s[i].width), 64);
     if (clear) DepthHandOverBeforeBindLocked(&s[i], &r, 0x20); else DepthHandOverBeforeBindLocked(&s[i], nullptr, kDepthKeptFlag);
@@ -336,7 +349,7 @@ int main() {
       g_whole = rng() % 2; g_stencil = rng() % 4 != 0;
       if (op < 3) w.draw(i);
       else if (op < 7) { if (i == 2 && rng() % 3 == 0) w.stencil(i, rng() % 2), what = "a write of the stencil"; else w.whole(i), what = "a whole clear"; }
-      else if (op < 12) w.resolve(i, k), what = "a resolve";
+      else if (op < 12) { if (rng() % 8 == 0) w.biased(i, k, rng() % 2), what = "a biased resolve"; else w.resolve(i, k), what = "a resolve"; }
       else if (op < 13) { if (w.t[k].handed_from || w.t[k].held_current) MaterialiseLocked(w.t[k], false); what = "a drawing out"; }
       else if (op < 15) w.exchange(i, k), what = "an exchange";
       else if (unseen && rng() % 4 == 0) w.unseen(i), what = "a write nobody told of";
@@ -344,6 +357,7 @@ int main() {
       w.check(what); w.epochs(what, lent);
     }
   }
+  CHECK(World::g_biased > 10000, "only %d biased resolves", World::g_biased);
   CHECK(World::g_lent > 3000, "only %d drawn out from an image lent", World::g_lent);
   CHECK(g_room_asked > 1000 && g_room_refused > 300, "room asked for %d images, refused for %d", g_room_asked, g_room_refused); g_all_late = false;
   const int random_draws = g_drawn; g_poor = g_whole = false; g_stencil = true;
@@ -433,7 +447,10 @@ MUTANTS = [
     ('  SwapDepthImageLocked(s, *d.held);\n  d.held->pp_strip = leaving;', '  SwapDepthImageLocked(s, *d.held, true);\n  d.held->pp_strip = leaving;'),
     ('  const bool ok = DrawHandedResolveLocked(&image, d, src, words);\n  SwapDepthImageLocked(image, *d.held, true);', '  const bool ok = DrawHandedResolveLocked(&image, d, src, words);\n  SwapDepthImageLocked(image, *d.held);'),
     # port 1625: as it was (a drawn resolve into a texture that had taken an image told no bindings)
-    ('        ++g_texture_epoch;\n        BumpTextureBindings(*d);\n      } else {\n        MaterialiseLocked(*d, false);', '      } else {\n        MaterialiseLocked(*d, false);'),
+    ('    ++g_texture_epoch;\n    BumpTextureBindings(*d);\n  } else {\n    MaterialiseLocked(*d, false);', '  } else {\n    MaterialiseLocked(*d, false);'),
+    # port 2354: as it was; and a part drawn as if it were the whole
+    ('      else\n        EndHeldForDrawnLocked(dest, src, dest_x, dest_y);\n', ''),
+    ('                      src.y2 - src.y1 >= int32_t(d->height);\n  if (covers) {', '                      true;\n  if (covers) {'),
 ]
 
 

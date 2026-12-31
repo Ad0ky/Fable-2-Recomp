@@ -52,6 +52,13 @@ MFLR = re.compile(r'^\t((?:ctx\.)?r\d+)\.u64 = ctx\.lr;$')
 MTLR = re.compile(r'^\tctx\.lr = ((?:ctx\.)?r\d+)\.u64;$')
 LR_SLOT = re.compile(r'^\tREX_STORE_D_U32\(ctx\.r1\.u32, -8, ((?:ctx\.)?r\d+)\.u32\);$')
 NV_SAVE = re.compile(r'^\tREX_STORE_D_U64\(ctx\.r1\.u32, -\d+, ([rf])(\d+)\.u64\);$')
+# Port 2445 (DRVSF-NX, YottaImoto, 2026-12-20; 2026-12-30: any mention, not only an assignment, and marks made before are taken back): a save is
+# the first thing a function does with the register. One that a statement has named before holds a value the function itself puts below its frame:
+# Beautiful Katamari's sub_82549080 does `std r31,-144(r1); lfd f0,-144(r1)` to turn an integer into a float, and with REX_NV_SAVES_ELIDE the
+# float was what lay there. RENUT_FRAME_LIVE_SAVES=0: every such store is taken for a save, as before.
+LIVE_SAVES = os.environ.get('RENUT_FRAME_LIVE_SAVES', '1') != '0'
+NV_DEAD = re.compile(r'^\tREX_DEAD_SAVE\((REX_STORE_D_U64\((?:ctx\.r1|r1l)\.u32, -\d+, ([rf]\d+)\.u64\))\);$')
+NV_NAMED = re.compile(r'(?<![\w.])([rf](?:1[4-9]|2\d|3[01]))\b')
 CHAIN = re.compile(r'^\tREX_STORE_U32\(ea, ctx\.r1\.u32\);$')
 LR_DATA = re.compile(r'ctx\.lr = 0x|old_lr|REX_CALL_INDIRECT_FUNC\(uint32_t\(')
 LRL = re.compile(r'^b\w*lrl$')
@@ -138,7 +145,7 @@ def main():
     pchs = [f for f in os.listdir(a.gen) if f.endswith('_pch.h')]
     if not files or len(pchs) != 1:
         sys.exit('ERROR (post-codegen patch): frame_traffic: no *_recomp.N.cpp or no single *_pch.h in %s' % a.gen)
-    stats = dict(functions=0, lr_functions=0, mflr=0, mtlr=0, lr_saves=0, nv_saves=0, chains=0, lr_data=0, changed=0,
+    stats = dict(functions=0, lr_functions=0, mflr=0, mtlr=0, lr_saves=0, nv_saves=0, nv_live=0, chains=0, lr_data=0, changed=0,
                  already=0)
     # blur-nx (2026-11-16, the 15 ms batch, #145): a function only reads its OWN frame's back chain (the cases
     # chain_read below keeps). Another function's would be read only through a chain value: a load at an offset from
@@ -188,6 +195,7 @@ def main():
                 stats['lr_functions'] += 1
             frame_seen = False  # the first stwu r1: the saves the compiler makes come before it
             straight = True     # still in the entry's straight line (no label, no branch)
+            named, just = set(), []  # port 2445: the registers the statements before this one have named; this one's
             k = i + 1
             while k < j:
                 line = lines[k]
@@ -202,6 +210,9 @@ def main():
                         frame_seen = True
                     k += 1
                     continue
+                if LIVE_SAVES and not frame_seen and straight:
+                    named.update(just)
+                    just = [] if line.startswith('\tPPC') else NV_NAMED.findall(line)
                 if s.startswith('loc_') or s.startswith('goto ') or s.startswith('if (') or s.startswith('return'):
                     straight = False
                 if not lr_data:
@@ -227,8 +238,14 @@ def main():
                         continue
                 m = NV_SAVE.match(line)
                 if m and not frame_seen and straight and 14 <= int(m.group(2)) <= 31:
-                    new[k] = '\tREX_DEAD_SAVE(' + s.rstrip(';') + ');'
-                    stats['nv_saves'] += 1
+                    if m.group(1) + m.group(2) in named:
+                        stats['nv_live'] += 1
+                    else:
+                        new[k] = '\tREX_DEAD_SAVE(' + s.rstrip(';') + ');'
+                        stats['nv_saves'] += 1
+                elif not frame_seen and straight and (m := NV_DEAD.match(line)) and m.group(2) in named:
+                    new[k] = '\t' + m.group(1) + ';'
+                    stats['nv_live'] += 1
                 k += 1
             i = j + 1
         if new != lines:
@@ -244,10 +261,10 @@ def main():
         if not a.check:
             open(pch, 'w', encoding='utf-8', newline='\n').write(text.replace(anchor, MACROS + anchor, 1))
     print('frame_traffic%s: %d functions (%d where the link register is data, left alone); link register: %d mflr '
-          'with their %d saves and %d mtlr; %d saves of non-volatile locals; %d back-chain stores marked (kept unless '
+          'with their %d saves and %d mtlr; %d saves of non-volatile locals (%d stores of a value left alone); %d back-chain stores marked (kept unless '
           'REX_BACK_CHAIN_ELIDE); %d files changed, %d statements already in the new form' %
           (' (check only)' if a.check else '', stats['functions'], stats['lr_data'], stats['mflr'], stats['lr_saves'],
-           stats['mtlr'], stats['nv_saves'], stats['chains'], stats['changed'], stats['already']))
+           stats['mtlr'], stats['nv_saves'], stats['nv_live'], stats['chains'], stats['changed'], stats['already']))
 
 
 if __name__ == '__main__':

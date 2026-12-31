@@ -38,7 +38,7 @@ once more. Without it both looks can come before both stores: nobody wakes for t
 RENUT_GUEST_CAS_FIXED=OFF with blur_guest_cas_relaxed = false and banjo_cpu_guest_cas_no_barrier = false gives every compare-and-swap,
 sum and exchange of the game a full order.
 
-  python tools/second_reads.py --gen app/generated [--order FILE] [--check] [--restore]
+  python tools/second_reads.py --gen app/generated [--order FILE [--order-only]] [--check] [--restore]
 
 Run right before the liveness and the copies (tools/post_codegen.py), so that the steps before it see the text they know and the
 copies take the form. Takes its own work back out first. RENUT_SECOND_READS=0: only the order list. -DREX_SECOND_READS_OFF: the
@@ -76,6 +76,9 @@ OURS = re.compile(r'\bREX_LOADV_((?:D_)?U(?:8|16|32|64))\(')
 MARK = '\t//(tools/second_reads.py)'
 FENCE = '\tREX_GUEST_LWSYNC();'
 FULL = '\tREX_GUEST_SYNC();'  # port 2053 (@sync)
+# A tree that tools/guest_fences.py has not been over (pgr4-nx, 2026-12-30: Geometry Wars' code beside the game's) has no such macros: the
+# generator's own form of the two instructions.
+PLAIN = {FENCE: '\tstd::atomic_thread_fence(std::memory_order_acq_rel);', FULL: '\tstd::atomic_thread_fence(std::memory_order_seq_cst);'}
 
 MARKER = '// renut-ultimate: the second reads of a word (tools/second_reads.py, port 1037)\n'
 END = '// (end of tools/second_reads.py)\n'
@@ -219,7 +222,7 @@ def rewrite(body, done):
 def restore(lines):
     out = []
     for k, l in enumerate(lines):
-        if l == MARK or (l in (FENCE, FULL) and k and lines[k - 1] == MARK):
+        if l == MARK or (l in (FENCE, FULL, *PLAIN.values()) and k and lines[k - 1] == MARK):
             continue
         out.append(OURS.sub(r'REX_LOAD_\1(', l) if 'REX_LOADV_' in l else l)
     return out
@@ -239,8 +242,9 @@ def read_order(path):
     return order
 
 
-def fences(name, body, wanted):
-    """The body with the lwsync (@sync: the sync) of each of `wanted` ((which, text) of this function) in front of its instruction."""
+def fences(name, body, wanted, plain=False):
+    """The body with the lwsync (@sync: the sync) of each of `wanted` ((which, text) of this function) in front of its instruction.
+    plain: in the generator's own form."""
     count, out, todo = collections.Counter(), [], {}
     for n, text in wanted:
         full = text.endswith(' @sync')
@@ -252,14 +256,15 @@ def fences(name, body, wanted):
             text = re.sub(r'\s+', ' ', line[4:].strip())
             count[text] += 1
             if (count[text], text) in todo:
-                out += [MARK, todo.pop((count[text], text))]
+                fence = todo.pop((count[text], text))
+                out += [MARK, PLAIN[fence] if plain else fence]
         out.append(line)
     if todo:
         sys.exit('second_reads: %s has no %s (app/config/guest_order.txt)' % (name, ', '.join('%s #%d' % (t, n) for n, t in sorted(todo))))
     return out
 
 
-def file_text(text, on, order, done):
+def file_text(text, on, order, done, plain=False):
     lines = text.split('\n')
     if 'REX_LOADV_' in text or MARK in text:
         lines = restore(lines)
@@ -279,7 +284,7 @@ def file_text(text, on, order, done):
             body = rewrite(body, done)
             done['functions'] += done['loads'] > before
         if m.group(1) in order:
-            body = fences(m.group(1), body, order[m.group(1)])
+            body = fences(m.group(1), body, order[m.group(1)], plain)
             done['fences'] += len(set(order[m.group(1)]))
         out += body
         i = end + 1
@@ -312,22 +317,24 @@ def main():
     ap.add_argument('--order', default='')
     ap.add_argument('--check', action='store_true', help='count only')
     ap.add_argument('--restore', action='store_true')
+    ap.add_argument('--order-only', action='store_true', help='the order list alone: no load changes, and nothing in the header')
     a = ap.parse_args()
     order = {} if a.restore else read_order(a.order)
-    on = os.environ.get('RENUT_SECOND_READS', '1') != '0' and not a.restore
+    on = os.environ.get('RENUT_SECOND_READS', '1') != '0' and not a.restore and not a.order_only
+    plain = not any('define REX_GUEST_LWSYNC' in open(p, encoding='utf-8').read() for p in glob.glob(os.path.join(a.gen, '*_pch.h')))
     done, files, met = collections.Counter(), 0, set()
     paths = sorted(p for p in glob.glob(os.path.join(a.gen, '*_recomp.*.cpp')))
     for path in paths:
         text = open(path, encoding='utf-8', newline='').read()
         met |= {n for n in order if 'DEFINE_REX_FUNC(%s)' % n in text}
-        new = file_text(text, on, {n: v for n, v in order.items() if n in met}, done)
+        new = file_text(text, on, {n: v for n, v in order.items() if n in met}, done, plain)
         if new != text:
             files += 1
             if not a.check:
                 open(path, 'w', encoding='utf-8', newline='').write(new)
     if set(order) - met:
         sys.exit('second_reads: app/config/guest_order.txt names functions this tree does not have: %s' % ', '.join(sorted(set(order) - met)))
-    if on or order:
+    if (on or order) and not a.order_only:
         put_macros(a.gen, a.check)
     if a.restore:
         print('second_reads --restore: %d files' % files)

@@ -30,7 +30,9 @@ ASKED = {
     'Mua2ScaledFixed16(surface)': 'Fixed16SnormOn()',
     'AsuraFixed16BiasOn()': 'AsuraFixed16BiasOn()',
     'S4ep2ResolveClamp7e3On()': 'S4ep2ResolveClamp7e3On()',
+    'TdResolve7e3RangeOn()': 'TdResolve7e3RangeOn()',
     'StackedAliasOn()': 'StackedAliasOn()',
+    'biased_slot != kInvalidDescriptor && REXCVAR_GET(renut_fixed16_biased_clamp)': None,  # (port 2362: made with a bias alone)
     'banjo::renut_gpu::ResolveExpBiasOn()': None,  # (the bias itself: flags >> 26)
 }
 # The other places that name kUsual, whole, with the terms they rest on.
@@ -38,7 +40,8 @@ ELSE = [
     ('if constexpr (kUsual)\n    dest_level = dest_slice = 0;', []),
     ('(kUsual ? g_by_base_seen && FetchByBaseCensusOn() : FetchByBaseKeeping())', ['FetchByBaseOn()']),
     ('kUsual || S4CaptureActive() ? nullptr : FusedEncodeSourceLocked(', ['GearsFusedFp10On()']),
-    ('if (kUsual && NothingToCarryLocked(surface, PassWord())) {\n      } else if (!fused_from)\n        SyncColorViewLocked(surface);',
+    ('if (kUsual && NothingToCarryLocked(surface, PassWord())) {\n      } else if (!fused_from) {\n        if (dest->handed_from == surface) [[unlikely]]\n'
+     '          g_overwritten_by_resolve = OverwrittenByResolveLocked(c);\n        SyncColorViewLocked(surface);\n        g_overwritten_by_resolve = nullptr;\n      }',
      ['AsuraViewSync32bppOn()', 'EdramInheritViewSyncOn()']),
     ('const float exp_scale = kUsual ? 1.0f : std::ldexp(1.0f, exp_bias);', []),
     ('HbResolveScope<!kUsual> hb_rs;', ['::renut::gpu::host_batch::CensusOn()']),

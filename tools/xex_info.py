@@ -16,9 +16,13 @@ KEYS = {
     0x000103FF: 'import_libraries',
     0x000183FF: 'original_pe_name',
     0x000200FF: 'static_libraries',
-    0x00020104: 'default_stack_size',
-    0x00020200: 'default_filesystem_cache_size',
-    0x00020301: 'default_heap_size',
+    0x00018002: 'checksum_timestamp',
+    # Port 2401 (legomovie-nx, 16bryxn, 2026-12-22): each of these three had the next one's name (sdk's xex2_info.h).
+    0x00020104: 'tls_info',
+    0x00020200: 'default_stack_size',
+    0x00020301: 'default_filesystem_cache_size',
+    0x00020401: 'default_heap_size',
+    0x00028002: 'page_heap_size_and_flags',
     0x00030000: 'system_flags',
     0x00040006: 'execution_info',
     0x00040201: 'title_workspace_size',
@@ -79,6 +83,9 @@ def main(path):
             vs = lambda v: f'{v >> 28}.{(v >> 24) & 15}.{(v >> 8) & 0xFFFF}.{v & 0xFF}'
             print(f'  delta patch: target version {vs(tv)} source version {vs(sv)} digest_source {body[8:28].hex()}')
             print(f'    image_key_source {body[28:44].hex()} size_of_target_headers {struct.unpack_from(">I", body, 44)[0]:#x}')
+        elif name == 'tls_info' and len(body) >= 16:
+            slots, raw, size, raw_size = struct.unpack_from('>4I', body, 0)
+            print(f'  {name}: {slots} slots, data at {raw:#x}, {size:#x} bytes, {raw_size:#x} of them in the image')
         elif name == 'file_format_info':
             enc, comp = struct.unpack_from('>HH', body, 0)
             print(f'  {name}: encryption {enc} compression {comp} ({len(body)} bytes)')

@@ -70,6 +70,7 @@ inline bool SharedDeclarationsOn() { return g_on; }
 struct SharedDeclaration;
 struct GuestDevice { u32 declaration; u32 U32(u32) const { return declaration; } };
 struct DrawCall { u32 own_declaration = 0; };
+inline const VertexDeclarationRecord *ReadStreamsOf(const VertexDeclarationRecord *d, ShaderRecord &, const DrawCall &) { return d; }  // (port 2447: read_streams_test.py)
 struct Video { static u32 GuestDevice() { return 1; } };
 constexpr u32 kDeviceDeclarationOffset = 100000;
 VertexDeclarationRecord g_set, *g_last_declaration = nullptr; u32 g_last_declaration_va = 0;

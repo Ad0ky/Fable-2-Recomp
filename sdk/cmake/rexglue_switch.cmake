@@ -3,8 +3,9 @@
 #
 #   rexglue_switch_configure_target(<target> [GPU_PLUGINS ...])
 #       what rexglue_configure_target does on Switch
-#   rexglue_switch_add_nro(<target> [NAME ..] [AUTHOR ..] [VERSION ..] [ICON ..])
-#       packages <target>.nro next to the executable
+#   rexglue_switch_add_nro(<target> [NAME ..] [AUTHOR ..] [VERSION ..] [ICON ..] [ZSTD_DIR ..])
+#       packages <target>.nro next to the executable. With ZSTD_DIR (zstd's lib folder) it is the packed one
+#       (REXGLUE_NRO_PACK), and <target>_unpacked.nro stands beside it
 #
 # Requires the switch-devkitA64.cmake toolchain (DEVKITPRO, compiler, specs) and
 # REXGLUE_SWITCH_NVK_SDK pointing at the Mesa Horizon SDK.
@@ -17,6 +18,10 @@ option(REXGLUE_NACP_SCRIPT "nacptool through rexglue_nacp.cmake, no shell (a tit
 # OFF: every std::mutex and clock call is the library's (sdk/src/core/CMakeLists.txt leaves the files out too), and newlib's second
 # printf and scanf come back (port 1925).
 option(REXGLUE_SWITCH_LIBRARY_CALLS "std::mutex and the C++ clocks in one step each (port 1489, library_calls_switch.cpp)" ON)
+# Port 2257: the NRO as a small loader with the program packed inside (sdk/switch_pack; mf2_nx 0.3.0's idea): about 0.4 of the size, and the
+# program on 2 MB blocks without a second copy of it in memory. OFF, or no Python or zstd: <target>.nro is the plain one.
+option(REXGLUE_NRO_PACK "Pack the NRO (sdk/switch_pack)" ON)
+set(REXGLUE_NRO_PACK_LEVEL 19 CACHE STRING "zstd level of the packed NRO, 1 to 22 (19: about 15 s a link; 3: one second, a fifth larger)")
 option(DMC_NACP_UTF8 "The NRO's title, author and version in UTF-8 (patch_nacp_utf8.py after nacptool)" ON)
 
 set(REXGLUE_SWITCH_NVK_SDK "" CACHE PATH
@@ -89,6 +94,8 @@ if(NOT TARGET rexglue_switch_startup)
         "${CMAKE_CURRENT_LIST_DIR}/../src/ui/switch_crash_hooks.c"
         # kameo-nx (2026-11-05): the NRO's code on 2 MB blocks.
         "${CMAKE_CURRENT_LIST_DIR}/../src/ui/switch_code_blocks.cpp"
+        # Port 2257: what the packed NRO's loader tells the program.
+        "${CMAKE_CURRENT_LIST_DIR}/../src/ui/switch_program_pack.cpp"
         # Port 1018 (sims3-nx): a relaunch, or an exit to the dashboard, through the system.
         "${CMAKE_CURRENT_LIST_DIR}/../src/ui/switch_restart.cpp"
         "${CMAKE_CURRENT_LIST_DIR}/../src/ui/switch_perf.cpp"
@@ -120,7 +127,9 @@ if(NOT TARGET rexglue_switch_startup)
         "LINKER:--wrap=svcSleepThread,--wrap=svcSetThreadCoreMask"
         # blur-nx (2026-11-23, the boot crash): deko3d's aborts write rex_crash.log and leave a record on the stack
         # (switch_perf.cpp, __wrap_diagAbortWithResult).
-        "LINKER:--wrap=diagAbortWithResult")
+        "LINKER:--wrap=diagAbortWithResult"
+        # Port 2434 (fc4-nx): the kernel's refusal to wait for a lock's owner, before libnx breaks (switch_perf.cpp).
+        "LINKER:--wrap=svcArbitrateLock")
     if(REXGLUE_SWITCH_LIBRARY_CALLS)  # port 1489: std::mutex in one step (sdk/src/core/library_calls_switch.cpp)
         target_link_options(rexglue_switch_startup INTERFACE
             "LINKER:--wrap=pthread_mutex_lock,--wrap=pthread_mutex_unlock,--wrap=pthread_mutex_trylock"
@@ -246,8 +255,31 @@ const bool kRegistered = (RexSwitchRegisterStaticModule("@target_name@",
         "cmake_language(DEFER CALL target_sources ${ARG_HOST} PRIVATE \"${_object}\" \"${_register}\")")
 endfunction()
 
+# Port 2257: the packed NRO's loader, made once a build folder. Sets <out> to its file. Its own flags: it is no part of the program.
+function(_rexglue_switch_pack_loader zstd_dir out)
+    set(_src "${_REXGLUE_SWITCH_CMAKE_DIR}/../switch_pack")
+    set(_dir "${CMAKE_CURRENT_BINARY_DIR}/rex_pack_loader")
+    file(MAKE_DIRECTORY "${_dir}")
+    set(_sources "${_src}/start.S" "${_src}/loader.c")
+    foreach(_file decompress/zstd_decompress decompress/zstd_decompress_block decompress/huf_decompress decompress/zstd_ddict
+                  common/entropy_common common/fse_decompress common/zstd_common common/error_private common/xxhash)
+        list(APPEND _sources "${zstd_dir}/${_file}.c")
+    endforeach()
+    add_custom_command(OUTPUT "${_dir}/loader.bin"
+        COMMAND "${CMAKE_C_COMPILER}" -std=gnu11 -O2 -march=armv8-a+crc -mtune=cortex-a57 -fPIE -mcmodel=small -fvisibility=hidden
+            -ffunction-sections -fdata-sections -fno-asynchronous-unwind-tables -fno-stack-protector -Wall -Wno-psabi
+            -DZSTD_DISABLE_ASM -DZSTD_LEGACY_SUPPORT=0 -DZSTD_TRACE=0 -DZSTD_STRIP_ERROR_STRINGS "-I${zstd_dir}" "-I${_src}/../include" ${_sources}
+            -nostartfiles -nostdlib -pie "-Wl,-T,${_src}/loader.ld,--no-dynamic-linker,--gc-sections,-z,max-page-size=4096" -lc -lgcc
+            -o "${_dir}/loader.elf"
+        COMMAND "${CMAKE_OBJCOPY}" -O binary -j .text -j .rodata -j .data "${_dir}/loader.elf" "${_dir}/loader.bin"
+        DEPENDS ${_sources} "${_src}/loader.h" "${_src}/loader.ld" "${_src}/../include/rex/switch_program_pack.h"
+        COMMENT "The packed NRO's loader"
+        VERBATIM)
+    set(${out} "${_dir}/loader.bin" PARENT_SCOPE)
+endfunction()
+
 function(rexglue_switch_add_nro target_name)
-    cmake_parse_arguments(ARG "" "NAME;AUTHOR;VERSION;ICON" "" ${ARGN})
+    cmake_parse_arguments(ARG "" "NAME;AUTHOR;VERSION;ICON;ZSTD_DIR" "" ${ARGN})
     if(NOT ARG_NAME)
         set(ARG_NAME "${target_name}")
     endif()
@@ -302,6 +334,27 @@ function(rexglue_switch_add_nro target_name)
         set(_nacp_create_cmd COMMAND "${REXGLUE_NACPTOOL}" --create "${ARG_NAME}" "${ARG_AUTHOR}" "${ARG_VERSION}"
             "${_dir}/${target_name}.nacp")
     endif()
+    # Port 2257: the plain NRO first, then the packed one from it. Exit code 3 of pack_nro.py (no zstd in this Python or on the PATH) is left
+    # to pack_nro.cmake: the plain NRO then stands under both names, with a warning.
+    set(_nro "${_dir}/${target_name}.nro")
+    set(_pack_cmd)
+    if(REXGLUE_NRO_PACK AND ARG_ZSTD_DIR)
+        if(NOT Python3_EXECUTABLE)
+            find_package(Python3 COMPONENTS Interpreter QUIET)
+        endif()
+        if(Python3_EXECUTABLE AND EXISTS "${ARG_ZSTD_DIR}/decompress/zstd_decompress.c")
+            _rexglue_switch_pack_loader("${ARG_ZSTD_DIR}" _loader)
+            add_custom_target(${target_name}_pack_loader DEPENDS "${_loader}")
+            add_dependencies(${target_name} ${target_name}_pack_loader)
+            set_property(TARGET ${target_name} APPEND PROPERTY LINK_DEPENDS "${_loader}"
+                "${_REXGLUE_SWITCH_CMAKE_DIR}/../switch_pack/pack_nro.py")
+            set(_nro "${_dir}/${target_name}_unpacked.nro")
+            set(_pack_cmd COMMAND "${CMAKE_COMMAND}" "-DPYTHON=${Python3_EXECUTABLE}" "-DPLAIN=${_nro}" "-DOUT=${_dir}/${target_name}.nro"
+                "-DLOADER=${_loader}" "-DLEVEL=${REXGLUE_NRO_PACK_LEVEL}" -P "${_REXGLUE_SWITCH_CMAKE_DIR}/pack_nro.cmake")
+        else()
+            message(WARNING "rexglue: no Python or no zstd source: ${target_name}.nro is not packed (REXGLUE_NRO_PACK)")
+        endif()
+    endif()
     add_custom_command(TARGET ${target_name} POST_BUILD
         ${_nacp_create_cmd}
         ${_nacp_patch_cmd}
@@ -309,7 +362,8 @@ function(rexglue_switch_add_nro target_name)
             "${_dir}/${target_name}.stripped.elf"
         COMMAND "${CMAKE_STRIP}" --strip-all "${_dir}/${target_name}.stripped.elf"
         COMMAND "${REXGLUE_ELF2NRO}" "${_dir}/${target_name}.stripped.elf"
-            "${_dir}/${target_name}.nro" "--nacp=${_dir}/${target_name}.nacp" "--icon=${ARG_ICON}"
+            "${_nro}" "--nacp=${_dir}/${target_name}.nacp" "--icon=${ARG_ICON}"
+        ${_pack_cmd}
         COMMENT "Packaging ${target_name}.nro"
         VERBATIM)
 endfunction()

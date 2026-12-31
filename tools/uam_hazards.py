@@ -12,7 +12,9 @@ Reads the Maxwell control codes of DKSH files over every path of the program:
                       world, while every other check passed
 
 The emulator has no latencies and the IR comparison (tools/nvir_equiv.py) sees no control codes, so neither finds these.
-Of a full texture instruction's register tuples only the first source register is checked. Beside fh1-nx's: compute shaders
+banjo-nx (2026-12-30): every source register of a texture instruction is looked at (before: the first of each field, and a short
+fetch of a target from 8 on, an array, a cube or a volume, was not known at all: its target reaches into bit 56). uam's shared
+barriers and shared coordinates change what these registers wait for. Beside fh1-nx's: compute shaders
 (no program header before the code), the bindless and gathered texture forms, SHFL, FSWZADD, integer multiplies, the geometry
 stage's and the local memory's instructions; an opcode that is not in the table is counted and its results are left alone.
 
@@ -71,15 +73,18 @@ for _mask, _value, _name in (
         (0xfff0, 0xe2b0, 'PCNT'), (0xfff0, 0xe300, 'EXIT'), (0xfff0, 0xe320, 'RET'), (0xfff0, 0xe330, 'KIL'),
         (0xfff0, 0xe340, 'BRK'), (0xfff0, 0xe350, 'CONT'), (0xfff8, 0xf0f8, 'SYNC'), (0xfff8, 0xf0a8, 'BAR'),
         (0xfff8, 0xef98, 'MEMBAR'),
-        (0xff00, 0xd000, 'TLDS16'), (0xff00, 0xd200, 'TLDS'), (0xff00, 0xda00, 'TLDS'), (0xff00, 0xd800, 'TEXS'),
+        (0xfe00, 0xd000, 'TEXS'), (0xfe00, 0xd200, 'TLDS'), (0xfe00, 0xda00, 'TLDS'), (0xfe00, 0xd800, 'TEXS'),
         (0xff00, 0xdf00, 'TLD4S'), (0xfff8, 0xdf48, 'TXQ'), (0xfff8, 0xdf50, 'TXQ'), (0xfff8, 0xdf58, 'TMML'),
-        (0xfff8, 0xdf60, 'TMML'), (0xf800, 0xc000, 'TEX'), (0xff38, 0xdeb8, 'TEX'), (0xff00, 0xdc00, 'TLD'),
-        (0xff38, 0xdd38, 'TLD'), (0xfc00, 0xc800, 'TLD4'), (0xfff8, 0xdef8, 'TLD4'), (0xff78, 0xde38, 'TXD'),
-        (0xff78, 0xde78, 'TXD')):
+        (0xfff8, 0xdf60, 'TMML'), (0xf800, 0xc000, 'TEX'), (0xfff8, 0xdeb8, 'TEX'), (0xff00, 0xdc00, 'TLD'),
+        (0xff38, 0xdd38, 'TLD'), (0xfc00, 0xc800, 'TLD4'), (0xfff8, 0xdef8, 'TLD4'), (0xfff8, 0xde38, 'TXD'),
+        (0xfff8, 0xde78, 'TXD')):
     _add(_mask, _value, _name)
 
 FULL_TEXTURES = {'TEX', 'TLD', 'TLD4', 'TXD', 'TXQ', 'TMML'}
-SHORT_TEXTURES = {'TEXS', 'TLDS', 'TLDS16', 'TLD4S'}
+SHORT_TEXTURES = {'TEXS', 'TLDS', 'TLD4S'}
+# the short fetches' source registers by target (bits 53-56): (from the first field's on, from the second's on)
+SHORT_SOURCES = {'TEXS': {0: (1, 0), 1: (1, 1), 2: (1, 1), 5: (2, 2), 9: (2, 2), 13: (2, 2)},
+                 'TLDS': {0: (1, 0), 1: (1, 1), 2: (1, 1), 8: (1, 2), 12: (2, 2)}}
 # results that come through a barrier (TargetGM107::isBarrierRequired)
 VARIABLE = FULL_TEXTURES | SHORT_TEXTURES | {
     'IPA', 'MUFU', 'F2F', 'F2I', 'I2F', 'I2I', 'POPC', 'BFIND', 'IMUL', 'IMUL32I', 'IMAD', 'LDC', 'LDL', 'LDS', 'LDG',
@@ -114,6 +119,32 @@ def instructions(dksh):
                 return out
             out.append((w, (codes >> (21 * i)) & 0x1fffff))
     raise ValueError('the code has no end')
+
+
+def fetch_sources(w, base):
+    """(how many registers a texture instruction reads from its first source register on, how many from its second): banjo-nx, 2026-12-30."""
+    bit = lambda k: (w >> k) & 1
+    if base == 'TLD4S':  # two coordinates, a value to compare with, offsets
+        return {2: (1, 1), 3: (2, 1), 4: (2, 2)}[2 + bit(50) + bit(51)]
+    if base in SHORT_SOURCES:
+        return SHORT_SOURCES[base].get((w >> 53) & 15, (2, 1))
+    high = w >> 48
+    bound = high >> 11 in (0xc000 >> 11, 0xc800 >> 11) or high >> 8 == 0xdc or high & 0xfff8 in (0xde38, 0xdf58, 0xdf48)
+    if base == 'TXQ':
+        return (1 if bound else 2, 0)
+    coordinates = min(((w >> 29) & 3) + 1, 3) + bit(28)
+    if base == 'TXD':  # (the handle first, the layer and the offsets in one after the coordinates, then the derivatives)
+        return min(((w >> 29) & 3) + 1, 3) + (bit(28) | bit(35)) + (not bound), 2 * min(((w >> 29) & 3) + 1, 3)
+    more = 0 if bound else 1
+    if base == 'TEX':
+        at = 54 if bound else 36
+        more += bit(at) + (((w >> (at + 1)) & 3) >= 2) + bit(50)
+    elif base == 'TLD':
+        more += bit(50) + bit(55) + bit(35)
+    elif base == 'TLD4':
+        at = 54 if bound else 36
+        more += bit(50) + (2 if bit(at + 1) else bit(at))
+    return coordinates, more
 
 
 def operands(w):
@@ -164,11 +195,13 @@ def operands(w):
         else:
             wr += [d] + ([d + 1] if (two or mask >= 4) and d != 255 else [])
             wr += ([d2] + ([d2 + 1] if mask == 4 else [])) if two else []
-        rd += [a, b]
+        first, second = fetch_sources(w, base)
+        rd += ([a + k for k in range(first)] if a != 255 else []) + ([b + k for k in range(second)] if b != 255 else [])
         return done()
     if base in FULL_TEXTURES:
         wr += [d + k for k in range(bin((w >> 31) & 15).count('1'))] if d != 255 else []
-        rd += [a] + ([b] if base != 'TXQ' else [])
+        first, second = fetch_sources(w, base)
+        rd += ([a + k for k in range(first)] if a != 255 else []) + ([b + k for k in range(second)] if b != 255 else [])
         return done()
     wr.append(d)
     if base in ('S2R', 'CS2R', 'MOV32I'):

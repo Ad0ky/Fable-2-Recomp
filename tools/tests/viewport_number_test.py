@@ -65,7 +65,7 @@ const ViewportState &ComputeViewport(const GuestDevice &d, const Targets &t) {
   const ViewportKey key{d.view, t.width};
   return m.count && SameBytes<sizeof(key)>(&key, &m.keys[m.last]) ? m.states[m.last] : ComputeViewportOther(d, t, key);
 }
-struct FastState { ViewportState viewport; uint64_t viewport_made = 0; Targets targets; size_t viewport_tiles = 0; u32 viewport_predication = 0, vp_serial = 0; bool valid = false; };
+struct FastState { ViewportState viewport; uint64_t viewport_made = 0; Targets targets; size_t viewport_tiles = 0; u32 viewport_tile = 0, viewport_predication = 0, vp_serial = 0; bool valid = false; };
 std::vector<int> g_tiles;
 u32 g_replay_predication = 0, g_serial = 0;
 struct { uint64_t viewport_kept = 0, viewport_made = 0; } g_fast_parts;
@@ -75,7 +75,8 @@ bool Ft(uint64_t w, u32 b) { return (w >> b) & 1; }
 void FdlVerifyViewportMade(const SharedConstants &, const ViewportState &, const ViewportState &) {}
 void FdlVerifyViewport(const ViewportState &, const ViewportState &) {}
 @NUMBER@
-struct Packet { u32 viewport_tiles = 0, viewport_predication = 0; ViewportState viewport; };
+u32 DrawTile(const GuestDevice &) { return 0; }  // port 2516: state_object_test.py's
+struct Packet { u32 viewport_tile = 0, viewport_tiles = 0, viewport_predication = 0; ViewportState viewport; };
 void Fast(FastState &f, SharedConstants &sc, const GuestDevice &device, const Targets &gathered, bool targets_changed, u32 fields, uint64_t ft) {
   const Targets &targets = targets_changed ? gathered : f.targets;
   const bool verify = false, pk_targets = false;

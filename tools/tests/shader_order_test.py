@@ -53,6 +53,7 @@ bool g_shared_records = true;
 struct { void Drop(u32) {} } g_recorded_shaders;  // banjo-nx (2026-12-30): what the ops name (recorded_shaders_test.py)
 bool ShaderRecordAheadOn() { return g_key; }  // banjo-nx (2026-12-29, A/B 4102): the record of the list's next one asked for ahead
 std::unordered_map<u32, std::unique_ptr<ShaderRecord>> g_registry;       // the ones created
+static void NoteUnknownShader(u32, RecordKind) {}  // (port 2322: only sets a flag for the hooks)
 template <typename T> T *FindRecord(u32 va, RecordKind kind) {
   auto it = g_registry.find(va);
   return it != g_registry.end() && it->second->kind == kind ? it->second.get() : nullptr;

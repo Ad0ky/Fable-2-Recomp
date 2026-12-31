@@ -95,6 +95,9 @@ namespace
     };
 
     ThreadSlot g_slots[MAX_THREADS];
+    // Port 2256 (Sonic Unleashed's deko3d port, 2026-12-31): zero is an unlocked libnx mutex, so it has no constructor. One that called mutexInit
+    // ran behind the start of a thread that registers itself here in a build with link-time optimisation (GCC runs the files' constructors in
+    // another order there): it took the lock from under that thread, which then waited for good.
     Mutex g_slotsMutex;
 
     // SwitchSlowFrameProfileMs. The records are written by the game thread (Video::Present) and read by the sampler; the
@@ -666,11 +669,6 @@ namespace
         }
         return -1;
     }
-
-    struct MutexInitializer
-    {
-        MutexInitializer() { mutexInit(&g_slotsMutex); }
-    } g_mutexInitializer;
 }
 
 void os::switch_cpu_profiler::RegisterCurrentThread(const char* name)

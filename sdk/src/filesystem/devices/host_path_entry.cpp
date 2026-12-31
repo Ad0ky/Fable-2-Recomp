@@ -27,6 +27,7 @@
 #include <rex/filesystem/opus_pcm.h>
 #include <rex/filesystem/rename_rule.h>  // port 1015
 #include <rex/filesystem/sfd_hevc.h>
+#include <rex/filesystem/write_behind.h>  // port 2592
 #include <rex/filesystem/xmo.h>  // culdcept-nx / sasrt-nx (2026-11-21)
 #include <rex/logging.h>
 #include <rex/math.h>
@@ -359,9 +360,20 @@ X_STATUS HostPathEntry::Open(uint32_t desired_access, File** out_file) {
                    rex::path_to_utf8(host_path_), dropped, file_handle ? "opened" : "failed again");
     }
   }
+  // Port 2592: a file of the utility partition is written from memory. One that does not open while its last writes still wait (with
+  // filesystem_shared_handles off Horizon refuses a second handle): they go to the card first.
+  const bool write_behind = static_cast<HostPathDevice*>(device_)->write_behind();
+  if (write_behind && !file_handle) {
+    RetireWriteBehind(host_path_, /*keep=*/true);
+    file_handle = rex::filesystem::FileHandle::OpenExisting(
+        host_path_, desired_access, static_cast<HostPathDevice*>(device_)->allow_share_delete());
+  }
   if (!file_handle) {
     // TODO(benvanik): pick correct response.
     return X_STATUS_NO_SUCH_FILE;
+  }
+  if (write_behind && !packed()) {
+    file_handle = WrapWriteBehind(host_path_, std::move(file_handle));
   }
   if (lz4_blocks_) {
     file_handle = OpenLz4Blocks(std::move(file_handle));  // logs why when it is not a valid .lz4b file
@@ -398,12 +410,18 @@ std::unique_ptr<memory::MappedMemory> HostPathEntry::OpenMapped(memory::MappedMe
   if (packed()) {
     return nullptr;  // rr6-nx: the host file is the packed one
   }
+  if (static_cast<HostPathDevice*>(device_)->write_behind()) {
+    RetireWriteBehind(host_path_, /*keep=*/true);  // port 2592: a mapping reads the card
+  }
   return memory::MappedMemory::Open(host_path_, mode, offset, length);
 }
 
 bool HostPathEntry::Truncate() {
   if (is_read_only() || (attributes_ & kFileAttributeDirectory)) {
     return false;
+  }
+  if (static_cast<HostPathDevice*>(device_)->write_behind()) {
+    DiscardWriteBehind(host_path_);  // port 2592
   }
 #if REX_PLATFORM_SWITCH
   // Port 203 (sims3-nx's): a file that is already open is truncated through its one Horizon handle.
@@ -459,6 +477,9 @@ std::unique_ptr<Entry> HostPathEntry::CreateEntryInternal(const std::string_view
 bool HostPathEntry::DeleteEntryInternal(Entry* entry) {
   auto full_path = host_path_ / rex::to_path(entry->name());
   std::error_code ec;  // avoid exception on remove/remove_all failure
+  if (static_cast<HostPathDevice*>(device_)->write_behind()) {
+    RetireWriteBehind(full_path, /*keep=*/false);  // port 2592: its own handle on the file is closed
+  }
   if (entry->attributes() & kFileAttributeDirectory) {
     // Delete entire directory and contents.
     auto removed = rex::filesystem::RemoveTree(full_path, ec);
@@ -505,6 +526,12 @@ X_STATUS HostPathEntry::RenameEntryInternal(const std::vector<std::string_view>&
         break;
     }
   }
+  if (static_cast<HostPathDevice*>(device_)->write_behind()) {  // port 2592
+    RetireWriteBehind(host_path_, /*keep=*/true);
+    if (replace) {
+      RetireWriteBehind(new_host_path, /*keep=*/false);
+    }
+  }
   if (replace) {
     std::error_code first_error;
     const bool replaced = ReplaceByRename(
@@ -536,7 +563,23 @@ X_STATUS HostPathEntry::RenameEntryInternal(const std::vector<std::string_view>&
   return X_STATUS_SUCCESS;
 }
 
+void HostPathEntry::KnownSize(size_t size) {
+  size_ = size;
+  allocation_size_ = rex::round_up(size, device()->bytes_per_sector());
+}
+
 void HostPathEntry::update() {
+  // Port 2592: while the file is written from memory its size is what the writes made it (KnownSize): the card does not know it, and
+  // asking it could wait for it.
+  if (static_cast<HostPathDevice*>(device_)->write_behind()) {
+    uint64_t end = 0;
+    if (WriteBehindKnows(host_path_, &end)) {
+      if (end > size_) {
+        KnownSize(size_t(end));
+      }
+      return;
+    }
+  }
   rex::filesystem::FileInfo file_info;
   if (!rex::filesystem::GetInfo(host_path_, &file_info)) {
     return;

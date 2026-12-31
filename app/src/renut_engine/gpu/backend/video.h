@@ -24,6 +24,7 @@
 
 #include "renut_engine/gpu/render/draw_epochs.h"  // port 1600: g_texture_slot_dims_epoch
 #include "renut_engine/gpu/render/upload_ring.h"
+#include "renut_engine/gpu/backend/scanout_rules.h"  // port 2250: ScreenBox
 
 namespace renut::gpu {
 
@@ -136,6 +137,7 @@ struct PresentImage {
   float gamma = 0.0f;  // banjo-nx (banjo_renut_diag_show_texture): the scan-out's exponent, 0 = the output gamma
   // vivapinata-nx (2026-11-12, vivapinata_present_lut): the texture holds 8-bit unorm channels (a load gives n / 255)
   bool unorm8 = false;
+  ScreenBox box;  // port 2250: where the console's scaler shows the frame (none: by its size)
 };
 
 using OverlayHook = std::function<void(plume::RenderCommandList *, plume::RenderFramebuffer *,
@@ -193,6 +195,7 @@ struct VideoState {
   std::unique_ptr<plume::RenderDescriptorSet> texture_set;
   std::unique_ptr<plume::RenderDescriptorSet> sampler_set;
   std::vector<bool> texture_slot_used;
+  std::vector<bool> texture_slot_retired;  // port 2328: given back, its frame not done yet
   uint32_t texture_slots_in_use = 0;  // dynamic slots taken (TextureSlotsInUseLocked)
   // ssasr-nx (2026-12-01, the Sunshine Tour shader work): each slot's level-0 query size (what the texture size buffer
   // has for it: width, height, depth or layers; deko3d only, zeros elsewhere), and a count of the changes to it
@@ -239,6 +242,7 @@ struct VideoState {
   // The guest texture the last Swap scanned out; stall presents (the guest not
   // presenting for a while) show it again rather than a black frame.
   uint32_t last_front_buffer = 0;
+  ScreenBox last_box;  // port 2250: the box it was shown in
   // Depth resolves (draw.cpp): [0] single-sampled source, [1] multisampled.
   std::unique_ptr<plume::RenderShader> depth_resolve_ps[2];
   std::unique_ptr<plume::RenderShader> resolve_copy_ps;  // banjo-nx (2026-10-18): DrawResolveCopy
@@ -273,6 +277,11 @@ struct VideoState {
   std::unique_ptr<plume::RenderShader> edram_inherit_ms_ms_ps;
   std::unordered_map<uint32_t, std::unique_ptr<plume::RenderPipeline>> edram_inherit_pipelines;
   std::unique_ptr<plume::RenderPipeline> depth_resolve_pipeline[2];
+  // banjo-nx (2026-12-30, banjo_gpu1_depth_resolve_short): the single-sampled one's shorter form for a D24FS8 target with its stencil; null: that one.
+  std::unique_ptr<plume::RenderShader> depth_resolve_f24_ps;
+  std::unique_ptr<plume::RenderPipeline> depth_resolve_f24_pipeline;
+  std::unique_ptr<plume::RenderShader> depth_samples_ps[2];  // port 2631 (renut_depth_view_of_samples): of a target with one sample, with more
+  std::unique_ptr<plume::RenderPipeline> depth_samples_pipeline[2];
   // banjo-nx (2026-10-19, banjo_renut_depth_words_lazy): the same with the words target's writes masked off.
   std::unique_ptr<plume::RenderPipeline> depth_resolve_float_pipeline[2];
   // sasrt-nx (2026-11-08, sasrt_gpu_depth_resolve_float_ps): the single-sampled depth-only pipeline with the float-only
@@ -303,6 +312,9 @@ struct VideoState {
   // shaders that read no other interpolator (pipeline.cpp); null when the key is off or not on deko3d.
   std::unique_ptr<plume::RenderShader> point_sprite_lean_gs;
   std::unique_ptr<plume::RenderShader> point_sprite_lean_noclip_gs;
+  // banjo-nx (2026-12-30, banjo_gpu1_point_gs): the same with TEXCOORD0, TEXCOORD1, COLOR0 and the point coordinate.
+  std::unique_ptr<plume::RenderShader> point_sprite_few_gs;
+  std::unique_ptr<plume::RenderShader> point_sprite_few_noclip_gs;
 
   // Layout of the recompiled guest shaders (see pipeline.h).
   std::unique_ptr<plume::RenderPipelineLayout> draw_layout;
@@ -486,6 +498,8 @@ public:
   // frame) plus the overlay, submit and present.
   // Port 957: 'swap' (the guest's Swap ordinal; 0: none) asks the present for display_sync's cadence hold just before the image is queued.
   static void Present(const PresentImage *image, uint64_t swap = 0);
+  // Port 2366: whether display_sync::NotePresented of the last Present's image is the command stage's, which makes the present. The thread of Present.
+  static bool PresentNoted();
   // banjo-nx (2026-10-20, banjo_renut_game_gamma): the device's corrected gamma ramp at a Swap (768 big-endian words,
   // red, green, blue: the 10-bit entry << 6, d3d/hooks/device.cpp StoreGamma); the present applies it when the key is
   // on. Any thread.

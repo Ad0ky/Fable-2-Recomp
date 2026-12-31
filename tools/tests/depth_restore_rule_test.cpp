@@ -178,6 +178,12 @@ int main() {
   std::printf("%ld reads the same, %ld times newer words; restores drawn %ld at once, %ld held\n", reads, newer,
               eager_drawn, lazy_drawn);
   Check(lazy_drawn < eager_drawn, "fewer restores");
+  // Port 2398: only the depth target of the last depth resolve, unwritten since, and only with the key.
+  Check(OwnResolveOverIt(true, true, 7, 7), "its own depth drawn back");
+  Check(!OwnResolveOverIt(false, true, 7, 7), "the key off");
+  Check(!OwnResolveOverIt(true, false, 7, 7), "another target's resolve is newer");
+  Check(!OwnResolveOverIt(true, true, 7, 8), "written since");
+  Check(!OwnResolveOverIt(true, true, 0, 0), "never resolved");
   std::printf(failures ? "%d FAILED\n" : "depth_restore_rule_test: all pass\n", failures);
   return failures ? 1 : 0;
 }

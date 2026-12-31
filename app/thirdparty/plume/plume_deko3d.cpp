@@ -9,6 +9,7 @@
 #include "plume_deko3d_compile_order.h"  // port 1132
 #include "plume_deko3d_program_mark.h"   // port 1285
 #include "plume_deko3d_program_end.h"
+#include "plume_deko3d_code_gap.h"       // port 2430
 #include "plume_row_alias_rule.h"        // port 1308
 
 #include <switch.h>
@@ -323,6 +324,13 @@ namespace plume {
     static Deko3DShaderCacheLookup g_cacheLookup;
     static Deko3DShaderCacheStore g_cacheStore;
     static Deko3DShaderCacheContains g_cacheContains;  // banjo-nx (2026-10-23)
+    static Deko3DShaderCacheLookup g_twinLookup;  // banjo-nx (2026-12-30, plume_deko3d_twins.h)
+    void SetDeko3DTwinCache(Deko3DShaderCacheLookup lookup) { g_twinLookup = std::move(lookup); }
+    void Deko3DSetTwins(uint32_t which, bool on) {
+        if (which & (kTwinOtherCode | kTwinOwnCode) && !g_twinLookup)
+            on = false;
+        on ? __atomic_fetch_or(&g_deko3dTwins, which, __ATOMIC_RELAXED) : __atomic_fetch_and(&g_deko3dTwins, ~which, __ATOMIC_RELAXED);
+    }
     void SetDeko3DShaderCacheContains(Deko3DShaderCacheContains contains) { g_cacheContains = std::move(contains); }
     void SetDeko3DShaderCache(Deko3DShaderCacheLookup lookup, Deko3DShaderCacheStore store) {
         g_cacheLookup = std::move(lookup);
@@ -509,6 +517,8 @@ namespace plume {
         case RenderFormat::R16G16_USCALED: size = DkVtxAttribSize_2x16; type = DkVtxAttribType_Uscaled; return true;
         case RenderFormat::R8G8B8A8_SSCALED: size = DkVtxAttribSize_4x8; type = DkVtxAttribType_Sscaled; return true;
         case RenderFormat::R8G8B8A8_USCALED: size = DkVtxAttribSize_4x8; type = DkVtxAttribType_Uscaled; return true;
+        case RenderFormat::R10G10B10A2_SSCALED_VERTEX: size = DkVtxAttribSize_10_10_10_2; type = DkVtxAttribType_Sscaled; return true;  // port 2316
+        case RenderFormat::R10G10B10A2_USCALED_VERTEX: size = DkVtxAttribSize_10_10_10_2; type = DkVtxAttribType_Uscaled; return true;
         default: return false;
         }
     }
@@ -1031,8 +1041,11 @@ namespace plume {
         if ((d.flags & RenderTextureFlag::DEPTH_TARGET) || d.multisampling.sampleCount > RenderSampleCount::COUNT_1 ||
             d.mipLevels > 1 || d.arraySize > 1 || rows >= d.height)
             return nullptr;
-        if (src->rowAlias && src->rowAliasRows == rows)
-            return src->rowAlias.get();
+        // Port 2520 (FNV-NX, CypherNoodle, 2026-12-30): one alias an image, for as long as the image lives. A destination of another height
+        // replaced it: the views kept of it (render/draw.cpp, handover_row_views: by their swizzle alone) then named a destroyed texture
+        // and had the first one's height, so the second destination was sampled stretched. Another height gets none: resolved by a copy.
+        if (src->rowAlias)
+            return src->rowAliasRows == rows ? src->rowAlias.get() : nullptr;
         if (!RowAliasFits(rows, d.height, g_deko3dOptions.rowAliasAnyRows))  // port 1308
             return nullptr;
         auto maker = [&](uint32_t height, DkImageLayout &layout) {
@@ -1310,50 +1323,9 @@ namespace plume {
     // (each product rounded as the GPU's FMUL rounds it, then to the nearest integer, ties to even): the size is known
     // only when all of them give the same integers. The factor's own product (a height times 1/720, which the compiler
     // folds) is the GPU's FMUL, made here the same way.
-    static float rcpRounded(float x) { return float(1.0 / double(x)); }  // 1/x correctly rounded (double, then single)
-
+    // (Port 2471: the work is Deko3DTexelStepSizeMake of plume_deko3d_texel_step.h.)
     bool Deko3DTexelStepSize(uint32_t width, uint32_t height, uint32_t code, uint32_t heights, uint32_t out[2]) {
-        out[0] = width;
-        out[1] = height;
-        if (width == 0 || height == 0 || width > (1u << 20) || height > (1u << 20))
-            return false;
-        if ((code & 7u) == 0)
-            return true;  // the factor 1.0: the size itself (the GPU's x / 1.0 is x, or rounds back to it)
-        volatile float c720 = rcpRounded(720.0f);  // the compiler's 1.0 / 720.0
-        float factor;
-        switch (code & 7u) {
-        case 1: factor = 0.666666686534881591796875f; break;
-        case 2: factor = 1.5f; break;
-        case 3: factor = 2.0f; break;
-        case 4: { volatile float h = float(heights & 0xFFFFu); factor = h * c720; break; }
-        case 5: factor = 4.0f; break;
-        case 6: { volatile float h = float(heights >> 16); factor = h * c720; break; }
-        default: factor = 1.33333337306976318359375f; break;
-        }
-        if (!(factor >= 1.17549435e-38f) || !std::isfinite(factor))
-            return false;
-        const float r0 = rcpRounded(factor);
-        const uint32_t dims[2] = {width, height};
-        for (uint32_t c = 0; c < 2; ++c) {
-            uint32_t first = 0;
-            float r = r0;
-            for (int k = 0; k < 8; ++k)
-                r = std::nextafter(r, 0.0f);
-            for (int k = -8; k <= 8; ++k) {
-                volatile float v = float(dims[c]) * r;  // the GPU's FMUL (round to nearest; no denormals here)
-                const float n = std::nearbyint(v);       // roundEven (the default rounding mode: ties to even)
-                if (!(n >= 1.0f) || n > 16777216.0f)
-                    return false;
-                const uint32_t u = uint32_t(n);
-                if (k == -8)
-                    first = u;
-                else if (u != first)
-                    return false;
-                r = std::nextafter(r, INFINITY);
-            }
-            out[c] = first;
-        }
-        return true;
+        return Deko3DTexelStepSizeMake(width, height, code, heights, out);
     }
 
     // ssasr-nx (2026-12-01): the console GPU's own reciprocals of 1 .. count (MUFU.RCP's bits), for the texel step's
@@ -1431,6 +1403,13 @@ namespace plume {
     const std::vector<uint32_t> *Deko3DShaderRawInputs(const RenderShader *shader) {
         const Deko3DShader *s = static_cast<const Deko3DShader *>(shader);
         return s && s->usage.rawInputs && Deko3DGetOptions().vsInputMask ? &s->usage.vertexInputs : nullptr;
+    }
+    const std::vector<uint32_t> *Deko3DShaderVertexInputs(const RenderShader *shader) {  // port 2447
+        const Deko3DShader *s = static_cast<const Deko3DShader *>(shader);
+        return s && s->stage == DkStage_Vertex && Deko3DGetOptions().vsInputMask ? &s->usage.vertexInputs : nullptr;
+    }
+    int Deko3DShaderAlphaTexel(const RenderShader *shader) {  // banjo-nx (2026-12-30)
+        return shader != nullptr ? static_cast<const Deko3DShader *>(shader)->usage.alphaTexel : -1;
     }
     const std::vector<uint32_t> *Deko3DShaderPreshader(const RenderShader *shader) {
         const Deko3DShader *s = static_cast<const Deko3DShader *>(shader);
@@ -2718,8 +2697,43 @@ namespace plume {
 
     void Deko3DDevice::retire(const Deko3DImageAlloc &image, DkMemBlock block) {
         std::lock_guard<std::mutex> lock(retireMutex);
-        retired.push_back({submitSerial.load(std::memory_order_acquire), image, block});
+        const uint64_t serial = retireRule.stamp(submitSerial.load(std::memory_order_acquire));  // port 2449
+        retireWaiting += serial == Deko3DRetireRule::Waits;
+        retired.push_back({serial, image, block, retireRule.begun});
         anythingRetired.store(true, std::memory_order_release);  // port 1666
+    }
+
+    // Port 2449 (fc4-nx, Steammaker212, 2026-12-30; plume_deko3d_retire_rule.h): a list begins; one goes (submitted, or its object does).
+    void Deko3DDevice::listBegins(uint64_t &number) {
+        if (!number && !Deko3DGetOptions().retireByList)
+            return;
+        std::lock_guard<std::mutex> lock(retireMutex);
+        if (Deko3DGetOptions().retireByList) {
+            retireRule.begins(number, submitSerial.load(std::memory_order_relaxed));
+        } else {
+            retireRule.closed(number);
+            number = 0;
+        }
+    }
+    void Deko3DDevice::listGoes(uint64_t number) {
+        std::lock_guard<std::mutex> lock(retireMutex);
+        retireRule.closed(number);
+    }
+    // At submission 'serial' (retireMutex held): what waited for a list begun before it, and none of those is open any more.
+    [[gnu::noinline]] void Deko3DDevice::stampWaiting(uint64_t serial) {
+        const uint32_t abandoned = retireRule.abandoned;
+        retireRule.submits(serial);
+        if (abandoned != retireRule.abandoned && retireRule.abandoned < 9) [[unlikely]]
+            logf("a command list was begun %llu submissions ago and never submitted: what was destroyed meanwhile no longer waits for it",
+                 (unsigned long long)Deko3DRetireRule::Abandoned);
+        const auto stamp = [&](auto &r) {
+            if (r.serial == Deko3DRetireRule::Waits && retireRule.passed(r.after))
+                r.serial = serial, retireWaiting--;
+        };
+        for (Retired &r : retired)
+            stamp(r);
+        for (PooledImage &p : poolPending)
+            stamp(p);
     }
 
     // fable2-nx (2026-11-17, Deko3DSetImagePoolMb).
@@ -2758,7 +2772,9 @@ namespace plume {
         std::lock_guard<std::mutex> lock(retireMutex);
         PooledImage p;
         std::memcpy(p.key, key, sizeof(p.key));
-        p.serial = submitSerial.load(std::memory_order_acquire);
+        p.serial = retireRule.stamp(submitSerial.load(std::memory_order_acquire));  // port 2449
+        p.after = retireRule.begun;
+        retireWaiting += p.serial == Deko3DRetireRule::Waits;
         p.alloc = alloc;
         p.image = image;
         p.compressed = compressed;
@@ -2770,7 +2786,7 @@ namespace plume {
         size_t drop = 0;  // the oldest first
         while (drop < poolReady.size() && poolReadyBytes > max_bytes) {
             poolReadyBytes -= poolReady[drop].alloc.size;
-            retired.push_back({0, poolReady[drop].alloc, nullptr});  // serial 0: freed by the next collectRetired
+            retired.push_back({0, poolReady[drop].alloc, nullptr, 0});  // serial 0: freed by the next collectRetired
             ++drop;
         }
         poolReady.erase(poolReady.begin(), poolReady.begin() + ptrdiff_t(drop));
@@ -2811,6 +2827,8 @@ namespace plume {
                 noteStall(waits, older, serial);
             completedSerial.store(older);
         }
+        if (retireWaiting) [[unlikely]]
+            stampWaiting(serial);  // port 2449
         // Port 1666: the submission's own fence, just signalled behind the same commands, is as good (the queue counts its fences up; a DkFence
         // is a value): no second one is written into the queue's words.
         if (signalled)
@@ -3151,6 +3169,8 @@ namespace plume {
         shader->usage.writesVertexKill = shader->stage == DkStage_Vertex && text.find("SPIRV_CROSS_CONSTANT_ID_914") != std::string::npos;
         if (shader->stage == DkStage_Fragment)
             shader->usage.alphaSource = ParseDeko3DAlphaSource(text);  // port 1212
+        if (const size_t at = shader->stage == DkStage_Fragment ? text.find("// dk-alphatexel ") : std::string::npos; at != std::string::npos)
+            shader->usage.alphaTexel = int8_t(strtoul(text.c_str() + at + 17, nullptr, 10));  // banjo-nx (2026-12-30)
         // blur-nx (2026-11-12): see Deko3DShaderUsage::writesClipDistance.
         shader->usage.writesClipDistance = (shader->stage != DkStage_Vertex && shader->stage != DkStage_Geometry) ||
                                            text.find("gl_ClipDistance") != std::string::npos;
@@ -3174,8 +3194,17 @@ namespace plume {
                         break;
                     }
                 }
-                if (strncmp(q, "in ", 3) == 0)
+                if (strncmp(q, "in ", 3) == 0) {
                     shader->usage.inputMask |= 1u << loc;
+                    // banjo-nx (2026-12-30): a geometry shader's "in vec4 name[vertices][16]" is sixteen locations (tools/deko3d_variant_cache.py's
+                    // input_locations reads the same).
+                    if (shader->stage == DkStage_Geometry) {
+                        const char *const line = strchr(q, ';'), *const array = strstr(q, "][");
+                        if (line && array && array < line)
+                            for (unsigned long k = strtoul(array + 2, nullptr, 10); k-- > 1;)
+                                shader->usage.inputMask |= loc + k < 32 ? 1u << (loc + k) : 0u;
+                    }
+                }
                 else if (strncmp(q, "out ", 4) == 0)
                     shader->usage.outputMask |= 1u << loc;
             }
@@ -3469,7 +3498,7 @@ namespace plume {
                     const uint64_t now = armTicksToNs(armGetSystemTick());
                     const uint64_t rest = (now - t0) * uint64_t(100 - share) / uint64_t(share);
                     std::lock_guard<std::mutex> lock(compileMutex);
-                    compileDrawsRestUntilNs = now + Deko3DDrawsRestNs(now - t0);  // port 1132
+                    compileDrawsRestUntilNs = now + Deko3DDrawsRestNs(now - t0, g_deko3dOptions.drawCompilesShare);  // ports 1132, 2237
                     compileRestUntilNs = std::min<uint64_t>(std::max<uint64_t>(compileRestUntilNs, now) + rest,
                                                             now + uint64_t(60000000000ull));
                 }
@@ -3737,6 +3766,8 @@ namespace plume {
             fresh->valid = loadCode(job->ownDksh, fresh->shader, job->request.name.c_str(), fresh.get());
             if (fresh->valid)
                 Deko3DGiveShaderWords(dk, *fresh);  // port 1662
+            if (g_twinLookup && fresh->valid)
+                giveTwin(key, job->ownDksh, job->request.name.c_str(), *fresh);
         }
         else {
             g_deko3dStats.shaderCompileFailures++;
@@ -3876,6 +3907,20 @@ namespace plume {
         return shader != nullptr ? static_cast<const Deko3DShader *>(shader)->usage.inputMask : 0;
     }
 
+    uint32_t Deko3DShaderOutputMask(const RenderShader *shader) {  // banjo-nx (2026-12-30)
+        return shader != nullptr ? static_cast<const Deko3DShader *>(shader)->usage.outputMask : 0;
+    }
+
+    void Deko3DSetUsualShader(RenderShader *few, const RenderShader *usual) {
+        if (few != nullptr)
+            static_cast<Deko3DShader *>(few)->usual = static_cast<const Deko3DShader *>(usual);
+    }
+
+    void Deko3DMarkPointSprite(RenderShader *geometry) {
+        if (geometry != nullptr)
+            static_cast<Deko3DShader *>(geometry)->pointSprite = true;
+    }
+
     uint32_t Deko3DShaderTwinRegPlusOne(const RenderShader *shader) {
         return shader != nullptr ? static_cast<const Deko3DShader *>(shader)->usage.twinRegPlusOne : 0;
     }
@@ -3977,7 +4022,10 @@ namespace plume {
         }
         std::lock_guard<std::mutex> lock(codeMutex);
         const uint32_t size = uint32_t(dksh.size());
-        if (codeBlocks.empty() || alignUp(codeBlocks.back().second, DK_SHADER_CODE_ALIGNMENT) + size > CodeBlockSize - DK_SHADER_CODE_UNUSABLE_SIZE) {
+        // Port 2430 (fc4-nx, Steammaker212, 2026-12-30; plume_deko3d_code_gap.h): room for the gap behind the program before, too.
+        static_assert(Deko3DCodeGap::Align == DK_SHADER_CODE_ALIGNMENT && Deko3DCodeGap::ReadAhead == DK_SHADER_CODE_UNUSABLE_SIZE);
+        const bool gapOn = g_deko3dOptions.codeGap;
+        if (codeBlocks.empty() || alignUp(codeBlocks.back().second, DK_SHADER_CODE_ALIGNMENT) + (gapOn ? Deko3DCodeGap::Most : 0) + size > CodeBlockSize - DK_SHADER_CODE_UNUSABLE_SIZE) {
             if (size > CodeBlockSize - DK_SHADER_CODE_UNUSABLE_SIZE) {
                 logf("shader %s: %u bytes of DKSH do not fit a code block", what, size);
                 return false;
@@ -3986,11 +4034,18 @@ namespace plume {
             if (!block)
                 return false;
             codeBlocks.push_back({block, 0});
+            codeGap.newBlock(submitsBegun.load(std::memory_order_acquire));
             logf("shader code: block %zu (16 MiB)", codeBlocks.size());
         }
         auto &cb = codeBlocks.back();
-        const uint32_t at = alignUp(cb.second, DK_SHADER_CODE_ALIGNMENT);
+        uint32_t at = codeGap.place(cb.second, submitsBegun.load(std::memory_order_acquire), gapOn);
         memcpy(static_cast<uint8_t *>(dkMemBlockGetCpuAddr(cb.first)) + at, dksh.data(), size);
+        // Port 2430: a submission that began while it was written may have read ahead into it: once more, behind the gap.
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        if (const uint64_t begun = submitsBegun.load(std::memory_order_acquire); codeGap.again(cb.second, at, begun, gapOn)) [[unlikely]] {
+            at = codeGap.place(cb.second, begun, gapOn);
+            memcpy(static_cast<uint8_t *>(dkMemBlockGetCpuAddr(cb.first)) + at, dksh.data(), size);
+        }
         // sasrt-nx (2026-11-09, Deko3DOptions::expSphStoreBits): an EXPERIMENT on a vertex program's header bits
         if (g_deko3dOptions.expSphStoreBits) {
             uint32_t controlSz = 0, programsOff = 0, type = 1, entry = 0, w0 = 0;
@@ -4037,6 +4092,80 @@ namespace plume {
         // flush).
         codeEpoch.fetch_add(1, std::memory_order_release);
         return true;
+    }
+
+    // banjo-nx (2026-12-30, plume_deko3d_twins.h): a pipeline with a short geometry shader is counted, and with keepUsual its two variants learn which
+    // ones the usual geometry shader draws with. Each has one answer whatever the pipeline (the same constants without 905), so writing it again
+    // writes the same.
+    [[gnu::cold, gnu::noinline]] void Deko3DDevice::takeUsual(const RenderGraphicsPipelineDesc &desc, const Deko3DShader *vertex,
+                                                              const Deko3DShader *geometry, const DkShader *const (&own)[3], bool lessWritten) {
+        g_deko3dStats.fewPipelines++;
+        g_deko3dStats.fewVertexShaders += lessWritten;
+        if (!g_deko3dOptions.keepUsual)
+            return;
+        const auto keep = [&](const DkShader *few, const Deko3DShader *usual) {
+            const DkShader *const s = loadVariant(usual, desc.specConstants, desc.specConstantsCount, nullptr);
+            if (s && s != few)
+                __atomic_store_n(&const_cast<Deko3DShaderVariant *>(Deko3DShaderVariant::of(few))->usual, Deko3DShaderVariant::of(s), __ATOMIC_RELEASE);
+        };
+        if (lessWritten)
+            keep(own[0], vertex);
+        keep(own[1], geometry->usual);
+    }
+
+    // banjo-nx (2026-12-30, plume_deko3d_point_strip.h): the same pipeline without its geometry shader, 'usual' behind it; null, and 'usual' stays
+    // the caller's: the cache has no vertex variant for it, or the shader no such constant.
+    [[gnu::cold, gnu::noinline]] std::unique_ptr<RenderPipeline> Deko3DDevice::pointStrip(const RenderGraphicsPipelineDesc &desc,
+                                                                                          std::unique_ptr<Deko3DGraphicsPipeline> &usual) {
+        const std::vector<uint32_t> &ids = static_cast<const Deko3DShader *>(desc.vertexShader)->specIds;
+        Deko3DPointStripDesc strip;
+        if (std::find(ids.begin(), ids.end(), kPointStripConstant) == ids.end() || !strip.Make(desc))
+            return nullptr;
+        std::unique_ptr<RenderPipeline> made = createGraphicsPipeline(strip.desc);
+        auto *const p = static_cast<Deko3DGraphicsPipeline *>(made.get());
+        if (!p || !p->valid) {
+            g_deko3dStats.pointStripsMissing++;
+            return nullptr;
+        }
+        g_deko3dStats.pointStrips++;
+        p->valid = kPipelinePointStrip;
+        p->preFacts = usual->preFacts;  // (a pre-pass takes it for what it was)
+        p->preMask = usual->preMask;
+        // Nobody asks the one behind for its own variants any more: it is not one the draws wait for.
+        if (usual->provisional.exchange(false, std::memory_order_relaxed))
+            g_deko3dProvisionalPipelines.fetch_sub(1, std::memory_order_relaxed);
+        p->usual = std::move(usual);
+        return made;
+    }
+
+    // banjo-nx (2026-12-30, plume_deko3d_twins.h): 'variant' is loaded and nobody has it yet; 'dksh' is its code.
+    [[gnu::cold, gnu::noinline]] void Deko3DDevice::giveTwin(uint64_t key, const std::vector<uint8_t> &dksh, const char *what,
+                                                             Deko3DShaderVariant &variant) {
+        std::vector<uint8_t> other;
+        if (!g_twinLookup(key, other)) {
+            variant.twinKind = Deko3DTwin::Missing;
+            g_deko3dStats.twinsMissing++;
+            return;
+        }
+        if (other == dksh) {
+            variant.twinKind = Deko3DTwin::Same;
+            g_deko3dStats.twinsSame++;
+            return;
+        }
+        auto twin = std::make_unique<Deko3DShaderVariant>();
+        twin->valid = loadCode(other, twin->shader, what, twin.get());
+        if (!twin->valid) {
+            variant.twinKind = Deko3DTwin::Missing;
+            g_deko3dStats.twinsMissing++;
+            return;
+        }
+        Deko3DGiveShaderWords(dk, *twin);
+        g_deko3dStats.twinsOther++;
+        g_deko3dStats.twinBytes += other.size();
+        variant.twin = twin.get();
+        variant.twinKind = Deko3DTwin::Other;
+        std::lock_guard<std::mutex> lock(variantMutex);
+        twins.push_back(std::move(twin));
     }
 
     // banjo-nx (2026-10-21, asyncVariants): the specializations a generic variant drops. Each only folds what the shader
@@ -4220,11 +4349,13 @@ namespace plume {
         }
         // banjo-nx (2026-10-21): with pendingKey, the generic variant instead (the constants genericDrops drops left
         // out), when it is another one: for a variant that is compiling in the background, or that failed.
+        // banjo-nx (2026-12-30): a shader of the pass alphatexel keeps 901 there: it says that the alpha is to be the texel's.
+        const bool keepsTrim = shader->usage.alphaTexel >= 0;
         bool droppable = false;
         if (pendingKey) {
             for (const SpecDefault &d : shader->specDefaults) {
                 for (uint32_t i = 0; i < specConstantsCount && !droppable; i++)
-                    droppable = specConstants[i].index == d.id && specConstants[i].value != d.value && genericDropsActive(d.id);
+                    droppable = specConstants[i].index == d.id && specConstants[i].value != d.value && genericDropsActive(d.id) && !(keepsTrim && d.id == 901);
             }
         }
         // Port 1133: this vertex variant takes raw inputs, and one with the plain ones may stand in for it.
@@ -4240,7 +4371,7 @@ namespace plume {
             std::vector<RenderSpecConstant> kept;
             for (uint32_t i = 0; i < specConstantsCount; i++) {
                 const uint32_t id = specConstants[i].index;
-                if (!genericDrops(id) && !(wide && genericDropsWideOnly(id)) && !(plain && rawInputConstant(id)))
+                if ((!genericDrops(id) || (keepsTrim && id == 901)) && !(wide && genericDropsWideOnly(id)) && !(plain && rawInputConstant(id)))
                     kept.push_back(specConstants[i]);
             }
             return kept;
@@ -4412,6 +4543,8 @@ namespace plume {
                 fresh->valid = loadCode(dksh, fresh->shader, shader->name.c_str(), fresh.get());
             if (fresh->valid)
                 Deko3DGiveShaderWords(dk, *fresh);  // port 1662
+            if (g_twinLookup && fresh->valid)
+                giveTwin(key, dksh, shader->name.c_str(), *fresh);
             std::lock_guard<std::mutex> lock(variantMutex);
             auto &slot = variants[key];
             if (!slot)
@@ -4531,17 +4664,10 @@ namespace plume {
     // deko3d 0.5.0 writes the colour destination factor into FuncAlphaDst (SwitchWakerHD's deko3d patch 1, Tenkaichi-3-NX's
     // deko_blend_state.h): the target's IndependentBlend registers (method 0x781 + 8 * target, six of them) are
     // written again with the right alpha factor after dkCmdBufBindBlendStates.
-    static uint32_t blendFactorWord(DkBlendFactor f) { return (uint32_t(f) & 0x1Fu) | ((uint32_t(f) & 0x20u) ? 0xC000u : 0u); }
-
-    static void blendWords(uint32_t words[7], uint32_t target, const DkBlendState &s) {
-        words[0] = (1u << 29) | (6u << 16) | (0u << 13) | (0x781u + 8u * target); // increasing, 6 words, 3D subchannel
-        words[1] = s.colorBlendOp;
-        words[2] = blendFactorWord(s.srcColorBlendFactor);
-        words[3] = blendFactorWord(s.dstColorBlendFactor);
-        words[4] = s.alphaBlendOp;
-        words[5] = blendFactorWord(s.srcAlphaBlendFactor);
-        words[6] = blendFactorWord(s.dstAlphaBlendFactor);
-    }
+    // (Deko3DBlendWords, plume_deko3d.h: port 2283 needs it behind a bind too.)
+    static_assert(Deko3DCover::kZero == DkBlendFactor_Zero && Deko3DCover::kOne == DkBlendFactor_One && Deko3DCover::kSrcAlpha == DkBlendFactor_SrcAlpha &&
+                  Deko3DCover::kInvSrcAlpha == DkBlendFactor_InvSrcAlpha && Deko3DCover::kConstAlpha == DkBlendFactor_ConstAlpha &&
+                  Deko3DCover::kInvConstAlpha == DkBlendFactor_InvConstAlpha);
 
     // Port 1457: the pipeline's constants and one more.
     [[gnu::noinline]] static std::vector<RenderSpecConstant> specConstantsWith(const RenderGraphicsPipelineDesc &desc, uint32_t id, uint32_t value) {
@@ -4648,10 +4774,19 @@ namespace plume {
                 vsSpec = specConstantsWith(desc, 905, mask);
             }
         }
+        // banjo-nx (2026-12-30, geometryInputs): in front of a short geometry shader what that one reads (Deko3DSetUsualShader).
+        const bool few = stages[1] && stages[1]->usual;
+        if (few && g_deko3dOptions.vsOutputs && g_deko3dOptions.geometryInputs && stages[0] &&
+            std::find(stages[0]->specIds.begin(), stages[0]->specIds.end(), 905u) != stages[0]->specIds.end()) {
+            const uint32_t outs = stages[0]->usage.outputMask, mask = stages[1]->usage.inputMask & outs;
+            if (mask != outs)
+                vsSpec = specConstantsWith(desc, 905, mask);
+        }
         // banjo-nx (2026-10-18): the pixel shader's constant 906, its inputs the vertex shader writes as zero (not with a
         // geometry shader, which writes them).
         std::vector<RenderSpecConstant> psSpec;
-        if (g_deko3dOptions.vsOutputs && stages[0] && stages[2] && !stages[1] && !stages[3] && !stages[4] &&
+        const bool strip = Deko3DPointStripDesc::Asked(desc);  // banjo-nx (2026-12-30): its pixel shader is the usual one's, behind a geometry shader
+        if (g_deko3dOptions.vsOutputs && stages[0] && stages[2] && !stages[1] && !stages[3] && !stages[4] && !strip &&
             std::find(stages[2]->specIds.begin(), stages[2]->specIds.end(), 906u) != stages[2]->specIds.end()) {
             const uint32_t zero = stages[0]->usage.zeroOutputMask & stages[2]->usage.inputMask;
             if (zero) {
@@ -4668,7 +4803,10 @@ namespace plume {
             const uint32_t stageSpecCount = own ? uint32_t(vsSpec.size()) : ownPs ? uint32_t(psSpec.size()) : desc.specConstantsCount;
             Deko3DVariantRequest request;
             const DkShader *s = loadVariant(stages[i], stageSpec, stageSpecCount,
-                                            g_deko3dOptions.asyncVariants ? &request : nullptr);
+                                            g_deko3dOptions.asyncVariants && !(few && g_deko3dOptions.keepUsual) && !(strip && i == 0) ? &request : nullptr,
+                                            strip && i == 0);
+            if (strip && !s)
+                return nullptr;  // (pointStrip: not in the cache)
             if (request.key != 0) {
                 p->pending[i] = std::move(request);
                 p->provisional.store(true, std::memory_order_relaxed);
@@ -4703,6 +4841,8 @@ namespace plume {
             p->texturesUnknown = p->texturesUnknown || stages[i]->usage.texturesUnknown;  // port 776
         }
         p->valid = ok;
+        if (few && ok) [[unlikely]]  // banjo-nx (2026-12-30)
+            takeUsual(desc, stages[0], stages[1], reinterpret_cast<const DkShader *const (&)[3]>(p->stageShaders), !vsSpec.empty());
         // banjo-nx (2026-10-28): counted once, before anyone has the pipeline (the destructor or the refresh that finds
         // its variants takes it off again).
         if (p->provisional.load(std::memory_order_relaxed))
@@ -4764,7 +4904,7 @@ namespace plume {
                     p->usesBlendConstant = p->usesBlendConstant || f == RenderBlend::BLEND_FACTOR || f == RenderBlend::INV_BLEND_FACTOR ||
                                            f == RenderBlend::CONSTANT_ALPHA || f == RenderBlend::INV_CONSTANT_ALPHA;
             }
-            blendWords(p->blendWords[i], i, s);
+            Deko3DBlendWords(p->blendWords[i], i, s);
         }
         PLUME_FEW_TURNS
         for (uint32_t i = p->blendCount; i < 8; i++)
@@ -4793,6 +4933,9 @@ namespace plume {
                 return f.failOp == RenderStencilOp::KEEP && f.passOp == RenderStencilOp::KEEP &&
                        f.depthFailOp == RenderStencilOp::KEEP;
             };
+            p->ownDepth = !desc.pixelShaderDepth || !desc.depthEnabled || !desc.depthWriteEnabled ? 0
+                          : desc.depthFunction == RenderComparisonFunction::ALWAYS                ? 2
+                                                                                                  : 1;  // port 2279
             p->writesDepthStencil = desc.depthWriteEnabled ||
                                     (desc.stencilEnabled && (!keeps(desc.stencilFrontFace) || !keeps(desc.stencilBackFace)));
             // sasrt-nx (2026-11-11, port 82; its GPU list's row 2; UNTESTED), Deko3DOptions::preciseStencilWrite:
@@ -4948,6 +5091,10 @@ namespace plume {
         p->summarise();  // port 1452
         givePrePassFacts(*p, stages[0]);  // port 2173
         Deko3DGiveStateNumbers(dk, *p);  // port 1662
+        if (stages[1] && stages[1]->pointSprite && g_deko3dOptions.pointStrips && p->valid) [[unlikely]] {  // banjo-nx (2026-12-30)
+            if (std::unique_ptr<RenderPipeline> made = pointStrip(desc, p))
+                return made;
+        }
         return p;
     }
 

@@ -27,6 +27,7 @@
 #include "renut_engine/gpu/render/draw_epochs.h"  // port 1600: g_surface_epoch, g_framebuffer_epoch
 #include "renut_engine/gpu/render/pass_state.h"  // port 1628
 #include "renut_engine/gpu/render/render_scale.h"
+#include "renut_engine/gpu/render/written_channels_rule.h"  // port 2433
 #include "renut_engine/gpu/d3d/d3d.h"  // blur-nx (2026-11-10, port 76; its key 215): d3d::SurfaceDesc in StackHeaderSet
 
 namespace renut::gpu {
@@ -108,6 +109,7 @@ struct HostSurface : plume::Recycled<HostSurface> {
   // vivapinata-nx (2026-11-04, the white fog at the cuts, ColorEdramWipedLocked): a clear through another layout wiped this
   // target's EDRAM on the console. Only a resolve can tell: one before anything writes here clears first (render/draw.cpp).
   // (Port 1628, second part: it, restore_held and handover_lost are asked at each resolve and were on two lines of their own.)
+  // Port 2270 (renut_edram_wipe_kept): a depth target's too, and asked at each bind and clear as well.
   bool edram_wiped = false;
   plume::RenderFormat format = plume::RenderFormat::UNKNOWN;
   plume::RenderSampleCounts samples = plume::RenderSampleCount::COUNT_1;
@@ -175,16 +177,24 @@ struct HostSurface : plume::Recycled<HostSurface> {
   // the colour surface's write it was last restored from (RestoreDepthFromColorLocked).
   // (write_seq: above.)
   uint64_t restored_from_seq = 0;
+  uint64_t depth_resolved_seq = 0;  // port 2398: a depth target's write_seq at its last resolve (0: none)
   // sasrt-nx (2026-11-09, sasrt_rt_restore_candidates; port 54): a depth target's colour targets over its EDRAM base and
   // pitch that could be its restore's source, as of the target table's epoch 'sasrt_candidates_epoch' (0: not found yet).
   std::vector<HostSurface *> sasrt_restore_candidates;
   uint64_t sasrt_candidates_epoch = 0;
+  // Port 2433 (fc4-nx, 2026-12-30; renut_restore_written_channels): of a colour target, the channels its draws wrote; of a depth target,
+  // those of the restore it holds (restore_held).
+  WrittenChannels written;
+  uint8_t restore_held_channels = 0;
   // sasrt-nx (2026-11-20, sasrt_rt2_color_alias_memo): ColorAliasesLocked's answer as of the target table's epoch.
   mutable uint64_t sasrt_alias_epoch = 0;
   mutable std::vector<HostSurface *> sasrt_aliases;
   // Port 1074: DepthRowAliasesLocked's answer as of the same epoch.
   mutable uint64_t row_alias_epoch = 0;
   mutable std::vector<std::pair<HostSurface *, int32_t>> row_aliases;
+  // Port 2631: of a depth target without multisampling, the multisampled ones whose samples are its pixels, as of the same epoch.
+  mutable uint64_t samples_epoch = 0;
+  mutable std::vector<HostSurface *> samples_under;
   // Port 179 (from fnxf_xiii, 2026-10-31; banjo_renut_edram_carry, off): the frame a colour target was first drawn in and
   // the frame it was last cleared in, and the order of those writes (render/draw.cpp CarryEdramBeforeDrawLocked).
   uint64_t carry_drawn_frame = UINT64_MAX, carry_cleared_frame = UINT64_MAX;
@@ -322,6 +332,10 @@ inline RenderScale UiScale() { return g_ui_scale; }
 // The composite's target at the display's resolution: made (or made again) for 'scene', colour only, same format and
 // samples, not among the targets of the EDRAM views (it is no view's); nullptr when it cannot be made.
 HostSurface *UiSurfaceLocked(HostSurface *scene);
+// banjo-nx (2026-12-30, banjo_gpu4_ui_into_swap): the UI target the rest of this frame goes to (nullptr: none), and whether 'surface' is it,
+// in any frame.
+HostSurface *UiTargetOfFrameLocked();
+bool IsUiTargetLocked(const void *surface);
 // From now to the Swap, lookups of the target UiSurfaceLocked was last given answer its UI target.
 void RedirectToUiSurfaceLocked();
 // The same for the depth target bound with the composite's: a draw after the composite that tests depth (the menus' 3D
@@ -366,6 +380,7 @@ bool EdramInheritSpanLocked(const HostSurface *surface, u32 &bits, u32 &rows);
 // counts the ones over it written after it that are of another format or scale (not taken).
 void EdramInheritSourcesLocked(const HostSurface *target, std::vector<HostSurface *> &out, u32 &skipped);
 HostSurface *DepthRestoreSourceLocked(const HostSurface *depth);
+void NoteDepthResolvedLocked(HostSurface *depth);  // port 2398: 'depth' was resolved into a texture as it is now
 
 // The host target for the D3DSurface at 'surface_va', created or rebuilt as
 // needed. nullptr for 0 or when the target cannot be created.
@@ -447,6 +462,15 @@ bool SampleGridCheckedOn();  // port 2020: renut_sample_grid_checked
 // blur-nx (2026-11-10, port 76; its key 218: blur_renut_wipe_overwritten): whether another colour target whose EDRAM
 // tiles meet this one's was written (drawn or cleared) after write sequence 'seq'.
 bool OverlapWrittenSinceLocked(const HostSurface *surface, uint64_t seq);
+// Port 2270 (devilmc-nx, jetstrike94, 2026-12-30; renut_edram_wipe_kept; render/edram_wipe_rule.h): a clear just made of 'cleared', kept
+// for the targets over its EDRAM that are built later (they start with it), and marked at the depth targets there now ('edram_wiped';
+// render/draw.cpp EdramWipeTakeLocked clears them when they are used). 'width' x 'height' samples from its corner, 'value' the colour, or
+// depth and stencil; 0 x 0: a clear that is not of every bit from the corner on (something was written, no more is known).
+bool EdramWipeKeptOn();
+void NoteEdramClearLocked(const HostSurface *cleared, uint32_t width, uint32_t height, const float value[4]);
+// The clear all of the surface's EDRAM still holds, by any view of it, as the surface's own format reads it (a depth target's: depth and
+// stencil), with its place in the order of the writes. False: none, or not known. 'built': the target is new, whatever it wrote before.
+bool EdramClearHeldLocked(const HostSurface *surface, float value[4], uint64_t &seq, bool built = false);
 // banjo-nx (2026-10-20, from sa2-nx, banjo_renut_chain_reuse): banjo-nx's surface epoch (bumped by every target built, retired,
 // unused or rebound, the resolution scale latched and the tiling extent set).
 [[gnu::always_inline]] inline uint64_t SurfaceEpochLocked() { return g_surface_epoch; }
@@ -481,6 +505,15 @@ inline const std::vector<std::pair<HostSurface *, int32_t>> &DepthRowAliasesLock
   if (depth && depth->depth && depth->row_alias_epoch == g_sasrt_table_epoch) [[likely]]
     return depth->row_aliases;
   return FindDepthRowAliasesLocked(depth);
+}
+// Port 2631 (fnxf_xiii-2; render/depth_samples_rule.h): the multisampled depth target whose samples the EDRAM holds where the depth view 'view',
+// one without multisampling, has its pixels, for a resolve of the rectangle x1, y1 to x2, y2 of the view; or null: the view's own target.
+const std::vector<HostSurface *> &FindDepthSamplesUnderLocked(const HostSurface *view);
+HostSurface *NewestDepthSamplesLocked(const HostSurface *view, int32_t x1, int32_t y1, int32_t x2, int32_t y2);
+[[gnu::always_inline]] inline HostSurface *DepthSamplesUnderLocked(const HostSurface *view, int32_t x1, int32_t y1, int32_t x2, int32_t y2) {
+  if (view->samples_epoch == g_sasrt_table_epoch && view->samples_under.empty()) [[likely]]
+    return nullptr;
+  return NewestDepthSamplesLocked(view, x1, y1, x2, y2);
 }
 // How many EDRAM tiles (80x16 samples of 32 bits) a clear of 'width' x 'height' guest pixels of the target 'key' (TargetKey: guest MSAA at
 // bit 26) fills whole: at 2 samples a pixel a tile is 80x8 pixels, at 4 samples 40x8. ColorEdramWipedLocked's usual rule wipes by this
@@ -592,6 +625,7 @@ void DepthHandOverBeforeRetireLocked(HostSurface *surface);
 // before it moves to another layout than depth writes, and forgotten when it or the scene's depth target goes.
 void UiDepthPartialBeforeTransitionLocked(HostSurface *surface, plume::RenderTextureLayout layout);
 void UiDepthPartialBeforeRetireLocked(const HostSurface *surface);
+void UiDepthPartialAtSwapLocked();  // banjo-nx (2026-12-30): the redirect to it has ended
 // ssasr-nx (2026-12-01, ssasr_cascade_layers): a target going (render/draw.cpp); a new image's generation.
 void CascadeLayersForgetSurfaceLocked(const HostSurface *surface);
 uint64_t NewImageGenerationLocked();

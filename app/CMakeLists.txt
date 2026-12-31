@@ -263,9 +263,10 @@ if(NOT RENUT_VRSQRTEFP_MULX)
     add_compile_definitions(REX_VRSQRTEFP_SELECT)
 endif()
 # Port 2044 (brazuca-nx, xsaja, 2026-12-28; tools/vmx_float_macros.py has the numbers): vrsqrtefp with one Newton step, not two: 20 cycles less a
-# square root, as near to the 360's results as two steps are (nearer behind two rounds of the game's own), but other last bits than theirs: ON at
-# the user's word (2026-12-28). With RENUT_VRSQRTEFP_MULX only. RENUT_RSQRT_AB, for a timing build alone: both forms, A/B 1351.
-option(RENUT_RSQRT_ONE_STEP "Switch: vrsqrtefp with one Newton step (last bits differ from the two-step form; as near to the 360)" ON)
+# square root, as near to the 360's results as two steps are (nearer behind two rounds of the game's own), but other last bits than theirs. OFF
+# since port 2241 (2026-12-30): of 1.0 it makes 0.9999943, two steps 1.0, and Tekken 6's logos and menus fell behind the near plane by 2.9e-11.
+# With RENUT_VRSQRTEFP_MULX only. RENUT_RSQRT_AB, for a timing build alone: both forms, A/B 1351.
+option(RENUT_RSQRT_ONE_STEP "Switch: vrsqrtefp with one Newton step (of 1.0 it makes 0.9999943: a game's 2D may be clipped)" OFF)
 option(RENUT_RSQRT_AB "Switch, for timing: vrsqrtefp's two forms side by side, two steps in the off half of A/B 1351" OFF)
 if(RENUT_RSQRT_ONE_STEP)
     add_compile_definitions(REX_RSQRT_ONE_STEP)
@@ -487,6 +488,12 @@ option(RENUT_GUEST_CAS_FIXED "Guest compare-and-swap: the relaxed form fixed (no
 if(NOT RENUT_GUEST_CAS_FIXED)
     add_compile_definitions(REX_GUEST_CAS_RUNTIME_SWITCH)
 endif()
+#   - RENUT_GUEST_LOCKS_ORDERED (port 2365): the game's compare-and-swaps and exchanges, which its locks are made of, acquire and release
+#     (tools/guest_cas.py). OFF: REX_GUEST_LOCKS_RELAXED, no order of their own, as its reference counts.
+option(RENUT_GUEST_LOCKS_ORDERED "Guest locks without a barrier of their own: acquire and release" ON)
+if(NOT RENUT_GUEST_LOCKS_ORDERED)
+    add_compile_definitions(REX_GUEST_LOCKS_RELAXED)
+endif()
 option(RENUT_GUEST_FENCES_FIXED "Guest fences: the split forms fixed (no run-time test)" ON)
 if(NOT RENUT_GUEST_FENCES_FIXED)
     add_compile_definitions(REX_GUEST_FENCES_RUNTIME_SWITCH)
@@ -527,6 +534,12 @@ option(RENUT_WMV3_DECODER "FFmpeg's WMV3 decoder in the program (movies by a hoo
 if(NOT RENUT_WMV3_DECODER)
     add_compile_definitions(RENUT_WITHOUT_WMV3)
 endif()
+# Port 2278 (devilmc-nx, jetstrike94, 2026-12-30): FFmpeg's VC-1 decoder too, for a port whose movies are of the advanced profile (WVC1: NiGHTS, Devil
+# May Cry 4) and decoded by a hook of its own. ON takes ports 1497's and 1923's cuts back (about 500 KB of code and tables more); OFF: as before.
+option(RENUT_VC1_DECODER "FFmpeg's VC-1 advanced profile decoder in the program (WVC1 movies by a hook of the port's own)" OFF)
+if(RENUT_VC1_DECODER)
+    add_compile_definitions(RENUT_NAMED_DECODERS_ONLY=0)
+endif()
 include(generated/rexglue.cmake)
 # Port 158 (from fnxf_xiii, its note of 2026-10-26): the function registration (generated/renut_register.cpp, one
 # function of about 44,000 SetFunction calls, run once at start) without optimisation in the Switch build. GCC's
@@ -538,6 +551,19 @@ option(BANJO_REGISTER_O0 "Switch: the function registration file at -O0, without
 if(BANJO_REGISTER_O0 AND REXGLUE_PLATFORM_SWITCH AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/generated/renut_register.cpp")
     set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/generated/renut_register.cpp" APPEND PROPERTY COMPILE_OPTIONS -O0)
     set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/generated/renut_register.cpp" PROPERTY SKIP_PRECOMPILE_HEADERS ON)
+endif()
+# Port 2630 (fnxf_xiii-2, recomp-nx, there from mf2_nx, 2026-12-30): the same functions from a table of 8 bytes each and a loop, not a call of 36
+# bytes of code each: 0.30 MB of the program for 1.37 MB (Beautiful Katamari, 37,965 functions; the object's sections). tools/register_table.py wrote the
+# file so that either can be compiled. The table is the assembler's, and the functions' names stand in it alone: this one file is never GIMPLE, or a link with LTO would
+# not see that the functions are wanted. Not with LLVM BOLT, which moves functions and does not follow distances kept in data. OFF: the calls.
+option(RENUT_REGISTER_TABLE "Switch: the generated functions registered from a table, not by a call each (port 2630)" ON)
+if(RENUT_REGISTER_TABLE AND REXGLUE_PLATFORM_SWITCH AND NOT RENUT_SWITCH_BOLT)
+    file(GLOB _renut_register_files "${CMAKE_CURRENT_SOURCE_DIR}/generated/*_register.cpp"
+                                     "${CMAKE_CURRENT_SOURCE_DIR}/generated/*_register.*.cpp")
+    if(_renut_register_files)
+        set_property(SOURCE ${_renut_register_files} APPEND PROPERTY COMPILE_DEFINITIONS REX_REGISTER_TABLE=1)
+        set_property(SOURCE ${_renut_register_files} APPEND PROPERTY COMPILE_OPTIONS -fno-lto)
+    endif()
 endif()
 
 # banjo-nx (from sa2-nx): the optimised codegen. The build re-runs the generator by itself whenever an input in
@@ -1957,6 +1983,8 @@ if(REXGLUE_PLATFORM_SWITCH)
         NAME "${RENUT_GAME_NAME}"  # port 193: set once, above
         AUTHOR "Ad0ky, StevensND"
         VERSION "1.5.0"
+        # Port 2257: packed (REXGLUE_NRO_PACK), with the zstd Renut brings along; without that folder the NRO stays plain.
+        ZSTD_DIR "${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/reblue-XenosRecomp/thirdparty/zstd/lib"
         ${RENUT_ICON_ARG})
 endif()
 

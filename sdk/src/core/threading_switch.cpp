@@ -912,8 +912,9 @@ static int ForwarderNpdm(bool four_cores) {
   std::snprintf(dir, sizeof(dir), "sdmc:/atmosphere/contents/%016llX/exefs", (unsigned long long)program);
   std::snprintf(path, sizeof(path), "%s/main.npdm", dir);
   // Already there, the same bytes?
-  bool ours = false;
+  bool ours = false, there = false;
   if (FILE* f = std::fopen(path, "rb")) {
+    there = true;
     unsigned char have[sizeof(npdm) + 1];
     const size_t n = std::fread(have, 1, sizeof(have), f);
     std::fclose(f);
@@ -927,6 +928,10 @@ static int ForwarderNpdm(bool four_cores) {
       return NpdmStatus(3, "removed (four_core_mode false; three cores from the forwarder's next launch): ", path);
     return NpdmStatus(-1, "could NOT be removed: ", path);
   }
+  // Port 2367 (re_tasm-nx, daitama, 2026-12-07): a forwarder made with four cores (Sphaira's option) needs no file of ours. One that is there is
+  // what gave them, so it is brought up to date below as before.
+  if (!there && __builtin_popcountll(RexSwitchProcessCoreMask()) >= 4)
+    return NpdmStatus(0, "not needed: the forwarder has four cores of its own");
   char part[96];
   for (const char* sub : {"sdmc:/atmosphere", "sdmc:/atmosphere/contents"}) mkdir(sub, 0777);
   std::snprintf(part, sizeof(part), "sdmc:/atmosphere/contents/%016llX", (unsigned long long)program);

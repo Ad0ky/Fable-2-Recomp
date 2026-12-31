@@ -20,6 +20,7 @@
 #include <vector>
 
 #include <rex/ui/immediate_drawer.h>
+#include <rex/ui/overlay_pace.h>
 #include <rex/ui/presenter.h>
 #include <rex/ui/style.h>
 #include <rex/ui/window.h>
@@ -66,6 +67,9 @@ class ImGuiDrawer : public WindowInputListener, public UIDrawer {
   }
 
   void Draw(UIDrawContext& ui_draw_context) override;
+
+  // Port 2331 (ui_passive_overlay_ms): the last Draw built no frame because the one before still holds: what was recorded of it stays.
+  bool KeptLastFrame() const { return kept_last_frame_; }
 
  protected:
   void OnKeyDown(KeyEvent& e) override;
@@ -132,6 +136,10 @@ class ImGuiDrawer : public WindowInputListener, public UIDrawer {
   // reset (for instance, after releasing a touch), so it's not hovering over
   // anything.
   bool reset_mouse_position_after_next_frame_ = false;
+
+  OverlayPace pace_;  // port 2331
+  float pace_width_ = 0.0f, pace_height_ = 0.0f;
+  bool kept_last_frame_ = false;
 
   double frame_time_tick_frequency_;
   uint64_t last_frame_time_ticks_;

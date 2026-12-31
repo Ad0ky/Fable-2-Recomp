@@ -47,6 +47,7 @@ constexpr uint32_t kPixelConstantsSet = 6;
 constexpr uint32_t kSharedConstantsSet = 7;
 
 bool BuildDrawLayout(VideoState &s);
+bool StencilFacesOn();  // renut_stencil_faces (port 2234)
 
 // Everything a pipeline is built from. Compared and hashed as raw bytes, so
 // it is always zero-initialised before filling.
@@ -64,7 +65,7 @@ struct PipelineKey {
   uint32_t depth_control;
   uint32_t stencil_ref_mask;
   uint32_t stencil_ref_mask_bf;
-  uint32_t mode_control;
+  uint32_t mode_control;          // PA_SU_SC_MODE_CNTL bits 0-2; bit 3 depth clamped (port 289), bit 4 the front face's stencil only (port 2234)
   uint32_t alpha_to_coverage;
   uint32_t per_instance_streams;  // tessellated draws: vertex streams are per instance
   uint32_t rectangle_list;        // triangle list expanded by rectangle_list_gs

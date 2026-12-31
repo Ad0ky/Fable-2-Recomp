@@ -99,8 +99,9 @@ template <bool kAcquire, bool kSub>
   return out;
 }
 #undef REX_IL_ASM_
-// The word before; `to` (as it shall lie in memory) is stored.
-template <bool kAcquire>
+// The word before; `to` (as it shall lie in memory) is stored. Port 2365: with kRelease the store is stlxr: an exchange takes and gives back a
+// game's lock as often as not (tools/guest_cas.py says what goes wrong without).
+template <bool kAcquire, bool kRelease>
 [[gnu::always_inline]] inline uint32_t InterlockedSet(uint32_t* p, uint32_t to) {
   uint32_t old, failed;
   if (REX_IL_STRICT_) {  // port 1036
@@ -108,7 +109,9 @@ template <bool kAcquire>
     REX_IL_STRICT_END_();
     return old;
   }
-  if constexpr (kAcquire)
+  if constexpr (kRelease)
+    __asm__ __volatile__("prfm pstl1keep, %2\n1:\tldaxr %w0, %2\n\tstlxr %w1, %w3, %2\n\tcbnz %w1, 1b" : "=&r"(old), "=&r"(failed), "+Q"(*p) : "r"(to) : "memory");
+  else if constexpr (kAcquire)
     __asm__ __volatile__("prfm pstl1keep, %2\n1:\tldaxr %w0, %2\n\tstxr %w1, %w3, %2\n\tcbnz %w1, 1b" : "=&r"(old), "=&r"(failed), "+Q"(*p) : "r"(to) : "memory");
   else
     __asm__ __volatile__("prfm pstl1keep, %2\n1:\tldxr %w0, %2\n\tstxr %w1, %w3, %2\n\tcbnz %w1, 1b" : "=&r"(old), "=&r"(failed), "+Q"(*p) : "r"(to));
@@ -118,6 +121,11 @@ template <bool kAcquire>
 }  // namespace rex::ppc
 
 #define REX_INTERLOCKED_ACQUIRE_ (REX_GUEST_CAS_ORDER != __ATOMIC_RELAXED)
+#if defined(REX_GUEST_CAS_LOCK_ORDER)  // port 2365 (a tree made before it has none: its exchanges as they were)
+#define REX_INTERLOCKED_SET_RELEASE_ (REX_GUEST_CAS_LOCK_ORDER == __ATOMIC_ACQ_REL)
+#else
+#define REX_INTERLOCKED_SET_RELEASE_ false
+#endif
 // T: the register that gets the word as it was, S: the one that gets the sum (T itself, mostly), K: a constant, or another
 // register's 64 bits; CARD: the store's mark.
 #if !defined(REX_INTERLOCKED_SUM_AGAIN)  // (CMake RENUT_INTERLOCKED_PAIR=OFF: the sum made again)
@@ -156,7 +164,8 @@ template <bool kAcquire>
   do {                                                                                                                  \
     const uint32_t rex_il_ea_ = (EA);                                                                                   \
     uint32_t* const rex_il_p_ = reinterpret_cast<uint32_t*>(REX_RAW_ADDR(rex_il_ea_));                                  \
-    (RES).u32 = rex::ppc::InterlockedSet<REX_INTERLOCKED_ACQUIRE_>(rex_il_p_, __builtin_bswap32((uint32_t)(V)));        \
+    (RES).u32 = rex::ppc::InterlockedSet<REX_INTERLOCKED_ACQUIRE_, REX_INTERLOCKED_SET_RELEASE_>(                       \
+        rex_il_p_, __builtin_bswap32((uint32_t)(V)));                                                                    \
     (T).u64 = __builtin_bswap32((RES).u32);                                                                             \
     CARD(rex_il_ea_);                                                                                                   \
   } while (0)

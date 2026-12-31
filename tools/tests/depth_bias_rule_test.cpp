@@ -1,8 +1,9 @@
 // Port 1073: the polygon offset's slope term at a render scale; port 1254: which face's words a draw takes
-// (renut_engine/gpu/render/depth_bias_rule.h).
+// (renut_engine/gpu/render/depth_bias_rule.h); port 2558: the constant term and its shift for float depth.
 //   clang++ -std=c++20 -O2 -I app/src tools/tests/depth_bias_rule_test.cpp -o depth_bias_rule_test && ./depth_bias_rule_test
 #include "renut_engine/gpu/render/depth_bias_rule.h"
 
+#include <algorithm>
 #include <bit>
 #include <cmath>
 #include <cstdint>
@@ -83,6 +84,43 @@ int main() {
     expect(DepthBiasKindOf(p) == (p == 1 || p == 2 || p == 3 || p == 12 ? DepthBiasKind::LineOrPoint
                                   : p == 8                              ? DepthBiasKind::Rectangle
                                                                         : DepthBiasKind::Polygon), "the kinds");
+  // port 2558: without a shift the very number it was before, wherever that was one
+  const auto before = [](float offset, bool float24) {
+    const float magnitude = std::fabs(offset);
+    int32_t constant = float24 ? int32_t(std::ceil(magnitude * float(1u << 21))) << 3
+                               : int32_t(std::ceil(magnitude * float((1u << 24) - 1)));
+    return offset < 0.0f ? -constant : constant;
+  };
+  for (uint64_t w = 0; w <= 0xFFFFFFFFu; w += 0x00010F1Du) {
+    const float offset = std::bit_cast<float>(uint32_t(w));
+    for (const bool float24 : {false, true}) {
+      if (std::fabs(offset) < 127.9f)
+        expect(DepthBiasConstant(offset, float24, 0) == before(offset, float24), "no shift: as before");
+      for (const uint8_t shift : {uint8_t(0), uint8_t(7), uint8_t(12)}) {
+        const int32_t got = DepthBiasConstant(offset, float24, shift);
+        expect(std::isnan(offset) ? got == 0
+                                  : (got == 0) == (offset == 0.0f) && (got == 0 || (got < 0) == (offset < 0.0f)) &&
+                                        std::llabs(int64_t(got)) <= 0x7FFFFF80,
+               "no offset turns round or runs over");
+        if (std::isfinite(offset)) {
+          const double exact = std::ceil(std::fabs(double(offset)) * (1 << 21)) * std::ldexp(8.0, shift);
+          if (float24)
+            expect(std::fabs(double(got)) == std::min(exact, double(0x7FFFFF80)), "times 2^shift");
+          else
+            expect(got == DepthBiasConstant(offset, false, 0), "24-bit unorm depth: no shift");
+        }
+      }
+    }
+  }
+  // what it is for: the bias a float target adds just under a depth of 2^-shift is the 360's (a float's step there is
+  // 2^(-shift - 24))
+  for (int shift = 0; shift <= 12; ++shift)
+    for (const float offset : {1e-4f, 2e-5f, -3e-3f}) {
+      const double added = DepthBiasConstant(offset, true, DepthBiasFloatShift(shift, false)) * std::ldexp(1.0, -shift - 24);
+      expect(std::fabs(added - offset) <= std::ldexp(1.0, -21), "right just under 2^-shift");
+    }
+  expect(DepthBiasFloatShift(7, true) == 0 && DepthBiasFloatShift(-3, false) == 0 && DepthBiasFloatShift(99, false) == 12 &&
+             DepthBiasFloatShift(7, false) == 7, "the key as used");
   std::printf(bad ? "depth_bias_rule_test: %d failed\n" : "depth_bias_rule_test: ALL OK\n", bad);
   return bad != 0;
 }

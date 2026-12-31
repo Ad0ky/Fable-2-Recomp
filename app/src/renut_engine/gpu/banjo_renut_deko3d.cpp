@@ -32,6 +32,7 @@
 #include "renut_engine/gpu/backend/video.h"  // S4ep2-XBLA-nx: PrepareListedVariants (Video::Device)
 #include "renut_engine/gpu/banjo_renut_tuning.h"
 #include "renut_engine/gpu/dksh_write_queue.h"  // port 1147
+#include "renut_engine/gpu/card_read.h"  // port 2480
 #include "renut_engine/gpu/ultimate.h"
 #include "renut_engine/gpu/sasrt_gpu_round.h"  // sasrt-nx (2026-11-08)
 #include "renut_engine/gpu/guest/command_buffers.h"  // banjo-nx (2026-10-28): ReleaseSpareBuffersNow
@@ -93,6 +94,15 @@ REXCVAR_DEFINE_BOOL(renut_deko3d_draw_compiles_turn, true, "Renut",
                     "banjo_deko3d_background_compile_share's. Before, the urgent ones always went first and each made the "
                     "others wait longer: after entering a new area the stand-ins stayed for a minute, the GPU slow. Same "
                     "pixels; replaces ssasr_gpu_round_urgent while on. Needs banjo_deko3d_async_variants. false: as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// Port 2237 (2026-12-30, the user: the compiler on any core, "but max 20%"): port 1132's compiles rested a quarter of their time alone, so the
+// thread took up to 80 % of a core as long as draws waited for their own variants, whatever banjo_deko3d_background_compile_share said.
+REXCVAR_DEFINE_INT32(renut_deko3d_draw_compiles_share, 20, "Renut",
+                     "deko3d: the most of one core (percent) that shader compiles may take while draws use a slower generic "
+                     "stand-in for them (renut_deko3d_draw_compiles_turn). A compile the game stands still for is never held "
+                     "back. Lower: more of the processor left to the game, the stand-ins drawn longer. 80: a quarter of a "
+                     "compile's rest, as before")
+    .range(1, 80)
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(asura_deko3d_vtx_slot_bound, false, "Banjo/Enhancements",
                     "deko3d (from asura-nx): a vertex element on slot 16 or above (the zero stream) is made a constant "
@@ -160,6 +170,12 @@ REXCVAR_DEFINE_BOOL(renut_deko3d_command_spares, true, "Renut",
                     "deko3d renderer: where no memory is left for the next megabyte of a command list, a smaller block, then a spare one "
                     "kept from the start (256 KB, and as much for the draws' own data). false: the game ends there, as before")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// Port 2353 (2026-12-30, re_tasm2-nx, daitama): Deko3DOptions::depthResolveWhole (plume_deko3d_commands.cpp decompressWhole).
+REXCVAR_DEFINE_BOOL(renut_deko3d_decompress_whole, true, "Renut",
+                    "deko3d renderer: a compressed depth image is decompressed whole before it is read, also when the last draw's scissor "
+                    "covered a part of it (a shadow atlas drawn a quarter at a time; a target read after draws into a smaller one). false: "
+                    "within that scissor, as before: what is outside shows older frames")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 // Port 1229 (2026-12-26, from fh1-nx, KazekiKitten): Deko3DOptions::tiledPasses. Off: Maxwell's tiled caching over whole lists
 // (sasrt_gpu_tiled_cache) made one game faster and two slower, and nobody has a number for this form alone.
 REXCVAR_DEFINE_INT32(renut_deko3d_tiled_passes, 0, "Renut/Enhancements",
@@ -176,6 +192,19 @@ REXCVAR_DEFINE_BOOL(renut_early_programs_marked, true, "Renut/Fixes",
                     "A pixel shader that tests depth before it runs gets code of its own (one instruction waits a cycle more), "
                     "so an emulator does not take it for the same shader without that: Beautiful Katamari's leaves hid the ball "
                     "behind them. The console never mixed them up. false: as before (port 1285)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// Port 2430 (fc4-nx, Steammaker212, 2026-12-30): Deko3DOptions::codeGap, app/thirdparty/plume/plume_deko3d_code_gap.h.
+REXCVAR_DEFINE_BOOL(renut_deko3d_code_gap, true, "Renut/Fixes",
+                    "A shader loaded while the game draws lies 1.25 KB past the shaders the GPU may have run: the GPU reads up to "
+                    "1 KB ahead of a shader's end and could run the new one from what stood there before (fc4-nx: GPU faults in "
+                    "scenes that compile much). Shaders loaded together lie as close as before. false: always close "
+                    "(port 2430)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// Port 2449 (fc4-nx, Steammaker212, 2026-12-30): Deko3DOptions::retireByList, app/thirdparty/plume/plume_deko3d_retire_rule.h.
+REXCVAR_DEFINE_BOOL(renut_deko3d_retire_by_list, true, "Renut/Fixes",
+                    "The memory of a texture or buffer destroyed while a command list is being recorded is used again only once that list has "
+                    "run. It waited for the next submission, which with banjo_deko3d_kick_submit is an earlier list (fc4-nx: black frames, "
+                    "then a failed GPU channel). false: the next submission, as before (port 2449)")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 // Port 1200 (2026-12-26, from fh1-nx, github.com/KazekiKitten/fh1-nx, found by santiagax99): Deko3DOptions::ctrlChunksKept.
 REXCVAR_DEFINE_BOOL(renut_deko3d_ctrl_chunks_kept, true, "Renut/Fixes",
@@ -258,6 +287,13 @@ REXCVAR_DEFINE_INT32(renut_dksh_in_memory_mb, 0, "Renut",
                      "heap left over, and given back when the memory governor reports memory low. Read at start")
     .range(0, 512)
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// Port 2598 (nfsmw-nx, StevensND, 2026-12-30: its card reads while a race streams, a 6 s stop).
+REXCVAR_DEFINE_INT32(renut_glsl_in_memory_mb, 16, "Renut",
+                     "deko3d: an installed shader package without a dictionary (deko3d_glsl.bin) whose shaders take up to this many MB is read whole at "
+                     "the start: a shader compiled while the game runs waits for no card, and the shaders' texts are not kept beside it. The same "
+                     "bytes. 0: each is read from the card when it is made, as before. Not done with under 256 MB of heap left over. Read at start")
+    .range(0, 256)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 // Port 161 (from fnxf_xiii, its note of 2026-11-05): see DiagLogWriter.
 REXCVAR_DEFINE_BOOL(banjo_deko3d_log_writer, true, "Banjo/Enhancements",
                     "deko3d.log's progress lines (memory blocks, compile threads, swapchain) written and flushed by a "
@@ -280,6 +316,16 @@ REXCVAR_DEFINE_STRING(renut_deko3d_files_folder, "", "Renut",
                       "it is not there; the shader package deko3d_glsl.bin is read from it when it has one. Relative to the "
                       "NRO's folder, or absolute. For a test build whose shaders differ from the player's: the player's "
                       "files stay as they are. Empty (default): beside the NRO. Read at start")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// banjo-nx (2026-12-30, GPU round, A/B 4320): plume_deko3d_twins.h.
+REXCVAR_DEFINE_STRING(banjo_gpu1_other_cache, "", "Banjo/Enhancements",
+                      "deko3d: a second DKSH cache (a file beside deko3d_shaders.bin, either version), only read: every shader the "
+                      "game loads is drawn with that file's code for it, where it has some, instead of deko3d_shaders.bin's; one that "
+                      "deko3d_shaders.bin does not have is taken from it, not compiled. The "
+                      "same GLSL by another compiler or other compiler words, so the same picture: to compare two compilers in one "
+                      "run (in-run A/B 4320: the off half draws with deko3d_shaders.bin's code). While 4320 is among "
+                      "banjo_renut_ab_targets the code of both stays in memory (some 50 MB more) and each bind chooses; else that "
+                      "file's code is loaded in the other's place and a bind costs nothing. Empty (default): none, and nothing is read or kept. Read at start")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(banjo_deko3d_log_misses, false, "Banjo/Diagnostics",
                     "deko3d renderer: every shader variant a draw got the generic one for (neither loaded nor in "
@@ -508,10 +554,33 @@ struct InstalledPackage {
 };
 InstalledPackage g_installed;
 
+// Port 2480 (mirrorsedge-nx, etonedemid, 2026-11-30; card_read.h): a read from the card can fail and work a moment later. At a start
+// that cost the player every compiled shader: the cache's head not read was "another compiler's", and the cache started over; a walk that
+// stopped at such a read cut the file there; and a package not read left the game without its shaders for the run.
+REXCVAR_DEFINE_INT32(renut_card_read_tries, 4, "Renut",
+                     "deko3d: a read of deko3d_shaders.bin, its index or deko3d_glsl.bin that fails is tried this many times in all, and a "
+                     "cache that still cannot be read is left as it is for the next start (this run keeps no new shaders). 1: tried once, "
+                     "and the cache started over or cut there, as before")
+    .range(1, 10)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+int CardReadTries() {
+  static const int tries = std::clamp<int>(REXCVAR_GET(renut_card_read_tries), 1, 10);
+  return tries;
+}
+// 'wait_ms' more after each failure: 50 at a start, 2 while the game waits for one shader.
+bool CardRead(FILE *f, long at, void *out, size_t size, int wait_ms = 50) {
+  return ::renut::gpu::ReadAtAgain(f, at, out, size, CardReadTries(), [&](int attempt) {
+    static std::atomic<int> logged{0};
+    if (logged.fetch_add(1, std::memory_order_relaxed) < 8)
+      REXLOG_WARN("[deko3d] {} bytes at {} did not read from the card; again in {} ms (renut_card_read_tries)", size, at, wait_ms * attempt);
+    std::this_thread::sleep_for(std::chrono::milliseconds(wait_ms * attempt));
+  });
+}
+
 template <typename T>
 bool ReadAt(FILE *f, long at, std::vector<T> &out, size_t count) {
   out.resize(count);
-  return std::fseek(f, at, SEEK_SET) == 0 && (count == 0 || std::fread(out.data(), sizeof(T), count, f) == count);
+  return CardRead(f, at, out.data(), sizeof(T) * count);
 }
 
 [[gnu::cold]] InstalledPackage &OpenInstalled() {
@@ -536,7 +605,7 @@ bool ReadAt(FILE *f, long at, std::vector<T> &out, size_t count) {
       p.inputs.clear();
       p.literals.clear();
     };
-    if (std::fseek(f, 0, SEEK_SET) != 0 || std::fread(&h, sizeof(h), 1, f) != 1 || std::memcmp(h.magic, "BDKG", 4) != 0)
+    if (length < long(sizeof(h)) || !CardRead(f, 0, &h, sizeof(h)) || std::memcmp(h.magic, "BDKG", 4) != 0)
       return fail("not a package");
     if (h.version == 1) {  // katamari-nx (2026-11-02): the shaders alone, the table in the NRO: Open() reads it
       std::fclose(f);
@@ -550,8 +619,7 @@ bool ReadAt(FILE *f, long at, std::vector<T> &out, size_t count) {
     if (uint64_t(h.tableOffset) + 56ull * h.count > uint64_t(length) || h.dataOffset > uint64_t(length) ||
         info_offset + info_size > uint64_t(length) || info_size < 24 + 96ull * h.count)
       return fail("cut short");
-    if (std::fseek(f, long(info_offset), SEEK_SET) != 0 || std::fread(tag, 1, sizeof(tag), f) != sizeof(tag) ||
-        std::fread(counts, sizeof(uint32_t), 2, f) != 2)
+    if (!CardRead(f, long(info_offset), tag, sizeof(tag)) || !CardRead(f, long(info_offset + sizeof(tag)), counts, sizeof(counts)))
       return fail("unreadable");
     if (std::memcmp(tag, kInstalledTag, sizeof(tag)) != 0)
       return fail(fmt::format("made for another build (\"{}\", this NRO reads \"{}\")",
@@ -584,6 +652,22 @@ bool ReadAt(FILE *f, long at, std::vector<T> &out, size_t count) {
       REXLOG_INFO("[deko3d] installed GLSL package {}: {} shaders, {} MB in memory (compressed with a dictionary: no "
                   "card reads while the game runs)", path, h.count, p.data.size() >> 20);
       return;
+    }
+    // Port 2598 (renut_glsl_in_memory_mb): the same frames, from memory.
+    const uint64_t frames = uint64_t(length) - h.dataOffset, most = uint64_t(std::clamp<int32_t>(REXCVAR_GET(renut_glsl_in_memory_mb), 0, 256)) << 20;
+    if (frames && frames <= most && plume::Deko3DHeapRoomBytes() >= frames + (256ull << 20)) {
+      bool read = false;
+      try {
+        read = ReadAt(f, long(h.dataOffset), p.data, size_t(frames));
+      } catch (const std::bad_alloc &) {
+      }
+      if (read) {
+        std::fclose(f);
+        p.ok = p.dctx != nullptr;
+        REXLOG_INFO("[deko3d] installed GLSL package {}: {} shaders, {} KB in memory (raw frames; renut_glsl_in_memory_mb)", path, h.count, frames >> 10);
+        return;
+      }
+      std::vector<uint8_t>().swap(p.data);  // from the card, as before
     }
     p.file = f;
     p.ok = p.dctx != nullptr;
@@ -652,9 +736,9 @@ bool ReadRecord(FILE *f, long offset, uint64_t key, std::vector<uint8_t> &dksh, 
   other = false;
   const size_t size = dksh.size();
   if (!RecordCheckOn() || offset < long(kRecordHead))
-    return std::fseek(f, offset, SEEK_SET) == 0 && std::fread(dksh.data(), 1, size, f) == size;
+    return CardRead(f, offset, dksh.data(), size, 2);
   dksh.resize(size + kRecordHead);
-  const bool read = std::fseek(f, offset - long(kRecordHead), SEEK_SET) == 0 && std::fread(dksh.data(), 1, dksh.size(), f) == dksh.size();
+  const bool read = CardRead(f, offset - long(kRecordHead), dksh.data(), dksh.size(), 2);
   other = read && !RecordHeadIs(dksh.data(), key, uint32_t(size));
   if (read && !other)
     std::memmove(dksh.data(), dksh.data() + kRecordHead, size);
@@ -1001,10 +1085,14 @@ constexpr uint64_t kIndexAtMask = 0xFFFFFFFFFFull;
 
 // One record head (key, size, the DKSH magic) at `at`: false when there is not one.
 bool ReadCacheHead(FILE *f, long at, long length, uint64_t &key, uint32_t &size) {
+  uint8_t head[16];
   uint32_t magic = 0;
-  return at >= 0 && at + 16 <= length && std::fseek(f, at, SEEK_SET) == 0 && std::fread(&key, 8, 1, f) == 1 &&
-         std::fread(&size, 4, 1, f) == 1 && std::fread(&magic, 4, 1, f) == 1 && size <= (16u << 20) &&
-         at + 12 + long(size) <= length && RecordMagicOk(magic, size);
+  if (at < 0 || at + 16 > length || !CardRead(f, at, head, sizeof(head)))
+    return false;
+  std::memcpy(&key, head, 8);
+  std::memcpy(&size, head + 8, 4);
+  std::memcpy(&magic, head + 12, 4);
+  return size <= (16u << 20) && at + 12 + long(size) <= length && RecordMagicOk(magic, size);
 }
 
 // The index, when it matches the cache: c.index filled, the end of its records returned; else -1 (nothing kept).
@@ -1013,13 +1101,13 @@ long ReadCacheIndex(DkshCache &c, long length) {
   if (!f)
     return -1;
   CacheIndexHead h{};
-  bool ok = std::fread(&h, sizeof(h), 1, f) == 1 && std::memcmp(h.magic, "BDKI", 4) == 0 && h.version == 1 &&
+  bool ok = CardRead(f, 0, &h, sizeof(h)) && std::memcmp(h.magic, "BDKI", 4) == 0 && h.version == 1 &&
             std::memcmp(h.tag, kCacheTag, sizeof(kCacheTag)) == 0 && long(h.length) <= length && h.count > 0 &&
             h.count < (16u << 20);
   std::vector<CacheIndexRecord> records;
   if (ok) {
     records.resize(size_t(h.count));
-    ok = std::fread(records.data(), sizeof(CacheIndexRecord), records.size(), f) == records.size();
+    ok = CardRead(f, long(sizeof(h)), records.data(), sizeof(CacheIndexRecord) * records.size());
   }
   std::fclose(f);
   uint64_t key = 0;
@@ -1034,20 +1122,26 @@ long ReadCacheIndex(DkshCache &c, long length) {
   return long(h.length);
 }
 
-// The cache's records from `at` on, read in 4 MB pieces: the end of the last whole record.
-long WalkCacheRecords(DkshCache &c, long at, long length) {
+// The cache's records from `at` on, read in 4 MB pieces: the end of the last whole record. Port 2480: where a piece does not read,
+// its records' heads one by one (a bad place inside a record costs that record alone); 'unread' when it ended at a head the card
+// did not give, not at a record that is not whole.
+long WalkCacheRecords(DkshCache &c, long at, long length, bool *unread = nullptr) {
   constexpr size_t kPiece = 4u << 20;
   std::vector<uint8_t> buf(kPiece);
   long buf_at = -1;  // the file offset of buf[0]
   size_t buf_len = 0;
+  long heads_until = -1;  // port 2480
   while (at + 16 <= length) {
     if (buf_at < 0 || at < buf_at || at + 16 > buf_at + long(buf_len)) {
-      if (std::fseek(c.file, at, SEEK_SET) != 0)
-        break;
       buf_at = at;
-      buf_len = std::fread(buf.data(), 1, std::min<size_t>(kPiece, size_t(length - at)), c.file);
-      if (buf_len < 16)
+      buf_len = std::min<size_t>(kPiece, size_t(length - at));
+      if (at >= heads_until && !CardRead(c.file, at, buf.data(), buf_len))
+        heads_until = at + long(buf_len);
+      if (at < heads_until && !CardRead(c.file, at, buf.data(), buf_len = 16)) {
+        if (unread)
+          *unread = true;
         break;
+      }
     }
     const uint8_t *p = buf.data() + (at - buf_at);
     uint64_t key;
@@ -1109,12 +1203,40 @@ void WriteCacheIndex(const DkshCache &c) {
                                 : "deko3d_shaders_f" + std::to_string(flags) +
                                       (flags2 ? "_x" + std::to_string(flags2) : std::string()) + ".bin").string();
   c.file = std::fopen(c.path.c_str(), "r+b");
-  bool fresh = c.file == nullptr;
+  // Port 2480: a cache that is there and is not read or opened is left alone ('unread'), not started over.
+  bool unread = false;
+  if (!c.file && CardReadTries() > 1) {
+    std::error_code ec;
+    unread = std::filesystem::file_size(c.path, ec) > 0 && !ec;
+    for (int attempt = 1; unread && !c.file && attempt < CardReadTries(); ++attempt) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(50 * attempt));
+      c.file = std::fopen(c.path.c_str(), "r+b");
+    }
+    unread = unread && !c.file;
+  }
+  bool fresh = c.file == nullptr && !unread;
   if (c.file) {
     char head[24] = {};
     uint32_t version = 0, dict_size = 0;
-    bool head_ok = std::fread(head, 1, sizeof(head), c.file) == sizeof(head) && std::memcmp(head, "BDKC", 4) == 0 &&
+    long length = -1;
+    for (int attempt = 0; length < 0 && attempt < CardReadTries(); ++attempt) {
+      if (attempt)
+        std::this_thread::sleep_for(std::chrono::milliseconds(50 * attempt));
+      length = std::fseek(c.file, 0, SEEK_END) == 0 ? std::ftell(c.file) : -1;
+    }
+    const auto read = [&](long at, void *out, size_t size) {  // false with 'unread': the file has the bytes, the card did not give them
+      if (length >= 0 && at + long(size) > length)
+        return false;
+      const bool ok = CardRead(c.file, at, out, size);
+      unread = unread || (!ok && CardReadTries() > 1);
+      return ok;
+    };
+    bool head_ok = read(0, head, sizeof(head)) && std::memcmp(head, "BDKC", 4) == 0 &&
                    std::memcmp(head + 8, kCacheTag, sizeof(kCacheTag)) == 0;
+    if (head_ok && length < 0) {  // its length is not known: no record can be told from the end
+      head_ok = false;
+      unread = CardReadTries() > 1;
+    }
     if (head_ok) {
       std::memcpy(&version, head + 4, 4);
       head_ok = version == 1 || version == 2;
@@ -1122,10 +1244,10 @@ void WriteCacheIndex(const DkshCache &c) {
     // ssasr-nx (2026-12-02): version 2's dictionary (see kZstdMagic)
     if (head_ok && version == 2) {
       std::vector<uint8_t> dict;
-      head_ok = std::fread(&dict_size, 4, 1, c.file) == 1 && dict_size >= 8 && dict_size <= kCacheMaxDict;
+      head_ok = read(long(sizeof(head)), &dict_size, 4) && dict_size >= 8 && dict_size <= kCacheMaxDict;
       if (head_ok) {
         dict.resize(dict_size);
-        head_ok = std::fread(dict.data(), 1, dict.size(), c.file) == dict.size();
+        head_ok = read(long(sizeof(head)) + 4, dict.data(), dict.size());
       }
       if (head_ok) {
         c.dict = ZSTD_createDDict(dict.data(), dict.size());
@@ -1135,14 +1257,13 @@ void WriteCacheIndex(const DkshCache &c) {
       }
     }
     if (!head_ok) {
-      REXLOG_INFO("[deko3d] DKSH cache {}: another compiler's or unreadable; starting it over", c.path);
+      if (!unread)
+        REXLOG_INFO("[deko3d] DKSH cache {}: another compiler's or unreadable; starting it over", c.path);
       std::fclose(c.file);
       c.file = nullptr;
-      fresh = true;
+      fresh = !unread;
     }
     else {
-      std::fseek(c.file, 0, SEEK_END);
-      const long length = std::ftell(c.file);
       // Records up to the first that is not whole: its size runs past the end, or its data is not a DKSH (an append
       // the process did not finish). The file is cut there and new records follow the good ones. Before, appends
       // went after such a record, where the next start's walk never found them: Ryujinx runs 20-22 compiled the same
@@ -1153,10 +1274,15 @@ void WriteCacheIndex(const DkshCache &c) {
       const long indexed = use_index ? ReadCacheIndex(c, length) : -1;
       const size_t from_index = c.index.size();
       long at = indexed > 0 ? indexed : c.records_at;
-      at = WalkCacheRecords(c, at, length);
+      bool walk_unread = false;
+      at = WalkCacheRecords(c, at, length, &walk_unread);
       c.end = at;
       const bool walked = at != (indexed > 0 ? indexed : c.records_at);
-      if (at != length) {
+      if (walk_unread && CardReadTries() > 1) {  // port 2480: the records behind it are there; none is written over them
+        c.read_only = true;
+        REXLOG_WARN("[deko3d] DKSH cache {}: the card did not give the {} bytes after {} records: the file is left as it is, and this run "
+                    "keeps no new shaders (renut_card_read_tries)", c.path, length - at, c.index.size());
+      } else if (at != length) {
         REXLOG_WARN("[deko3d] DKSH cache {}: {} bytes after the last whole record ({} of them) dropped", c.path,
                     length - at, c.index.size());
         std::fflush(c.file);
@@ -1171,6 +1297,9 @@ void WriteCacheIndex(const DkshCache &c) {
                   c.index.size() - from_index, use_index && (walked || indexed < 0) ? "; the index written" : "");
     }
   }
+  if (!c.file && unread)
+    REXLOG_WARN("[deko3d] DKSH cache {}: there, but the card did not give it: left as it is for the next start; this run compiles its "
+                "shaders and keeps none (renut_card_read_tries)", c.path);
   if (fresh) {
     c.file = std::fopen(c.path.c_str(), "w+b");
     if (c.file) {
@@ -1197,6 +1326,90 @@ void WriteCacheIndex(const DkshCache &c) {
                   c.path, c.end >> 20, room >> 20, most >> 20);
     }
   }
+}
+
+// banjo-nx (2026-12-30, banjo_gpu1_other_cache): the second cache, read only; its index as the first one's (NAME.idx, made when it is not there).
+DkshCache g_other_cache;
+[[gnu::cold]] bool OtherCacheLookup(uint64_t key, std::vector<uint8_t> &dksh) {
+  DkshCache &c = g_other_cache;
+  {
+    std::lock_guard<std::mutex> lock(c.file_mutex);
+    const auto it = c.index.find(key);
+    if (it == c.index.end())
+      return false;
+    dksh.resize(it->second.second);
+    bool other;
+    if (!ReadRecord(c.file, it->second.first, key, dksh, other))
+      return false;
+  }
+  DkshUnpacked unpacked;
+  return DkshOfRecord(dksh, c.dict, unpacked);
+}
+// A variant the first cache does not have is taken from the second one, not compiled (one made for this build's new variants needs no other file).
+std::atomic<uint64_t> g_other_cache_only{0};
+// Without 4320 among the A/B's targets nobody asks for the first cache's code of a shader the second one has: that one's is loaded in its place, and a
+// bind has nothing to look up (some 1,600 a frame did, in both halves of every other pair).
+bool g_other_cache_first = false;
+std::atomic<uint64_t> g_other_cache_taken{0};
+bool OtherCacheHas(uint64_t key) { return g_other_cache.file && g_other_cache.index.count(key) != 0; }
+plume::Deko3DShaderCacheLookup OrOtherCache(plume::Deko3DShaderCacheLookup first) {
+  if (!g_other_cache.file)
+    return first;
+  return [first = std::move(first)](uint64_t key, std::vector<uint8_t> &dksh) {
+    if (g_other_cache_first && OtherCacheLookup(key, dksh)) {
+      g_other_cache_taken++;
+      return true;
+    }
+    if (first(key, dksh))
+      return true;
+    const bool there = OtherCacheLookup(key, dksh);
+    g_other_cache_only += there;
+    return there;
+  };
+}
+[[gnu::cold]] void LoadOtherCache() {
+  const std::string name = REXCVAR_GET(banjo_gpu1_other_cache);
+  if (name.empty())
+    return;
+  DkshCache &c = g_other_cache;
+  c.path = DekoFile(name).string();
+  c.file = std::fopen(c.path.c_str(), "rb");
+  char head[24] = {};
+  uint32_t version = 0, dict_size = 0;
+  bool ok = c.file && std::fread(head, 1, sizeof(head), c.file) == sizeof(head) && std::memcmp(head, "BDKC", 4) == 0 &&
+            std::memcmp(head + 8, kCacheTag, sizeof(kCacheTag)) == 0;
+  std::memcpy(&version, head + 4, 4);
+  if (ok && version == 2) {
+    std::vector<uint8_t> dict;
+    ok = std::fread(&dict_size, 4, 1, c.file) == 1 && dict_size >= 8 && dict_size <= kCacheMaxDict;
+    if (ok) {
+      dict.resize(dict_size);
+      ok = std::fread(dict.data(), 1, dict.size(), c.file) == dict.size() && (c.dict = ZSTD_createDDict(dict.data(), dict.size()));
+      c.records_at = long(sizeof(head)) + 4 + long(dict_size);
+    }
+  }
+  if (!ok || (version != 1 && version != 2)) {
+    REXLOG_WARN("[deko3d] other DKSH cache {} (banjo_gpu1_other_cache): not there, or another compiler's: every shader is deko3d_shaders.bin's", c.path);
+    if (c.file)
+      std::fclose(c.file);
+    c.file = nullptr;
+    return;
+  }
+  const auto t0 = std::chrono::steady_clock::now();
+  std::fseek(c.file, 0, SEEK_END);
+  const long length = std::ftell(c.file);
+  const long indexed = ReadCacheIndex(c, length);
+  c.end = WalkCacheRecords(c, indexed > 0 ? indexed : c.records_at, length);
+  if (c.end != indexed)
+    WriteCacheIndex(c);
+  g_other_cache_first = !AbListed(4320);
+  REXLOG_INFO("[deko3d] other DKSH cache {} (banjo_gpu1_other_cache, A/B 4320): {} variants (version {}), read in {} ms; {}", c.path, c.index.size(),
+              version, std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count(),
+              g_other_cache_first ? "its code in place of deko3d_shaders.bin's (4320 is not timed)" : "beside deko3d_shaders.bin's, chosen at each bind (4320 is timed)");
+  if (g_other_cache_first)
+    return;
+  plume::SetDeko3DTwinCache(OtherCacheLookup);
+  plume::Deko3DSetTwins(plume::kTwinOtherCode, true);
 }
 
 }  // namespace
@@ -1315,11 +1528,12 @@ static std::string UnpackGlsl(uint64_t hash, uint32_t &stage, bool &in_memory) {
   }
   stage = e->stage;
   std::string text(e->size, '\0');
-  if (installed && f.ddict) {
-    // banjo-nx (2026-10-23): from memory (a package with a dictionary).
+  if (installed && !f.data.empty()) {
+    // banjo-nx (2026-10-23): from memory (a package with a dictionary; port 2598: or one read whole).
     std::lock_guard<std::mutex> lock(f.mutex);
-    const size_t n = ZSTD_decompress_usingDDict(f.dctx, text.data(), e->size, f.data.data() + e->offset,
-                                                e->compressedSize, f.ddict);
+    const size_t n = f.ddict ? ZSTD_decompress_usingDDict(f.dctx, text.data(), e->size, f.data.data() + e->offset,
+                                                          e->compressedSize, f.ddict)
+                             : ZSTD_decompressDCtx(f.dctx, text.data(), e->size, f.data.data() + e->offset, e->compressedSize);
     if (ZSTD_isError(n) || n != e->size) {
       REXLOG_ERROR("[deko3d] shader {:016X}: the installed GLSL did not unpack ({})", hash,
                    ZSTD_isError(n) ? ZSTD_getErrorName(n) : "short");
@@ -1329,8 +1543,7 @@ static std::string UnpackGlsl(uint64_t hash, uint32_t &stage, bool &in_memory) {
   } else if (installed) {
     std::lock_guard<std::mutex> lock(f.mutex);
     std::vector<uint8_t> frame(e->compressedSize);
-    const bool read = std::fseek(f.file, long(f.data_offset + e->offset), SEEK_SET) == 0 &&
-                      std::fread(frame.data(), 1, frame.size(), f.file) == frame.size();
+    const bool read = CardRead(f.file, long(f.data_offset + e->offset), frame.data(), frame.size(), 2);  // port 2480
     const size_t n = read ? ZSTD_decompressDCtx(f.dctx, text.data(), e->size, frame.data(), frame.size()) : 0;
     if (!read || ZSTD_isError(n) || n != e->size) {
       REXLOG_ERROR("[deko3d] shader {:016X}: the installed GLSL did not read ({})", hash,
@@ -1519,6 +1732,9 @@ auto OnlyWhatEnds(Lookup lookup) {
   options.alphaToCoverageDither = Deko3DA2cDitherOn();
   options.stripRestart = Deko3DStripRestartOn();
   options.vsOutputs = Deko3DVsOutputsOn();
+  options.geometryInputs = PointFewVsOn();  // banjo-nx (2026-12-30, banjo_gpu1_point_vs)
+  options.keepUsual = AbListed(4321) || AbListed(4322) || AbListed(4324);
+  options.pointStrips = PointStripOn();  // banjo-nx (2026-12-30)
   options.uamFlags = Deko3DUamFlags();
   options.uamFlags2 = Deko3DUamFlags2() | (REXCVAR_GET(renut_deko3d_uam_skip_repeats) ? 0u : 49152u);  // ports 794, 1941, 1942
   options.logMisses = REXCVAR_GET(banjo_deko3d_log_misses);  // banjo-nx (2026-11-20)
@@ -1540,6 +1756,7 @@ auto OnlyWhatEnds(Lookup lookup) {
   options.compileRecheck = REXCVAR_GET(banjo_deko3d_compile_recheck);  // port 564 (fnv-nx)
   options.rawInputsNoWait = REXCVAR_GET(renut_deko3d_raw_inputs_no_wait);  // port 1133 (clos2-nx)
   options.drawCompilesTurn = options.asyncVariants && REXCVAR_GET(renut_deko3d_draw_compiles_turn);  // port 1132 (BAO-NX)
+  options.drawCompilesShare = std::clamp<int32_t>(REXCVAR_GET(renut_deko3d_draw_compiles_share), 1, 80);  // port 2237
   options.warpScratchKB = uint32_t(std::clamp<int32_t>(REXCVAR_GET(banjo_deko3d_warp_scratch_kb), 32, 1024));
   options.uamMaxGlslKB = uint32_t(std::max<int32_t>(REXCVAR_GET(banjo_deko3d_uam_max_glsl_kb), 0));
   options.asyncCacheReads = Deko3DAsyncCacheReadsOn();     // 2026-10-23
@@ -1547,6 +1764,7 @@ auto OnlyWhatEnds(Lookup lookup) {
   options.userClipEnable = Deko3DUserClipEnable();  // renut-ultimate, from rr6-nx (2026-11-05)
   options.depthResolve = Deko3DDepthResolveOn();  // sasrt-nx (2026-10-21)
   options.depthResolveLazy = Deko3DDepthResolveLazyOn();  // renut-ultimate (2026-11-08)
+  options.depthResolveWhole = REXCVAR_GET(renut_deko3d_decompress_whole);  // port 2353
   options.diagBarriers = REXCVAR_GET(sasrt_deko3d_diag_barriers);  // sasrt-nx (2026-11-08)
   options.descriptorCache = REXCVAR_GET(lo_deko3d_descriptor_cache);                       // port 59
   options.relaxedDescriptorCounters = REXCVAR_GET(lo_deko3d_relaxed_descriptor_counters);  // port 59
@@ -1560,6 +1778,8 @@ auto OnlyWhatEnds(Lookup lookup) {
   options.blendWordsNeeded = REXCVAR_GET(dmc_deko3d_blend_words_needed);  // dmc_devil-nx
   options.srgbRegisterKept = REXCVAR_GET(dmc_deko3d_srgb_register_kept);  // dmc_devil-nx
   options.earlyProgramsMarked = REXCVAR_GET(renut_early_programs_marked);  // port 1285
+  options.codeGap = REXCVAR_GET(renut_deko3d_code_gap);  // port 2430
+  options.retireByList = REXCVAR_GET(renut_deko3d_retire_by_list);  // port 2449
   options.genericDropsWide = REXCVAR_GET(renut_deko3d_generic_drops_wide);  // port 986 (spacemarine-nx's PR 4)
   options.nameThread = &banjo::renut_gpu::NameHostThread;  // port 431 (it reads renut_name_host_threads)
   plume::Deko3DSetOptions(options);
@@ -1580,15 +1800,16 @@ auto OnlyWhatEnds(Lookup lookup) {
   plume::Deko3DSetTextureSkip(Deko3DTextureSkipOn());       // banjo-nx (2026-10-27, render thread night)
   plume::Deko3DSetProvisionalCount(Deko3DProvisionalCountOn());  // banjo-nx (2026-10-28, render-thread round)
   LoadCache();
+  LoadOtherCache();         // banjo-nx (2026-12-30)
   PreloadTargetBlocks();  // port 699 (street12_target_preload_mb, 0: nothing)
   // banjo-nx (2026-10-23): the index only (asyncCacheReads).
   plume::SetDeko3DShaderCacheContains([](uint64_t key) {
     DkshCache &c = g_cache;
     std::lock_guard<std::mutex> lock(c.mutex);
-    return c.file != nullptr && (c.index.count(key) != 0 || c.waiting.Has(key));  // port 1147: or made and not yet written
+    return (c.file != nullptr && (c.index.count(key) != 0 || c.waiting.Has(key))) || OtherCacheHas(key);  // port 1147: or made and not yet written
   });
   plume::SetDeko3DShaderCache(
-      OnlyWhatEnds([](uint64_t key, std::vector<uint8_t> &dksh) {
+      OrOtherCache(OnlyWhatEnds([](uint64_t key, std::vector<uint8_t> &dksh) {
         DkshCache &c = g_cache;
         if (LookupDkshInMemory(c, key, dksh))  // port 1147
           return true;
@@ -1639,8 +1860,9 @@ auto OnlyWhatEnds(Lookup lookup) {
             c.index_made_again = true;
             const size_t before = c.index.size();
             c.index.clear();
-            WalkCacheRecords(c, c.records_at, c.end);
-            if (REXCVAR_GET(banjo_deko3d_cache_index))
+            bool unread = false;  // port 2480: an index with records missing is not written
+            WalkCacheRecords(c, c.records_at, c.end, &unread);
+            if (REXCVAR_GET(banjo_deko3d_cache_index) && !unread)
               WriteCacheIndex(c);
             REXLOG_WARN("[deko3d] DKSH cache {}: its index named another shader's record: made again ({} records, {} before)", c.path,
                         c.index.size(), before);
@@ -1684,7 +1906,7 @@ auto OnlyWhatEnds(Lookup lookup) {
         }
         c.hits++;
         return true;
-      }),
+      })),
       [](uint64_t key, const std::vector<uint8_t> &dksh) {
         DkshCache &c = g_cache;
         if (DkshStoreUnlockedOn()) {  // port 525 (lp3-nx): the index lock free while the record is written
@@ -1875,8 +2097,9 @@ namespace banjo::renut_gpu::deko3d {
   // renut-ultimate (2026-11-08): the depth decompresses (sasrt_deko3d_depth_resolve, ultimate_deko3d_depth_resolve_lazy).
   if (Deko3DDepthResolveOn())
     r += fmt::format("; depth decompresses (sasrt_deko3d_depth_resolve): {} where the target was bound, {} left for "
-                     "later, {} done later for a read", st.depthResolvesBound.load(), st.depthResolvesDeferred.load(),
-                     st.depthResolvesLater.load());
+                     "later, {} done later for a read; {} of them with the scissor opened for it (renut_deko3d_decompress_whole)",
+                     st.depthResolvesBound.load(), st.depthResolvesDeferred.load(), st.depthResolvesLater.load(),
+                     st.depthResolvesOpened.load());
   if (const uint64_t held = st.clearsHeld.load())  // port 1289
     r += fmt::format("; clears of multisampled targets (renut_deko3d_sunk_clears): {} held, {} never sent, {} sent ({} with their "
                      "target bound for it); their stencil halves (renut_deko3d_sunk_stencil): {} times left at a draw or a read, "
@@ -1904,6 +2127,21 @@ namespace banjo::renut_gpu::deko3d {
   if (const uint64_t peak = st.drawCompilesPeak.load())
     r += fmt::format("; compiles for draws on a stand-in: {} waiting, {} at most, {} done (renut_deko3d_draw_compiles_turn)",
                      st.drawCompilesWaiting.load(), peak, st.drawCompilesDone.load());
+  if (g_other_cache.file && g_other_cache_first)  // banjo-nx (2026-12-30)
+    r += fmt::format("; the other cache's code (banjo_gpu1_other_cache) in place of deko3d_shaders.bin's: {} shaders loaded from it", g_other_cache_taken.load());
+  else if (g_other_cache.file)
+    r += fmt::format("; the other cache's code (banjo_gpu1_other_cache, A/B 4320): shaders with other code {} ({} KB), with the same {}, not in it {}, only in it {}; "
+                     "binds with it: other code {}, the same {}, a stage not in it {}; binds of the off half {}",
+                     st.twinsOther.load(), st.twinBytes.load() >> 10, st.twinsSame.load(), st.twinsMissing.load(), g_other_cache_only.load(), st.twinBindsOther.load(),
+                     st.twinBindsSame.load(), st.twinBindsMissing.load(), st.twinBindsOwn.load());
+  if (const uint64_t few = st.fewPipelines.load())  // banjo-nx (2026-12-30)
+    r += fmt::format("; point sprites with the short geometry shader (banjo_gpu1_point_gs, A/B 4321): {} pipelines, {} of them with a vertex shader "
+                     "that writes less (banjo_gpu1_point_vs, 4322); binds that took the usual ones (the off half): {}",
+                     few, st.fewVertexShaders.load(), st.usualBinds.load());
+  if (const uint64_t strips = st.pointStrips.load(), missing = st.pointStripsMissing.load(); strips | missing)  // banjo-nx (2026-12-30)
+    r += fmt::format("; point sprites as strips of corners (banjo_gpu1_point_strip, A/B 4324): {} pipelines, {} left as they are (their variant is not in the "
+                     "cache); {} draws of {} points; the usual pipeline bound {} times",
+                     strips, missing, st.pointStripDraws.load(), st.pointStripPoints.load(), st.pointStripUsual.load());
   if (g_cache.image_hits)  // port 1147
     r += fmt::format("; DKSH cache hits taken from memory (renut_dksh_in_memory_mb): {}", g_cache.image_hits);
   return r;

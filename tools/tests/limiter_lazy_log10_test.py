@@ -194,6 +194,7 @@ def main():
         check('a game without the limiter', l.left_alone(d) is None)
         post = open(os.path.join(TOOLS, 'post_codegen.py'), encoding='utf-8').read()
         steps = re.findall(r"run\(tool\('(\w+)\.py'\)", post)
+        steps.remove('register_table')  # (port 2630: it writes the list of the functions, no function)
         check('the last step that writes', steps.index('limiter_lazy_log10') == len(steps) - 2 and steps[-1] == 'check_inlined_args')
         check('post_codegen.py says it at the end', post.index('limiter_lazy_log10.left_alone(') > post.index("print('post_codegen: optimised codegen steps done')"))
         cxx = shutil.which('clang++') or shutil.which('g++')

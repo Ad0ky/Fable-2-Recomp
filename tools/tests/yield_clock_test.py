@@ -17,7 +17,8 @@ def main():
     assert m, 'the two numbers are gone from MaybeYield'
     quick, micro = int(m.group(1)), int(m.group(2))
     assert 'in_a_row = now - previous < kQuick ? in_a_row + 1 : 0;' in part
-    assert part.count('previous = chrono::RawTicks() - kMicrosecond;') == 1 and part.count('previous = chrono::RawTicks();') == 2
+    # (three: after the spin, after a yield, and after port 2550's sleep of a long run, which is no quick yield)
+    assert part.count('previous = chrono::RawTicks() - kMicrosecond;') == 1 and part.count('previous = chrono::RawTicks();') == 3
     assert part.index('#if defined(__SWITCH__)') < part.index('kQuick') < part.index('#endif')
     raw = open(os.path.join(ROOT, 'sdk/include/rex/chrono/raw_ticks.h'), encoding='utf-8').read()
     assert 'mrs %0, cntpct_el0' in raw and 'ms * 19200' in raw

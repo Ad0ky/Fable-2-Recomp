@@ -68,6 +68,8 @@
 #include "renut_engine/gpu/guest/guest_memory.h"
 #include "renut_engine/gpu/guest/guest_records.h"
 #include "renut_engine/gpu/guest/vblank.h"
+#include "renut_engine/gpu/guest/widescreen.h"  // port 2250
+#include "renut_engine/gpu/guest/vblank_rule.h"  // port 2280
 #include "renut_engine/gpu/log.h"
 #include "renut_engine/gpu/backend/memory_report.h"
 #include "renut_engine/gpu/backend/queued.h"
@@ -368,6 +370,26 @@ void SetScalerParameters(native::Device d, const be_u32 *scaler) {
 void SetGammaRamp(native::Device d, const u16 *ramp);
 void SetPWLGamma(native::Device d, const u16 *pwl);
 
+// Port 2250 (sonic-free-riders-nx, boraeskicioglu, 2026-12-30): where the console's scaler puts this front buffer on the screen
+// (backend/scanout_rules.h): by the parameters Swap is given or, without them, the device's copy of the presentation parameters'.
+// None when the picture is a part of the buffer that port 169 (off) would cut out, and when the game's screen was widened.
+struct ScreenSize {
+  u32 w = 0, h = 0;
+};
+static ScreenSize g_screen_size;  // the display mode's, as the device was told it
+static ScreenBox BoxOfSwap(u32 device_va, u32 front_buffer, u32 parameters, bool crop) {
+  const u32 at = parameters ? parameters : device_va ? device_va + kDeviceOffsetScalerParameters : 0;
+  const auto *const p = at ? GuestPtr<const be_u32>(at) : nullptr;
+  const auto *const header = front_buffer ? GuestPtr<const d3d::BaseTexture>(front_buffer) : nullptr;
+  if (!p || !header || GuestScreenWidth() != 1280)
+    return {};
+  const u32 rect[4] = {p[0], p[1], p[2], p[3]};
+  const u32 size = header->Format.dword[2];  // (a 2D texture's: width - 1 in bits 0-12, height - 1 in bits 13-25)
+  if (!crop && !SourceIsWhole(rect, (size & 0x1FFF) + 1, ((size >> 13) & 0x1FFF) + 1)) [[unlikely]]
+    return {};
+  return ScalerBox(p[4], p[5], g_screen_size.w, g_screen_size.h);
+}
+
 // BOOL D3D::InitializePresentationParameters(CDevice*, D3DPRESENT_PARAMETERS*)
 // [0x82641EA8]: the video mode, the automatic back/depth buffers and the
 // presentation state. N&B's parameters (sub_823BB980) disable the automatic
@@ -398,6 +420,7 @@ bool InitializePresentationParameters(native::Device d, u32 parameters_va) {
   d.SetW(0x5430, u32(mode.display_width));  // fable2-nx (N&B TU3->Fable 2): 0x5430->0x5430
   d.SetW(0x5434, u32(i64(float(mode.refresh_rate) + 0.5f)));  // fable2-nx (N&B TU3->Fable 2): 0x5434->0x5434
   d.SetW(0x542C, u32(mode.display_height));  // fable2-nx (N&B TU3->Fable 2): 0x542C->0x542C
+  g_screen_size = {u32(mode.display_width), u32(mode.display_height)};  // port 2250
 
   // Port 951 (hydro-thunder-nx): a game that does not disable the automatic front buffer gets one (renut_auto_front_buffer).
   switch (native::AutoFrontBufferRule(REXCVAR_GET(renut_auto_front_buffer), p[15], width, height)) {
@@ -1097,6 +1120,40 @@ u32 D3DDevice_BeginCommandBuffer_hook(u32 device_va, u32 command_buffer, u32 fla
   return 0;
 }
 
+// Port 2479 (saintsrow-nx, youlaX, 2026-12-20): the space a game keeps for a command buffer's packets. Renut records the draws on
+// the host and writes few of them, but what the game's own Direct3D still writes between the hooks comes from the pool the game
+// made, and nothing here gives a segment back to it: Saints Row's ran dry. Its EndCommandBuffer then answered E_OUTOFMEMORY,
+// the game threw the buffer away, and its mesh draws asked D3DDevice_QueryBufferSpace first and left themselves out below
+// 64 KB: the world was black. A buffer that is recorded on the host has room, whatever the pool says.
+REXCVAR_DEFINE_BOOL(renut_recorded_buffer_room, true, "Renut",
+                    "A command buffer that Renut records on the host does not run out of the game's packet pool: EndCommandBuffer "
+                    "answers S_OK, and a port's D3DDevice_QueryBufferSpace (RENUT_QUERY_BUFFER_SPACE_HOOK) says 1 MB is free "
+                    "(saintsrow-nx: the world was black). false: what the game's pool says, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+bool RecordedBufferRoomOn() {
+  static std::atomic<int8_t> on_slot{0};
+  return ::rex::LatchedFlag(on_slot, [] { return bool(REXCVAR_GET(renut_recorded_buffer_room)); });
+}
+// The hook's part: false when the device records nothing (the game's own function answers then). A null place is not written.
+[[maybe_unused]] bool RecordedBufferSpace(u32 device_va, u32 used_va, u32 free_va) {
+  if (!RecordedBufferRoomOn() || !device_va || !IsRecordingCommandBuffer(device_va))
+    return false;
+  if (auto *used = GuestPtr<be_u32>(used_va))
+    *used = 0u;
+  if (auto *free = GuestPtr<be_u32>(free_va))
+    *free = 0x100000u;
+  return true;
+}
+// One line at the game's own address: RENUT_QUERY_BUFFER_SPACE_HOOK(sub_825DA240); (Saints Row's, XDK 2.0.3215; the base registers
+// none: Katamari records no command buffers).
+#define RENUT_QUERY_BUFFER_SPACE_HOOK(subroutine)                                                                  \
+  REX_IMPORT(__imp__##subroutine, renut_query_space_original_##subroutine, void(u32, u32, u32));                    \
+  static void renut_query_space_##subroutine(u32 device, u32 used, u32 free) {                                      \
+    if (!RecordedBufferSpace(device, used, free))                                                                   \
+      renut_query_space_original_##subroutine(device, used, free);                                                  \
+  }                                                                                                                 \
+  BANJO_RENUT_HOOK(subroutine, renut_query_space_##subroutine)
+
 // HRESULT D3DDevice_EndCommandBuffer(D3DDevice*) [0x82640DE8]
 // The state left dirty would be written into the buffer (Flags bit 5 at
 // Begin); then everything is unbound, and the device is pointed at its side
@@ -1107,6 +1164,7 @@ u32 D3DDevice_EndCommandBuffer_hook(u32 device_va) {
   if (!d)
     return 0;
   auto *buffer = GuestPtr<be_u32>(d.W(native::off::CommandBuffer));
+  const bool recorded = buffer && IsRecordingCommandBuffer(device_va);  // port 2479
   if (buffer && (u32(buffer[kBufferFlags / 4]) & 0x8000)) {
     d.TouchTags();  // banjo-nx (2026-10-26, banjo_renut_tags)
     for (u32 i = 0; i < 5; ++i)
@@ -1127,7 +1185,14 @@ u32 D3DDevice_EndCommandBuffer_hook(u32 device_va) {
     buffer[0x8C / 4] = d.W(native::off::RingLimit);
     buffer[0x90 / 4] = native::GpuAddress(end) - 0x40000000u;
   }
-  const bool out_of_memory = (d.B(native::off::Flags1) & 0x20) != 0;
+  bool out_of_memory = (d.B(native::off::Flags1) & 0x20) != 0;
+  if (out_of_memory && recorded && RecordedBufferRoomOn()) [[unlikely]] {  // port 2479
+    out_of_memory = false;
+    static std::atomic<u32> logged{0};
+    if (logged.fetch_add(1, std::memory_order_relaxed) < 2)
+      RGPU_INFO("EndCommandBuffer on device {:08X}: the game's packet pool ran out; the draws are recorded on the host, so the "
+                "buffer is done (renut_recorded_buffer_room)", device_va);
+  }
   if (buffer)
     buffer[kBufferFlags / 4] = native::Insert(buffer[kBufferFlags / 4], out_of_memory ? 7 : 1, 0, 4);
   // CDevice::MarkAsOutOfMemory: the device writes nowhere until the next Begin.
@@ -1157,16 +1222,25 @@ void D3DDevice_RunCommandBuffer_hook(u32 device_va, u32 command_buffer,
 
 // Port 1696 (host code round, 2026-12-27): the frame's switches, read at the first Swap: one line and one test for what were five, each a
 // guard and a value somewhere else. The render thread reads them in the frames that Swap hands it.
+// Port 2280 (clos2-nx, jetstrike94, 2026-12-30): Swap's own loop and D3DDevice_GetSwapStatus take the Swap calls less the swaps shown for the frames
+// still to be displayed. The console's vertical blank interrupt counts those; none runs here, so the word stayed 0 and a game that waits for
+// the status before its next frame waited for ever (Lords of Shadow 2). Renut's Swap takes each at once, as the callback's data says (guest/vblank.cpp).
+REXCVAR_DEFINE_BOOL(renut_swaps_shown, true, "Renut",
+                    "Renut's renderer: each Swap counts as shown in the device's own count, which the console's vertical blank interrupt keeps "
+                    "(port 2280): a game that asks D3DDevice_GetSwapStatus whether its frames are out waits for ever without it. false: the "
+                    "count stays as the game's Direct3D left it")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 struct SwapSwitches {
   bool made = false;
   bool after = false;          // banjo_renut_bookkeeping_after_present
   bool crop = false;           // banjo_renut_scaler_crop
   bool hold = false;           // street12_present_two_refreshes, held before the present
   bool hold_at_queue = false;  // held inside it (street12_present_after_submit)
+  bool shown = false;          // renut_swaps_shown
 };
 static constinit SwapSwitches g_swap_switches;
 
-// Port 1696: what a Swap hands the render thread, in a ring: as captures (56 bytes) they were a block from the heap a frame, made on the
+// Port 1696: what a Swap hands the render thread, in a ring: as captures (56 bytes, 64 with port 2250's) they were a block from the heap a frame, made on the
 // game's thread and given back on the render thread (blur_small_alloc.cpp's dearest way). QueueFrame returns only when kMaxFramesAhead
 // frames at most are not done, so three places are in use at the most.
 struct alignas(64) SwapArgs {
@@ -1174,7 +1248,9 @@ struct alignas(64) SwapArgs {
   std::optional<d3d::TextureFetchConstant> front_format;  // (port 1252)
   uint64_t ordinal = 0;
   std::array<i32, 4> scaler{};
+  ScreenBox box;  // port 2250
 };
+static_assert(sizeof(SwapArgs) == 64);
 static SwapArgs g_swap_args[8];
 static_assert(std::size(g_swap_args) >= render_thread::kMaxFramesAhead + 2);
 
@@ -1185,6 +1261,7 @@ static_assert(std::size(g_swap_args) >= render_thread::kMaxFramesAhead + 2);
   s.crop = REXCVAR_GET(banjo_renut_scaler_crop);
   s.hold_at_queue = banjo::display_sync::HoldPresentAtQueue();
   s.hold = !s.hold_at_queue && banjo::display_sync::HoldsPresents();
+  s.shown = REXCVAR_GET(renut_swaps_shown);
   s.made = true;
 #if REX_PLATFORM_SWITCH
   if (REXCVAR_GET(banjo_renut_core_layout)) {
@@ -1246,6 +1323,12 @@ void D3DDevice_Swap_hook(u32 device_va, u32 front_buffer, u32 parameters) {
   if (!g_swap_switches.made) [[unlikely]]
     SetCoreLayoutOnce();
   renut::frame_stats::OnGameFrame();
+  // Port 2322 (TD-nx, ramonDias07, 2026-12-30): a game that makes its device by another way than Direct3D_CreateDevice (The Darkness): the
+  // device that swaps is the title's. Without one the overlay took the game for not started and showed black pictures between the game's.
+  if (device_va && !Video::GuestDevice()) [[unlikely]] {
+    RGPU_INFO("Guest D3D device {:#010x} taken from its first swap", device_va);
+    Video::SetGuestDevice(device_va);
+  }
   rex::system::waitreg::WaitTraceSwap();  // port 1185 (renut_wait_trace_s)
   native::CodeStep(native::CodeSite::kSwap);  // port 1720
   native::HeaderSeqFrame();  // pgr4-nx (2026-12-10, A/B 598): the setters' header sequence, a frame on
@@ -1265,7 +1348,10 @@ void D3DDevice_Swap_hook(u32 device_va, u32 front_buffer, u32 parameters) {
     auto word = [device](u32 offset) -> be_u32 & {
       return *reinterpret_cast<be_u32 *>(device + offset);
     };
-    word(d3d::kDeviceOffsetSwapCount) = u32(word(d3d::kDeviceOffsetSwapCount)) + 1;
+    const u32 swaps = u32(word(d3d::kDeviceOffsetSwapCount)) + 1;
+    word(d3d::kDeviceOffsetSwapCount) = swaps;
+    if (g_swap_switches.shown) [[likely]]
+      word(vblank::ShownOffset(d3d::kDeviceOffsetSwapCount)) = swaps;  // port 2280
     const u32 fence_tag = word(d3d::kDeviceOffsetFenceTag);
     word(d3d::kDeviceOffsetSwapFenceTag) = fence_tag;
     word(d3d::kDeviceOffsetPresentFenceTag) = fence_tag;
@@ -1299,6 +1385,7 @@ void D3DDevice_Swap_hook(u32 device_va, u32 front_buffer, u32 parameters) {
       for (int i = 0; i < 4; ++i)
         args.scaler[i] = i32(u32(p[i]));
   }
+  args.box = BoxOfSwap(device_va, front_buffer, parameters, crop);  // port 2250
   cpu_spike::AtSwap();  // port 1190 (renut_diag_cpu_spike_ms, 0: none)
   // Port 1252 (nfsmw-nx): the front buffer's header as the game gives it.
   args.front_format.reset();
@@ -1312,15 +1399,20 @@ void D3DDevice_Swap_hook(u32 device_va, u32 front_buffer, u32 parameters) {
     const std::optional<d3d::TextureFetchConstant> &front_format = args.front_format;
     const std::array<i32, 4> &scaler = args.scaler;
     const uint64_t swap_ordinal = args.ordinal;
-    const auto [made, after, crop, hold, hold_at_queue] = g_swap_switches;  // port 1696
+    const auto [made, after, crop, hold, hold_at_queue, shown] = g_swap_switches;  // port 1696
     PresentImage image;
     {
       std::lock_guard lock(State().mutex);
       // (port 1252: the texture the frame was resolved through, for all that looks the front buffer up from here on)
       const u32 front_buffer = front_format ? PresentTextureVaLocked(swap_buffer, *front_format) : swap_buffer;
+      UiTargetAtSwapLocked();  // banjo-nx (2026-12-30, banjo_gpu4_ui_into_swap)
       image = crop ? FrontBufferImageLocked(front_buffer, scaler.data()) : FrontBufferImageLocked(front_buffer);
-      if (image.texture)
+      image.box = args.box;  // port 2250
+      FlatShownLocked(front_buffer);  // port 2281
+      if (image.texture) {
         State().last_front_buffer = front_buffer;
+        State().last_box = args.box;
+      }
       if (!after) {
         AdvanceTextureFrameLocked();
         AdvanceStreamCacheFrameLocked();
@@ -1339,7 +1431,8 @@ void D3DDevice_Swap_hook(u32 device_va, u32 front_buffer, u32 parameters) {
     cpu_spike::AfterPresent(swap_ordinal);  // port 1190
     if (after) {
       rex::latency::NotePresented(swap_ordinal);  // banjo-nx (2026-10-19, input latency)
-      banjo::display_sync::NotePresented(swap_ordinal);  // banjo-nx (2026-10-19, latency batch 3)
+      if (!Video::PresentNoted())                 // port 2366: the stage's present, the stage's note
+        banjo::display_sync::NotePresented(swap_ordinal);  // banjo-nx (2026-10-19, latency batch 3)
       {
         std::lock_guard lock(State().mutex);
         AdvanceTextureFrameLocked();
@@ -1350,7 +1443,8 @@ void D3DDevice_Swap_hook(u32 device_va, u32 front_buffer, u32 parameters) {
       return;
     }
     rex::latency::NotePresented(swap_ordinal);  // banjo-nx (2026-10-19, input latency)
-    banjo::display_sync::NotePresented(swap_ordinal);  // banjo-nx (2026-10-19, latency batch 3)
+    if (!Video::PresentNoted())
+      banjo::display_sync::NotePresented(swap_ordinal);  // banjo-nx (2026-10-19, latency batch 3)
   }, &args);
   RunReadyCallbacks();
 

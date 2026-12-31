@@ -370,7 +370,7 @@ def i1151_singles_stay_single(root):
                 st = step(st, old); cstep(c, old)
         return k
     each(root, fn, 'i1151_singles_stay_single')
-LFSD = re.compile(r'^\t((?:l_)?f\d+)\.f64 = (?:REX_STACK_LANE\(((?:l_)?v\d+), (\d), )?rex::ppc::SingleToDoublePure\((fb\d+)\.u32\)\)?;[ \t]*(?://.*)?\r?$')
+LFSD = re.compile(r'^\t((?:l_)?f\d+)\.f64 = (?:REX_STACK_LANE\(((?:l_)?v\d+), (\d), )?rex::ppc::SingleToDoublePure\((fb\d+|temp)\.u32\)\)?;[ \t]*(?://.*)?\r?$')  # (temp: port 2512's, tools/denormal_loads.py)
 CMPD = re.compile(r'^\t(?:(cr\d)\.compare\(|rex::ppc::CompareAnyMode\((cr\d), |REX_COMPARE_SINGLES\((cr\d), )((?:l_)?f\d+)\.f64, ((?:l_)?f\d+)\.f64\);\r?$')
 def reaching(L, B, r, k, i):
     """the lines that may have written register r last before line i of block k; None among them: the entry"""
@@ -395,7 +395,7 @@ def i1113b_lfs_zero_compare_anywhere(root):
               '#define REX_CMP_ZERO_SINGLE(cr, bits) do { const uint32_t rex_b_ = (bits); (cr).gt = uint32_t(rex_b_ - 0x80000001u) < 0x7F800000u; (cr).lt = uint32_t(rex_b_ - 1u) < 0x7F800000u; (cr).eq = (rex_b_ << 1) == 0; (cr).un = (rex_b_ << 1) > 0xFF000000u; } while (0)']) + nl)
     zero = lambda c: c is not None and c << 1 & 0xFFFFFFFF == 0
     def fn(L, a, b, nm, par):
-        if not any('SingleToDoublePure(fb' in l for l in L[a:b]) or not any(CMPD.match(l) for l in L[a:b]): return 0
+        if not any('SingleToDoublePure(fb' in l or 'SingleToDoublePure(temp' in l for l in L[a:b]) or not any(CMPD.match(l) for l in L[a:b]): return 0
         B, lab, ok = blocks(L, a, b, par)
         if not ok: return 0
         cst, cstep = fconstants(L, B); k = 0; names = {}; todo = []

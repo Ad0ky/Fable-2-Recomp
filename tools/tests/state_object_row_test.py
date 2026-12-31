@@ -209,6 +209,8 @@ VideoState &State() { return g_state; }
 struct { bool active = false; } g_uip;
 struct { u32 target_va = 0; } g_cube_half;
 struct { const void *target = nullptr; } g_smaa_strips;
+namespace flat_frame { uint8_t g_look = 0; }  // (port 2281: no frames are generated here)
+template <class D, class C, class R> void FlatNoteLocked(D, const C &, R) {}
 bool AnotherStripLocked(const u8 *) { return false; }  // (no strips here)
 bool StripsKeepStateOn() { return true; }
 bool StatePrimitiveOn() { return true; }
@@ -465,6 +467,7 @@ bool SteadyFieldsLocked(FastState &f, u32 fields) { if (!(fields & ~kFieldsStead
 }  // namespace renut::gpu
 namespace renut::gpu::census { enum { kDrawState }; struct Scope { explicit Scope(int) {} }; }
 namespace renut::gpu {
+void InvalidateHostPacketsLocked() {}  // port 2516: the tiles moved (host packets are not in play here)
 @DRAWSTATE@
 
 // ---- the game
@@ -927,7 +930,7 @@ BROKEN = [
     ("as many tiles of other rects not told", 'draw', 'if (g_tiles.size() == now && (!now || std::memcmp(g_tiles.data(), rects, now * sizeof(ClearRect)) == 0))',
      'if (g_tiles.size() == now)'),
     ("the last viewport kept behind other tiles", 'draw', 'g_fast_single.viewport_tiles = ~size_t(0);', ''),
-    ("the rects' numbers begin again unnoticed", 'draw', 'ForgetStateNamesLocked();\n}', ';\n}'),
+    ("the rects' numbers begin again unnoticed", 'draw', 'ForgetStateNamesLocked();\n    InvalidateHostPacketsLocked();', 'InvalidateHostPacketsLocked();'),
     ("a draw found under the verify not counted", 'inl', '++h.pays.found;\n      return 0;', 'return 0;'),
     ("a scene in tiles refused", 'inl', '  if (Fw(fw, kFwPredicationFull)) [[unlikely]]', '  if (g_tiles.size() >= 2 || Fw(fw, kFwPredicationFull)) [[unlikely]]'),
 ]

@@ -327,9 +327,12 @@ def main():
             if r.returncode:
                 fail('a stopped thread held the others up, or the turn was not got')
         for how in ('at once', 'without'):
-            b = subprocess.run([str(exe), how], capture_output=True, text=True, timeout=120)
-            print(b.stdout.strip())
-            if not re.search(r': [1-9]\d* hangs', b.stdout):
+            for _ in range(12):  # (the fault needs a thread stopped at the wrong moment: one start in three can pass without)
+                b = subprocess.run([str(exe), how], capture_output=True, text=True, timeout=120)
+                print(b.stdout.strip())
+                if re.search(r': [1-9]\d* hangs', b.stdout):
+                    break
+            else:
                 fail('the way without the hook, or without the draws\' locks, was not seen to hang')
     print('ok')
 

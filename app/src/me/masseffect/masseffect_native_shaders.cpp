@@ -5,7 +5,7 @@
 #include "masseffect_native_shaders.h"
 
 #include "masseffect_shader_library.h"
-#include "../me_shader_identity.h"
+#include "../me_vertex_fetch_selection.h"
 
 #include <rex/cvar.h>  // port 477
 #include <rex/logging.h>
@@ -803,7 +803,7 @@ const ShaderEntry* ShadersNative::Identify(bool vertices,
     if (!chosen && vertices) {
       for (uint32_t index : c->second) {
         const ShaderEntry& e = d.inputs[index];
-        if (!me::native::VertexShaderIdentityMatches(
+        if (!me::native::VertexShaderIdentityMatchesAnyOrder(  // Port 2475
                 {me::native::ShaderIdentityStage::Vertex, microcode},
                 {me::native::ShaderIdentityStage::Vertex, e.microcode}, e.elements,
                 [](const ElementVertex& element) { return element.instruction; })) {

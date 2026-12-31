@@ -68,6 +68,8 @@ static_assert(kLastBindingSlots == 1u << (32 - 18));
 extern std::atomic<uint32_t> g_last_binding_gen;
 void NoteDrawBindingsChanged();  // pgr4-nx (2026-12-11, A/B 606): raised with it (backend/queued.cpp)
 void ApplyBindingLocked(u32 id);
+// Port 2474: the declaration and the strides (bytes) of a bind; null: no such bind. Any thread; both stay as they are.
+const VertexDeclarationRecord *BindingDeclaration(u32 id, u32 (&strides)[d3d::kMaxStreams]);
 
 // After the original BeginCommandBuffer: drops what the buffer held before.
 void BeginRecording(u32 device_va, u32 command_buffer_va);

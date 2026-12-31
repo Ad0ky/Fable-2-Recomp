@@ -32,6 +32,10 @@
 
 namespace rex::runtime {
 
+// Port 2395: before a stop the game itself asked for (KeBugCheckEx, an exception nobody catches): `what`, and of the guest thread
+// that runs this its registers, its callers and the words its registers point at. Log only.
+void LogGuestStop(const char* what);
+
 // Forward declarations
 class ExportResolver;
 class ThreadState;
@@ -144,6 +148,7 @@ class FunctionDispatcher : public IModuleRegistrar {
     uint32_t table_base;  // street12-nx: where its dispatch table is (the image end unless moved)
     uint32_t next_thunk_address;
     uint32_t thunk_limit;
+    std::unordered_map<::PPCFunc*, uint32_t> thunks;  // port 2231: the thunk each function has here already
   };
 
   ModuleTableInfo* FindModuleByAddress(uint32_t guest_address);

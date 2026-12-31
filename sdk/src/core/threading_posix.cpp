@@ -55,6 +55,7 @@ static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC, "This file is POSIX-only")
 #include <sys/syscall.h>
 #endif
 #include "wake_point.h"  // port 1465
+#include "smaller_stack_rule.h"  // port 2432
 #include <sys/time.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -105,6 +106,13 @@ REXCVAR_DEFINE_INT32(switch_thread_stack_pool, 4, "Threading",
                      "more for a game that makes many threads at a load: fewer heap blocks taken and given back, more "
                      "heap held)")
     .range(4, 64)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
+// Port 2432 (fc4-nx, Steammaker212, 2026-12-30; smaller_stack_rule.h).
+REXCVAR_DEFINE_BOOL(switch_smaller_stack_fallback, true, "Threading",
+                    "Switch: a game thread whose stack cannot be had after four tries gets a smaller one, half each time down to "
+                    "1 MB, instead of never running (fc4-nx: the game stood still behind its first movie, waiting for that thread). "
+                    "The log names it. false: given up, as before")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 // Port 727 (upstream ReXGlue v0.14.0, its d48a36c, "park a POSIX thread that is suspended after it was created
@@ -228,6 +236,13 @@ REXCVAR_DEFINE_BOOL(thread_semaphore_open_word, true, "Threading",
                     "before")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
+REXCVAR_DEFINE_BOOL(thread_semaphore_hand_over, true, "Threading",
+                    "Port 2393 (the Switch, with thread_semaphore_open_word; as the 360): a unit released while threads wait for "
+                    "the semaphore is kept for them; a thread that polls, or comes to wait, takes only what is left over. false: "
+                    "whoever comes first has it, as before, and a job system that releases a unit and polls for it can keep its "
+                    "own workers from ever getting one (LEGO Batman 3's loading screen)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
 REXCVAR_DEFINE_BOOL(thread_signal_wait_exact, true, "Threading",
                     "Switch, with thread_event_address_wait: SignalObjectAndWait on an event signals and starts waiting in "
                     "one step, as on the 360: the thread counts as waiting before its signal, so a Set (even with a Reset "
@@ -313,6 +328,31 @@ REXCVAR_DEFINE_INT32(switch_yield_exempt_limit, 0, "Kernel",
                      "a lock held by one on its core could spin for ever. 0 = never, as before: the names are there for "
                      "threads that must not sleep, and a wait as long as a frame reaches any limit")
     .range(0, 1000000);
+// Port 2550 (itsv1eds's watchdogs-nx, 2026-12-25): see MaybeYield and rex/thread/yield_rules.h. The peer's number is 8 ms; 50 here, longer
+// than any wait inside a frame, so that nothing changes but for a loop that would not end.
+REXCVAR_DEFINE_INT32(switch_yield_long_run_ms, 50, "Kernel",
+                     "Switch: a thread that has polled for longer than this, each yield within switch_yield_long_run_gap_us of the last "
+                     "(a loop whose turns take longer than switch_yield_backoff's 20 us), sleeps switch_yield_backoff_us once in a "
+                     "millisecond. A yield never lets a lower priority thread run, so such a loop kept a core from the thread it waited "
+                     "for, for ever (Watch Dogs: a game standing still). Needs switch_yield_backoff; a thread named in "
+                     "switch_yield_backoff_exempt never does. 0: never, as before")
+    .range(0, 10000);
+REXCVAR_DEFINE_INT32(switch_yield_long_run_gap_us, 100, "Kernel",
+                     "switch_yield_long_run_ms: how far apart two yields of one run may lie, in microseconds (an emulator, where "
+                     "everything takes longer: 400)")
+    .range(20, 5000);
+namespace {
+// Names the first few threads that got there (the log is how a game that stood still is told from one that waits).
+[[gnu::cold, gnu::noinline]] void NoteLongYieldRun(uint64_t run_ms) {
+  static std::atomic<uint32_t> noted{0};
+  static thread_local bool mine = false;
+  if (mine) return;
+  mine = true;
+  if (noted.fetch_add(1, std::memory_order_relaxed) < 8)
+    REXSYS_INFO("[threads] thread {} has polled for {} ms without a rest: it sleeps now and then from here on "
+                "(switch_yield_long_run_ms)", rex::thread::current_thread_system_id(), run_ms);
+}
+}  // namespace
 #endif
 
 // blur-nx (2026-11-13, #34): the progress word and the threads asleep on it (every platform has the bump; only the
@@ -498,12 +538,18 @@ void MaybeYield() {
     struct Run {
       uint64_t previous;
       uint32_t in_a_row;
+      LongYieldRun longer;  // port 2550
     };
-    static constinit thread_local Run run{0, 0};
-    auto& [previous, in_a_row] = run;
+    static constinit thread_local Run run{0, 0, {}};
+    auto& [previous, in_a_row, longer] = run;
     constexpr uint64_t kQuick = 384, kMicrosecond = 19;  // (19: so that 19 us after such a sleep still count as quick, as before)
     const uint64_t now = chrono::RawTicks();
     in_a_row = now - previous < kQuick ? in_a_row + 1 : 0;
+    // Port 2550 (itsv1eds's watchdogs-nx): a loop with longer turns, told by time.
+    constexpr uint64_t kPerMs = 19200;
+    const bool long_sleep =
+        LongYieldRunSleeps(longer, previous, now, uint64_t(std::max(REXCVAR_GET(switch_yield_long_run_gap_us), 20)) * 192 / 10,
+                           uint64_t(std::max(REXCVAR_GET(switch_yield_long_run_ms), 0)) * kPerMs, kPerMs);
     // blur-nx (2026-11-13, #26): the first yields of a quick run as a spin (no kernel call). The keys read at every
     // call, as switch_yield_backoff (a yield before the toml is loaded must not decide them).
     const int32_t spin = std::clamp(REXCVAR_GET(switch_yield_spin), 0, 100000);
@@ -533,6 +579,13 @@ void MaybeYield() {
         nanosleep(&rest, nullptr);
       }
       previous = chrono::RawTicks() - kMicrosecond;  // still polling at the next call
+      longer.Slept(previous);
+    } else if (long_sleep) [[unlikely]] {  // port 2550
+      NoteLongYieldRun((now - longer.from) / kPerMs);
+      const timespec rest = {0, std::clamp(REXCVAR_GET(switch_yield_backoff_us), 1, 2000) * 1000L};
+      nanosleep(&rest, nullptr);
+      previous = chrono::RawTicks();
+      longer.Slept(previous);
     } else {
       sched_yield();
       previous = chrono::RawTicks();
@@ -1814,8 +1867,9 @@ class PosixCondition<Semaphore> : public PosixConditionBase {
   // Port 1670 (idea 7700): on a line of its own, and there for good (rex/thread/lasting_words.h), so that the kernel's
   // imports may go to it by the handle alone. One that is not lasting when no more room is made for them.
   static SemaphoreWord& NewWord(uint32_t count, uint32_t maximum) {
-    SemaphoreWord* const word = LastingWords<SemaphoreWord>::Make(count, maximum, true);
-    return word ? *word : *new SemaphoreWord(count, maximum);
+    const bool hand_over = REXCVAR_GET(thread_semaphore_hand_over);  // port 2393
+    SemaphoreWord* const word = LastingWords<SemaphoreWord>::Make(count, maximum, true, hand_over);
+    return word ? *word : *new SemaphoreWord(count, maximum, false, hand_over);
   }
   SemaphoreWord& word_;
 };
@@ -2443,7 +2497,7 @@ class PosixCondition<Thread> : public PosixConditionBase {
      * sa2-nx: a big stack (16 MB for a guest thread) runs on a block from switch_reaper's pool, which keeps the
      * stacks of joined threads for the next threads instead of giving them back to a fragmented heap (see there).
      */
-    const size_t pooled_bytes = switch_reaper::PooledStackBytes(params.stack_size);
+    size_t pooled_bytes = switch_reaper::PooledStackBytes(params.stack_size);  // (port 2432: another for a smaller stack)
     // One try. `stack`: a block already taken from the pool, or null to take one here.
     auto create = [&](void* stack) -> int {
       if (pooled_bytes == 0) {
@@ -2516,6 +2570,32 @@ class PosixCondition<Thread> : public PosixConditionBase {
       created = create(nullptr);
       if (created == 0) {
         REXSYS_WARN("[threads] the thread was created at attempt {}", attempt + 1);
+      }
+    }
+    /*
+     * Port 2432 (fc4-nx): no stack of that size is left. A thread that never runs stops the game for good; one with less stack than
+     * the game's code ever needs is as good as the asked one. The attributes afresh: a refused stack's address is still in them.
+     */
+    if (created != 0 && REXCVAR_GET(switch_smaller_stack_fallback)) {
+      for (size_t bytes = rex::thread::SmallerStack(params.stack_size); created != 0 && bytes != 0;
+           bytes = rex::thread::SmallerStack(bytes)) {
+        pthread_attr_destroy(&attr);
+        if (pthread_attr_init(&attr) != 0) {
+          return false;
+        }
+        sched_param sched{};
+        sched.sched_priority = params.initial_priority + 1;
+        if (pthread_attr_setstacksize(&attr, bytes) != 0 ||
+            (params.initial_priority != 0 && (pthread_attr_setschedpolicy(&attr, SCHED_FIFO) != 0 ||
+                                              pthread_attr_setschedparam(&attr, &sched) != 0))) {
+          break;
+        }
+        pooled_bytes = switch_reaper::PooledStackBytes(bytes);
+        created = create(nullptr);
+        if (created == 0) {
+          REXSYS_WARN("[threads] the thread runs on a stack of {} KB instead of {} KB: no larger one could be had "
+                      "(switch_smaller_stack_fallback)", bytes >> 10, params.stack_size >> 10);
+        }
       }
     }
 #else

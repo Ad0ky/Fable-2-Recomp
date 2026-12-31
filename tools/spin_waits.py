@@ -30,6 +30,16 @@ that means nothing to do:
 The loop goes on calling, as before; it sleeps only where the word still has that value. Taken when the loop has one way back, without a
 condition, and does not write the register itself; what the word means is the list's word (read the called function first).
 
+Port 2554 (itsv1eds's watchdogs-nx, 2026-12-30): a third form, for a waiting loop of any other shape: a lock, two words, a look between two
+branches (Watch Dogs: four threads that waited so held every core while the fifth, which they waited for, stood ready). It looks again
+for a while and then rests between two looks (rex/ppc/spin_wait.h RexPollTurn: guest_poll_spin_us, guest_poll_rest_us):
+
+    8263D6A0  rest
+
+    if (!cr6.eq) goto loc_8263D6A0;   ->   if (!cr6.eq) { RexPollTurn(0x8263D6A0u); goto loc_8263D6A0; }
+
+tools/poll_loops.py finds candidates, and says which way back is the wait's: other jumps to the same line (a state machine's) stay.
+
   python tools/spin_waits.py --gen app/generated [--list app/spin_waits.txt] [--restore] [--census]
 """
 import argparse
@@ -45,7 +55,9 @@ SKIP = re.compile(r'^(?:s\.Hit\(\d+\);|REX_LOOP_BARRIER(?:_W)?\(\);|//.*|)$')
 LOAD = re.compile(r'^(%s)\.u64 = REX_LOAD(_D)?_U(32|16|8)\((.+)\);$' % R)
 CMP = re.compile(r'^((?:ctx\.)?cr\d)\.compare<u?int32_t>\((%s)\.[us]32, (-?\d+|%s\.[us]32), (?:ctx\.)?xer\);$' % (R, R))
 BACK = re.compile(r'^(\s*)if \((!?)((?:ctx\.)?cr\d)\.(lt|gt|eq)\) goto loc_([0-9A-F]{8});\s*$')
-DONE = re.compile(r'\{ RexWaitWhileSame\(REX_RAW_ADDR\(.*\), (?:%s\.u32|\d+u), [124]\); (goto loc_[0-9A-F]{8};) \}' % R)
+DONE = re.compile(r'\{ (?:RexWaitWhileSame\(REX_RAW_ADDR\(.*\), (?:%s\.u32|\d+u), [124]\)|RexPollTurn\(0x[0-9A-F]{8}u\)); (goto loc_[0-9A-F]{8};) \}' % R)
+RESTED = re.compile(r'^([0-9A-F]{8})\s+REST$')  # the third form, in capitals
+REST = 'rest'
 CALLED = re.compile(r'^([0-9A-F]{8})\s+R(\d+)\s*\*\s*(\d+)\s*\+\s*([0-9A-F]{8})\s*==\s*(\d+)$')  # the list's second form, in capitals
 STORE = re.compile(r'^(\s*)REX_STORE(_D)?_U32(?:_C)?\((.+), (%s)\.u32\);\s*$' % R)
 WAKE = re.compile(r'^\s*RexWakeWaiters\(.*\);\s*$')
@@ -105,13 +117,50 @@ def called_at(lines, i, word):
     return ways[0]
 
 
+def ways_back(lines, i):
+    """The lines of every jump back to the label lines[i] in the rest of its function."""
+    back = re.compile(r'^\s*(?:if \(.+\) )?goto loc_%s;\s*(?://.*)?$' % LABEL.match(lines[i]).group(1))
+    ways = []
+    for k in range(i + 1, len(lines)):
+        if lines[k] and not lines[k][0].isspace() and not LABEL.match(lines[k]):
+            break  # the function's end
+        if back.match(lines[k]):
+            ways.append(k)
+    return ways
+
+
+def waits_at(gen, heads):
+    """{address: (which of the ways back to it are a wait's, how many there are)} of the third form's loops, from the generated files (the
+    guest's instructions stand there as comments; the hot copies have the same jumps in the same order, without them)."""
+    import poll_loops
+    found = {}
+    for p in files(gen):
+        if os.path.basename(os.path.dirname(p)) == 'hot' or len(found) == len(heads):
+            continue
+        lines = restore(read(p)).split('\n')
+        if not any(l.startswith('loc_') and l[4:12] in heads for l in lines):
+            continue
+        for _, body in poll_loops.functions(lines):
+            for kind, first, back, _ in poll_loops.loops(body):
+                head = body[back][1].target
+                if head not in heads or kind == 'hinted':
+                    continue
+                label = next(k for k in range(body[first][1].line - 1, -1, -1) if lines[k].startswith('loc_%s:' % head))
+                ways = ways_back(lines, label)
+                after = [k for k in ways if k >= body[back][1].line][:1]  # (the statement under the branch's comment)
+                if after and after[0] - body[back][1].line < 4:
+                    which, _ = found.get(head, ((), 0))
+                    found[head] = (tuple(sorted({*which, ways.index(after[0])})), len(ways))
+    return found
+
+
 def restore(text):
-    if 'RexWa' not in text:
+    if 'RexWa' not in text and 'RexPollTurn' not in text:
         return text
     return '\n'.join(DONE.sub(r'\1', l) for l in text.split('\n') if not WAKE.match(l))
 
 
-def apply(text, heads, found, refused, called=None):
+def apply(text, heads, found, refused, called=None, waits_of=None):
     lines = text.split('\n')
     edits, waits, func, wakes = {}, {}, -1, 0
     funcs = []
@@ -123,6 +172,17 @@ def apply(text, heads, found, refused, called=None):
         if not m or m.group(1) not in heads or 'o_sub_' in lines[func]:  # (the guard's reference bodies stay)
             continue
         word = (called or {}).get(m.group(1))
+        if word == REST:  # port 2554
+            which, count = (waits_of or {}).get(m.group(1), ((), 0))
+            ways = ways_back(lines, i)
+            if not which or len(ways) != count:  # (no wait, or a copy whose jumps are not the function's)
+                refused.add(m.group(1))
+                continue
+            for n in which:
+                jump = 'goto loc_%s;' % m.group(1)
+                edits[ways[n]] = lines[ways[n]].replace(jump, '{ RexPollTurn(0x%su); %s }' % (m.group(1), jump), 1)
+            found.add(m.group(1))
+            continue
         if word:
             at = called_at(lines, i, word)
             if at is None:
@@ -172,7 +232,7 @@ def write(p, text):
 
 
 def heads_of(path):
-    """{loop: None, or (register, step, table, idle value) for the second form}"""
+    """{loop: None, (register, step, table, idle value) for the second form, or REST for the third}"""
     heads = {}
     if os.path.isfile(path):
         for line in open(path, encoding='utf-8'):
@@ -182,6 +242,8 @@ def heads_of(path):
             m = CALLED.match(line)
             if m:
                 heads[m.group(1)] = (int(m.group(2)), int(m.group(3)), int(m.group(4), 16), int(m.group(5)))
+            elif RESTED.match(line):
+                heads[RESTED.match(line).group(1)] = REST
             elif re.fullmatch(r'[0-9A-F]{8}', line):
                 heads[line] = None
             elif line:
@@ -242,19 +304,21 @@ def main():
         print('spin_waits: ' + ('taken out' if a.restore else 'no loop listed'))
         return 0
     found, refused, wakes = set(), set(), 0
+    rests = {h for h in heads if called[h] == REST}
+    waits_of = waits_at(a.gen, rests) if rests else {}
     write(note, ' '.join(sorted(heads)) + '\n')  # first: a run cut short is taken back too
     for p in files(a.gen):
         old = read(p)
         new = restore(old)
         if any('loc_%s:' % h in new for h in heads):
-            new, n = apply(new, heads, found, refused, called)
+            new, n = apply(new, heads, found, refused, called, waits_of)
             wakes += n
         if new != old:
             write(p, new)
     pch(a.gen, True)
     refused -= found
-    print('spin_waits: %d of %d listed loops sleep on their word, %d stores wake them%s%s' % (
-        len(found), len(heads), wakes,
+    print('spin_waits: %d of %d listed loops sleep on their word%s, %d stores wake them%s%s' % (
+        len(found), len(heads), ' or rest (%d)' % len(found & rests) if rests else '', wakes,
         '; another shape, left alone: ' + ' '.join(sorted(refused)) if refused else '',
         '; not in the code: ' + ' '.join(sorted(heads - found - refused)) if heads - found - refused else ''))
     return 0

@@ -16,11 +16,14 @@ struct Offsets {
   uint32_t count;     // the blanks so far
   uint32_t swaps;     // the Swap calls so far (d3d.h, kDeviceOffsetSwapCount)
 };
+// Port 2280: the swaps the display has taken, which the handler counts as it hands one over: 8 bytes after the Swap calls in every XDK read so far
+// (0x18 after the callback).
+constexpr uint32_t ShownOffset(uint32_t swaps) { return swaps + 8; }
 
 constexpr bool Usable(const Offsets &o, uint32_t device_size) {
   const auto word = [&](uint32_t offset) { return offset && !(offset & 3) && offset <= device_size - 4; };
-  return device_size >= 4 && word(o.callback) && word(o.count) && word(o.swaps) && o.callback != o.count &&
-         o.callback != o.swaps && o.count != o.swaps;
+  return device_size >= 4 && word(o.callback) && word(o.count) && word(o.swaps) && word(ShownOffset(o.swaps)) &&
+         o.callback != o.count && o.callback != o.swaps && o.count != o.swaps;
 }
 
 // The refresh's length for a mode that says `hz` (0, nonsense: 60).

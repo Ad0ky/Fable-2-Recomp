@@ -157,10 +157,13 @@ check(long_form.count('CoverShapeOf(call') == 3 and long_form.count('CoverShapeO
       all(x in covers for x in ('CoverShapeOf(call, true) >= 0', 'Fw(fw, kFwCopyDraws) && ps.unseen', 'Fw(fw, kFwUnread) && ps.unread_ask')) and
       'call.count <= u32(kCoverMost) && device_ps && ShortCovers(' in short_form and 'call.count' not in long_form,
       'a call that may cover its target is asked what the long form asks of it')
+# (banjo_gpu3_depth_twins: other indices for a draw without a pixel shader alone, whichever form draws it.)
+check('fw, ft, draw_streams, ps ? nullptr : vs);' in short_form and 'fw, ft, draw_streams, ps || fsr3_moves ? nullptr : vs);' in long_form,
+      'both forms tell the draw command that there is no pixel shader')
 # (A pixel shader that comes or goes within a pass: what the long form asks of whether the draw has one.)
 asks = sorted(set(re.sub(r'\s+', ' ', x) for x in re.findall(r'(?:!ps\b|(?<![\w.])ps(?: \?| &&| \|\|| != nullptr))[^;,{)]*', long_form)))
 known = sorted(['!ps ? alpha_test_func : PipelineAlphaFuncTested(ps', 'ps && (spec_words.w[35] & 80u', 'ps && first && first->samples == plume::RenderSampleCount::COUNT_1',
-         'ps != nullptr', 'ps ? 0u : 2u', 'ps ? BoolSpecMaskAny(ps', 'ps ? DrawSummaryOf(*ps', 'ps ? ps->entry : nullptr', 'ps || !Fw(fw',
+         'ps != nullptr', 'ps ? 0u : 2u', 'ps ? BoolSpecMaskAny(ps', 'ps ? DrawSummaryOf(*ps', 'ps ? ps->entry : nullptr', 'ps || !Fw(fw', 'ps || fsr3_moves ? nullptr : vs',
          'ps ? ps->hash : 0'])  # fable2-nx (2026-12-30): the GPU crumbs' label (fable2_gpu_crumbs; a diag, no draw answer)
 check(asks == known, 'what the long form asks of whether a draw has a pixel shader is known here' + ('' if asks == known else ': ' + ' | '.join(sorted(set(asks) ^ set(known)))))
 check('!kWords && m.alpha_to_mask && (ps == nullptr) != (f.depth_only || !f.ps)' in short_form and 'm.alpha_to_mask = ((u32(dev.m_ControlPacket.ColorControl) >> 4) & 1) && banjo::renut_gpu::AlphaToMaskTestOn();' in make,

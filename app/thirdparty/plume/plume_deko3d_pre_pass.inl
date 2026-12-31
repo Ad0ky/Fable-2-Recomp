@@ -358,8 +358,11 @@
                 if (piece)
                     s.pieces[s.pieceCount++] = piece;
             };
-            if (s.behind)
+            if (s.behind) {
+                restPlain(&list);  // banjo-nx (2026-12-30, g7): the aside's draws come here
+                list.plain.Forget();
                 keep(dkCmdBufFinishList(list.cmd));
+            }
             keep(dkCmdBufFinishList(s.aside->cmd));
             s.open = false;
             if (s.behind)

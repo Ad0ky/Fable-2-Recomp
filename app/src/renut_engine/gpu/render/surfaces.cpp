@@ -22,12 +22,15 @@
 #include "renut_engine/gpu/ultimate.h"
 #include "renut_engine/gpu/d3d/d3d.h"
 #include "renut_engine/gpu/render/ask_ahead.h"  // port 1887
+#include "renut_engine/gpu/render/depth_restore_rule.h"  // port 2398 (tested: tools/tests/depth_restore_rule_test.cpp)
 #include "renut_engine/gpu/render/dynamic_budget.h"  // port 1215
 #include "renut_engine/gpu/render/format.h"
 #include "renut_engine/gpu/render/graphics_options.h"
 #include "renut_engine/gpu/render/dynamic_spike_rule.h"  // port 1072
 #include "renut_engine/gpu/render/dynamic_steps_rule.h"  // port 1077
 #include "renut_engine/gpu/render/edram_rows_rule.h"  // port 1074
+#include "renut_engine/gpu/render/edram_word.h"  // port 2270 (tested: tools/tests/edram_word_test.cpp)
+#include "renut_engine/gpu/render/surface_size_rule.h"  // port 2452 (tested: tools/tests/surface_size_rule_test.cpp)
 #include "renut_engine/gpu/render/edram_wipe_rule.h"  // port 1439 (tested: tools/tests/edram_wipe_rule_test.cpp)
 #include "renut_engine/gpu/render/surface_trim.h"  // port 1063 (tested: tools/tests/surface_trim_test.cpp)
 #include "renut_engine/gpu/render/half_layers.h"       // port 1767
@@ -39,6 +42,7 @@
 #include "renut_engine/gpu/guest/widescreen.h"
 #include "renut_engine/gpu/banjo_renut_record.h"  // port 1979
 #include "renut_engine/gpu/log.h"
+#include "renut_engine/gpu/render/depth_samples_rule.h"  // port 2631 (tested: tools/tests/depth_samples_rule_test.py)
 #include "renut_engine/gpu/render/sample_grid_rule.h"  // port 2020 (tested: tools/tests/sample_grid_rule_test.py)
 #include "renut_engine/gpu/render/sample_count_rule.h"  // port 1974 (tested: tools/tests/sample_count_rule_test.cpp)
 #include "renut_engine/gpu/backend/video.h"
@@ -53,6 +57,7 @@
 #include <switch.h>
 #include <rex/ui/switch_saltynx.h>  // banjo-nx (2026-10-21): the console's mode, Reverse-NX obeyed
 #include <threading_switch.h>  // sasrt-nx (2026-11-09; port 58): RexSwitchReleaseSpareStacks (the governor)
+#include <guest_memory_switch.h>  // port 2431
 #endif
 
 // renut-ultimate (2026-11-16, port 145; tw2de_nx's of 2026-10-22, ON at the user's word: "port the speed ups as on by default").
@@ -563,6 +568,7 @@ static_assert(sizeof(SurfaceMemo) == 64);
 SurfaceMemoLines g_surface_memo_lines;
 constexpr SurfaceMemo (&g_surface_memo)[256] = g_surface_memo_lines.of;
 void SmaaStripsForget(const HostSurface *surface);  // draw.cpp (port 1571)
+bool DrawKeepsTargetLocked(const HostSurface *surface);  // draw.cpp (port 2450)
 [[gnu::cold]] HostSurface::~HostSurface() { SmaaStripsForget(this); }
 namespace {
 
@@ -1006,6 +1012,13 @@ bool DockedStartTop() {
       due = 0;  // (as soon as it is no longer that one)
       continue;
     }
+    // Port 2450 (fc4-nx, Steammaker212, 2026-12-30; its hw40): the last draw's targets. Its state is kept while nothing changes, and then no
+    // draw looks them up: in use, however long ago that was (released, the next draw had them made again, empty: a black frame).
+    if (DrawKeepsTargetLocked(surface.get())) [[unlikely]] {
+      surface->sasrt_used_frame = g_sasrt_frames;
+      due = std::min(due, g_sasrt_frames + uint64_t(limit));
+      continue;
+    }
     bytes += target_bytes;
     RetireTarget(*surface);
     ++count;
@@ -1062,6 +1075,15 @@ int32_t GameFrameLines() { return Game3DHeight(); }  // port 1190 (graphics_opti
 // sasrt_memory_governor's look at the memory left, and what it gives back (every 10th frame's; LatchResolutionScaleLocked).
 // Out of line since port 1439.
 [[gnu::noinline, gnu::cold]] static void GovernMemoryLocked(bool emergency) {
+#if defined(__SWITCH__)
+  // Port 2431 (fc4-nx, Steammaker212, 2026-12-30): the game's memory finds no room: an emergency as when plume finds none, for the next
+  // looks here (what is held in reserve goes back). Only a flag: any thread may call it, inside the exception handler too.
+  static const bool told = [] {
+    RexGmSetPressureCallback([] { banjo::renut_gpu::g_memory_emergency_looks.store(3, std::memory_order_relaxed); });
+    return true;
+  }();
+  (void)told;
+#endif
   // What a GPU block or a CPU allocation can still have: the heap's free memory and the GPU region's (carved from the
   // heap's top: SASRT's run docked_gov held 834 MB free in it while the heap alone read 105 MB); the heap alone when
   // it is nearly gone (the CPU side needs it).
@@ -1204,7 +1226,7 @@ void LatchResolutionScaleLocked() {
   // index) made again, as for an MSAA change below.
   if (LatchGraphicsOptionsLocked()) [[unlikely]] {
     LookupsChangedLocked();
-    ++g_texture_epoch;
+    BumpAllTextureBindings();  // port 2556 (the global count alone before)
   }
   // blur-nx (2026-11-18, the game menu: MSAA at once): the level once a frame; a change makes the MSAA targets anew (their
   // key has it), the old ones retired as idle targets are.
@@ -1454,6 +1476,7 @@ void LatchResolutionScaleLocked() {
     }
   }
   NoteUiRedirects();
+  UiDepthPartialAtSwapLocked();
   if (ui != g_ui_scale) {
     g_ui_scale = ui;
     LookupsChangedLocked();
@@ -1471,6 +1494,7 @@ void LatchResolutionScaleLocked() {
     g_resolution_latched = true;
   }
   ++g_sasrt_frames;  // sasrt-nx (2026-11-09; port 58): once a frame (the Swap's latch)
+  CheckAdoptedShadersLocked();  // port 2451
 #if defined(PLUME_DEKO3D)
   // sasrt-nx (2026-11-09 night, sasrt_memory_emergency; port 58): a texture or a block plume could not make since the
   // last frame
@@ -2094,6 +2118,40 @@ const std::vector<std::pair<HostSurface *, int32_t>> &FindDepthRowAliasesLocked(
   return depth->row_aliases;
 }
 
+// Port 2631 (fnxf_xiii-2; see surfaces.h and depth_samples_rule.h). The peer looked through the table at every depth resolve, asked for the 2x
+// target of half the view's height at the same base whatever its pitch, and only while the view had never been written: here 4x too, kept until the
+// table changes, by the pitch, for the rectangle asked for, and by the order of the writes.
+const std::vector<HostSurface *> &FindDepthSamplesUnderLocked(const HostSurface *view) {
+  if (view->samples_epoch == g_sasrt_table_epoch)
+    return view->samples_under;
+  view->samples_under.clear();
+  view->samples_epoch = g_sasrt_table_epoch;
+  // TargetKey: base 0-11, pitch 12-25, guest MSAA 26-27, depth 28, scale 29-31.
+  const uint64_t own = view->table_key;
+  if (!view->depth || own == HostSurface::kNoTableKey || (own >> 26 & 3) != 0)
+    return view->samples_under;
+  for (const auto &[key, s] : TargetListLocked()) {
+    if (s != view && s->texture && s->depth && (key >> 29 & 7) == (own >> 29 & 7) &&
+        ::renut::gpu::DepthViewOverSamples(uint32_t(own) & 0xFFFu, uint32_t(own >> 12) & 0x3FFFu, uint32_t(key) & 0xFFFu, uint32_t(key >> 12) & 0x3FFFu,
+                                           uint32_t(key >> 26) & 3u))
+      view->samples_under.push_back(s);
+  }
+  return view->samples_under;
+}
+HostSurface *NewestDepthSamplesLocked(const HostSurface *view, int32_t x1, int32_t y1, int32_t x2, int32_t y2) {
+  HostSurface *newest = nullptr;
+  for (HostSurface *s : FindDepthSamplesUnderLocked(view)) {
+    // (The same words mean the same depth in one format alone: D24S8 or D24FS8. By the surfaces bound last over each.)
+    if (!s->texture || !(s->scale == view->scale) || ((s->format_word ^ view->format_word) & 0x3F) != 0 ||
+        !::renut::gpu::SamplesAreNewer(view->writes, view->write_seq, s->writes, s->write_seq) ||
+        !::renut::gpu::SamplesHoldRect(x1, y1, x2, y2, s->width, s->height, uint32_t(s->info_word) >> 16 & 3u))
+      continue;
+    if (!newest || s->write_seq > newest->write_seq)
+      newest = s;
+  }
+  return newest;
+}
+
 // blur-nx (2026-11-10, port 76; its keys 218 and 220): the EDRAM tiles of a colour target, exactly (edram_wipe_rule.h).
 static EdramSpan EdramSpanOf(const HostSurface *s) { return EdramSpanFor(s->info_word, s->color_info_word, s->height); }
 
@@ -2194,6 +2252,113 @@ bool OverlapWrittenSinceLocked(const HostSurface *surface, uint64_t seq) {
       return true;
   }
   return false;
+}
+
+// Port 2270 (devilmc-nx, jetstrike94, its dmc4_edram_wipe_late_targets of 2026-12-19; see surfaces.h). Devil May Cry 4 clears its 1280x720
+// frame, colour and depth, through a 640x360 view of the same EDRAM with four samples, a quarter of the pixels. Here each view has a
+// target of its own: that clear reached the colour targets that were there (ColorEdramWipedLocked) and no depth target, so one built
+// behind it, or a depth target, kept what the memory held: every draw failed the depth test and the frame was black. The peer's emulator:
+// 7 black frames in 10 such places, 0 in some 4,000 pictures since; its console runs since as well.
+// Reworked: one record of every clear, sample for sample (it asked whole tiles, and a 1024 wide surface never fills its last one); a
+// clear in between that fills only a part ends the search; a target whose format reads the word otherwise takes the word's own value (it
+// left the clear out); a held EDRAM depth restore from before the clear is dropped; a depth target that was cleared so counts as written
+// then, so that no older colour is "restored" into it.
+REXCVAR_DEFINE_BOOL(renut_edram_wipe_kept, true, "Renut",
+                    "A clear through one view of the EDRAM is kept for the other views of it, as on the console, where they are one "
+                    "memory: a target built after the clear starts with it, and a depth target takes it before it is next drawn "
+                    "into, cleared in part or resolved, unless something was written there since (Devil May Cry 4: whole black "
+                    "frames). The log names the first ones. false: only the colour targets that exist at the clear take it")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+bool EdramWipeKeptOn() {
+  static const bool on = REXCVAR_GET(renut_edram_wipe_kept) && banjo::renut_gpu::EdramClearOverlapOn();
+  return on;
+}
+namespace {
+constexpr uint32_t kEdramClears = 64;  // (a frame has a few to some dozens)
+EdramClear g_edram_clears[kEdramClears];
+uint32_t g_edram_clear_next = 0;
+// The surface the game made: with predicated tiling the target covers the frame and the surface one tile of it, whose memory the clear
+// fills; the game's clear runs for each tile, so it is the whole target's.
+EdramView EdramViewOf(const HostSurface *s) {
+  return EdramViewFor(s->info_word, s->color_info_word, d3d::SurfaceWidth(s->size_word), d3d::SurfaceHeight(s->size_word));
+}
+inline bool FloatDepthWord(u32 d3d_format) { return (d3d_format & 0x3F) == 23; }  // D24FS8
+}  // namespace
+
+void NoteEdramClearLocked(const HostSurface *cleared, uint32_t width, uint32_t height, const float value[4]) {
+  if (cleared->table_key == HostSurface::kNoTableKey)
+    return;
+  EdramClear &c = g_edram_clears[g_edram_clear_next];
+  g_edram_clear_next = (g_edram_clear_next + 1) % kEdramClears;
+  c.seq = cleared->write_seq;
+  c.view = EdramViewOf(cleared);
+  c.width = width;
+  c.height = height;
+  c.format = cleared->depth ? u32(cleared->format_word) : u32(cleared->color_info_word);
+  c.depth = cleared->depth;
+  std::copy(value, value + 4, c.value);
+  if (!cleared->depth || !width || !height)
+    return;  // (the colour targets there now: ColorEdramWipedLocked)
+  for (const auto &[key, target] : TargetListLocked()) {
+    (void)key;
+    if (!target->depth || target == cleared || !target->texture || target->write_seq >= c.seq ||  // (cleared with it: port 1074)
+        !EdramClearFills(c, EdramViewOf(target)))
+      continue;
+    if (target->restore_held)  // port 1262: words from before the clear
+      DepthRestoreHeldEndLocked(target, true);
+    target->edram_wiped = true;
+    target->edram_wiped_generation = target->generation;
+    target->edram_wiped_writes = target->writes;
+    target->blur_wiped_seq = target->write_seq = c.seq;
+  }
+}
+
+bool EdramClearHeldLocked(const HostSurface *surface, float value[4], uint64_t &seq, bool built) {
+  if (!surface || surface->table_key == HostSurface::kNoTableKey)
+    return false;
+  const EdramView mine = EdramViewOf(surface);
+  const EdramClear *const c = EdramClearHeldIn(g_edram_clears, kEdramClears, g_edram_clear_next, mine);
+  if (!c || c->depth != surface->depth || (!built && surface->write_seq > c->seq))
+    return false;
+  for (const auto &[key, target] : TargetListLocked()) {
+    (void)key;
+    if (target != surface && target->texture && target->write_seq > c->seq && EdramSpansIntersect(mine.span, EdramViewOf(target).span))
+      return false;
+  }
+  seq = c->seq;
+  std::copy(c->value, c->value + 4, value);
+  if (surface->depth) {
+    if (const bool to = FloatDepthWord(surface->format_word), from = FloatDepthWord(c->format); to != from)
+      value[0] = UnpackEdramDepth24(to, PackEdramDepth24(from, value[0]));
+    return true;
+  }
+  if (((c->format ^ u32(surface->color_info_word)) & 0xF0000u) == 0 ||
+      (value[0] == 0.0f && value[1] == 0.0f && value[2] == 0.0f && value[3] == 0.0f))  // (all zeros in every format)
+    return true;
+  const int from = Edram32KindOf(c->format), to = Edram32KindOf(surface->color_info_word);
+  if (from < 0 || to < 0)
+    return false;
+  if (from != to)
+    UnpackEdram32(to, PackEdram32(from, c->value), value);
+  return true;
+}
+
+// A target just built, its image undefined: marked with the clear its EDRAM holds, if any, for its first use.
+static void TakeKeptEdramClearLocked(HostSurface *surface) {
+  surface->edram_wiped = false;
+  float value[4];
+  uint64_t seq = 0;
+  if (!EdramWipeKeptOn() || !EdramClearHeldLocked(surface, value, seq, true))
+    return;
+  surface->edram_wiped = true;
+  surface->edram_wiped_generation = surface->generation;
+  surface->edram_wiped_writes = surface->writes;
+  surface->blur_wiped_seq = surface->write_seq = seq;
+  std::copy(value, value + 4, surface->edram_wiped_color);
+  static uint32_t logged = 0;
+  if (logged++ < 8)
+    RGPU_INFO("[renut] {} target {:08X} {}x{} built over EDRAM that a clear through another view had filled: it starts with that clear "
+              "(renut_edram_wipe_kept)", surface->depth ? "depth" : "colour", surface->guest_va, surface->width, surface->height);
 }
 
 // blur-nx (2026-11-11, port 76; its key 220: blur_renut_edram_inherit; see surfaces.h).
@@ -2573,6 +2738,8 @@ HostSurface *GetHostSurfaceLocked(u32 surface_va) {
 }
 
 bool UiRedirectedLocked() { return g_ui.redirect; }
+HostSurface *UiTargetOfFrameLocked() { return g_ui.redirect ? g_ui.surface.get() : nullptr; }
+bool IsUiTargetLocked(const void *surface) { return surface && surface == g_ui.surface.get(); }
 
 void NoteCompositeLocked() { g_composite_seen = true; }
 
@@ -2837,16 +3004,68 @@ inline uint8_t DepthViewFormatsLocked(uint64_t view, uint8_t bit, u32 surface_va
     return AddDepthViewFormatLocked(k, view, bit, surface_va);
   return k.seen;
 }
+}  // namespace renut::gpu
+// Port 2448 (fc4-nx, Steammaker212, 2026-12-30; its banjo_renut_grow_keeps_image, reworked).
+REXCVAR_DEFINE_BOOL(renut_grow_keeps_image, true, "Renut",
+                    "A render target that has to be made larger (a larger surface over the same EDRAM, a larger tiling, a colour target larger "
+                    "than its depth) keeps its picture: the EDRAM does. Without multisampling only; a depth target on deko3d only. false: what it "
+                    "held is lost, as before (fc4-nx: a black frame)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+namespace renut::gpu {
+// What a target held before it was made larger. Made before RetireTarget (which keeps the image itself until the GPU is done with the
+// frame), copied into the new one after BuildTarget.
+struct GrownImage {
+  plume::RenderTexture *texture = nullptr;  // null: nothing to keep
+  uint32_t width = 0, height = 0;           // in host pixels
+  plume::RenderFormat format = plume::RenderFormat::UNKNOWN;
+  uint64_t generation = 0;
+  uint32_t scale_code = 0;
+  bool stencil_used = false;
+
+  explicit GrownImage(HostSurface &from) {
+    static const bool on = REXCVAR_GET(renut_grow_keeps_image);
+    // (writes: 0, nothing ever drawn or cleared there. swap_index: its picture is in the swap chain's image, drawn over from now on.)
+    if (!on || !from.texture || !from.writes || from.samples != plume::RenderSampleCount::COUNT_1 || from.swap_index >= 0 ||
+        (from.depth && !IsDeko3D()))
+      return;
+    if (from.restore_held)  // the EDRAM words it is still to get: drawn into it first (RetireTarget would drop them)
+      DepthRestoreHeldEndLocked(&from, false);
+    texture = from.texture.get();
+    width = from.scale.Size(from.width), height = from.scale.Size(from.height);
+    format = from.format, generation = from.generation, scale_code = from.scale.code, stencil_used = from.stencil_used;
+  }
+  void IntoLocked(HostSurface &to, plume::RenderCommandList *cmd) const {
+    if (!texture || to.format != format || to.samples != plume::RenderSampleCount::COUNT_1 || to.scale.code != scale_code)
+      return;
+    const uint32_t w = std::min(width, to.scale.Size(to.width)), h = std::min(height, to.scale.Size(to.height));
+    if (!w || !h)
+      return;
+    cmd->barriers(plume::RenderBarrierStage::COPY, plume::RenderTextureBarrier(texture, plume::RenderTextureLayout::COPY_SOURCE));
+    TransitionSurfaceLocked(&to, plume::RenderTextureLayout::COPY_DEST);
+    const plume::RenderBox box(0, 0, int32_t(w), int32_t(h));
+    cmd->copyTextureRegion(plume::RenderTextureCopyLocation::Subresource(to.texture.get(), 0, 0),
+                           plume::RenderTextureCopyLocation::Subresource(texture, 0, 0), 0, 0, 0, &box);
+    TransitionSurfaceLocked(&to, to.depth ? plume::RenderTextureLayout::DEPTH_WRITE : plume::RenderTextureLayout::COLOR_WRITE);
+    to.stencil_used = stencil_used;
+    if (to.edram_wiped && to.edram_wiped_generation == generation)  // a clear through another view that still has to reach it
+      to.edram_wiped_generation = to.generation;
+    static uint32_t logged = 0;
+    if (logged++ < 24)
+      RGPU_INFO("[renut] {} target {:08X} made larger, {}x{} now: its picture of {}x{} kept (renut_grow_keeps_image)",
+                to.depth ? "depth" : "colour", to.guest_va, to.scale.Size(to.width), to.scale.Size(to.height), w, h);
+  }
+};
 // The key's target is missing, without an image, or smaller than asked: made (again).
 [[gnu::noinline, gnu::cold]] static HostSurface *MakeTargetLocked(uint64_t key, u32 surface_va, const d3d::SurfaceDesc &desc,
                                                        uint32_t min_width, uint32_t min_height, RenderScale scale) {
   auto &slot = g_targets[key];
+  std::optional<GrownImage> grown;  // port 2448
   if (slot && slot->texture) {
     // A larger surface over the view, or a larger tiling: grow it, keeping
-    // the size the others gave it (what it held is lost). (Another scale is
-    // another target: TargetKey.)
+    // the size the others gave it. (Another scale is another target: TargetKey.)
     min_width = std::max(min_width, slot->width);
     min_height = std::max(min_height, slot->height);
+    grown.emplace(*slot);
     RetireTarget(*slot);
   } else if (!slot) {
     slot = std::make_unique<HostSurface>();
@@ -2864,7 +3083,10 @@ inline uint8_t DepthViewFormatsLocked(uint64_t view, uint8_t bit, u32 surface_va
     TransitionSurfaceLocked(slot.get(), slot->depth ? plume::RenderTextureLayout::DEPTH_WRITE
                                                     : plume::RenderTextureLayout::COLOR_WRITE);
     cmd->discardTexture(slot->texture.get());
+    if (grown)
+      grown->IntoLocked(*slot, cmd);
   }
+  TakeKeptEdramClearLocked(slot.get());  // port 2270
   return slot.get();
 }
 
@@ -2873,7 +3095,8 @@ HostSurface *GetHostSurfaceSlow(u32 surface_va, const d3d::SurfaceDesc *desc, ui
   const uint32_t guest_width = d3d::SurfaceWidth(desc->Size), guest_height = d3d::SurfaceHeight(desc->Size);
   // blur-nx (2026-11-10, port 76; its key 217: blur_renut_surface_size_guard): no Xbox 360 target is wider or taller than
   // 8192; a header that reads so is not one (a temporary on the stack, read after the stack was reused).
-  if ((guest_width > 8192 || guest_height > 8192) && banjo::renut_gpu::SurfaceSizeGuardOn()) [[unlikely]] {
+  // Port 2452 (fc4-nx): nor one of more than 2 Mi pixels whose pitch is another width's.
+  if (SurfaceSizeIsNoTargets(guest_width, guest_height, desc->SurfaceInfo) && banjo::renut_gpu::SurfaceSizeGuardOn()) [[unlikely]] {
     LogSurfaceTooLarge(surface_va, desc->Size);
     return nullptr;
   }
@@ -2920,7 +3143,7 @@ HostSurface *GetHostSurfaceSlow(u32 surface_va, const d3d::SurfaceDesc *desc, ui
 // own size is only D3D's bookkeeping, so the console draws a 1440x800 colour target over a depth surface made 1280x720 (Ridge
 // Racer 6's race). A host framebuffer can't: Direct3D 12 cuts the draws to the depth's size (black bars on the right and at the
 // bottom) and in Vulkan it is an invalid framebuffer (device lost). The view's target grows once, as for a larger surface over
-// it in GetHostSurfaceSlow, and keeps that size. What it held is lost: the game clears it next.
+// it in GetHostSurfaceSlow, and keeps that size. (What it held: GrownImage, port 2448.)
 HostSurface *GrowDepthToColourLocked(u32 surface_va, HostSurface *depth, uint32_t width, uint32_t height) {
   if (FindHostSurfaceLocked(surface_va) != depth)
     return depth;
@@ -2935,6 +3158,7 @@ HostSurface *GrowDepthToColourLocked(u32 surface_va, HostSurface *depth, uint32_
   const uint32_t min_width = std::max(width, depth->width), min_height = std::max(height, depth->height);
   RGPU_INFO("Depth target {:08X}: {}x{} grown to {}x{}, the colour target over it (rr6_depth_covers_colour)", surface_va,
             depth->width, depth->height, min_width, min_height);
+  const GrownImage grown(*depth);  // port 2448
   RetireTarget(*depth);
   LookupsChangedLocked();
   ++g_sasrt_table_epoch;  // sasrt-nx (2026-11-09, sasrt_rt_restore_candidates; port 54)
@@ -2943,7 +3167,9 @@ HostSurface *GrowDepthToColourLocked(u32 surface_va, HostSurface *depth, uint32_
   if (plume::RenderCommandList *cmd = Video::CommandListLocked()) {
     TransitionSurfaceLocked(depth, plume::RenderTextureLayout::DEPTH_WRITE);
     cmd->discardTexture(depth->texture.get());
+    grown.IntoLocked(*depth, cmd);
   }
+  TakeKeptEdramClearLocked(depth);  // port 2270
   return depth;
 }
 
@@ -2988,6 +3214,29 @@ HostSurface *GrowDepthToColourLocked(u32 surface_va, HostSurface *depth, uint32_
   sasrt::gpu_round::Count(sasrt::gpu_round::kRtRestoreCandidates, 1, 1);
 }
 
+// Port 2398 (lego-lord-of-the-rings-nx, g-brrzzn, 2026-12-17; render/depth_restore_rule.h OwnResolveOverIt).
+REXCVAR_DEFINE_BOOL(renut_restore_skip_own_resolve, false, "Renut",
+                    "With sasrt_renut_depth_restore: a depth target nothing has written since its own resolve, the last depth resolve there "
+                    "was, keeps its depth when a colour target is drawn over its EDRAM (LOTR's menus draw their own depth back, and the "
+                    "map failed its test against the copy: black). Off by default: a guess at what the colour is. For a game that "
+                    "needs the restore elsewhere")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+static const HostSurface *g_last_depth_resolved = nullptr;  // (compared only)
+void NoteDepthResolvedLocked(HostSurface *depth) {
+  g_last_depth_resolved = depth;
+  depth->depth_resolved_seq = depth->write_seq;
+}
+[[gnu::noinline, gnu::cold]] static HostSurface *KeepOwnResolvedLocked(const HostSurface *depth, HostSurface *color) {
+  static const bool on = REXCVAR_GET(renut_restore_skip_own_resolve);
+  if (!OwnResolveOverIt(on, g_last_depth_resolved == depth, depth->depth_resolved_seq, depth->write_seq))
+    return color;
+  static uint64_t kept = 0;
+  if ((++kept & (kept - 1)) == 0)
+    RGPU_INFO("[renut] EDRAM depth restore of {:08X} from colour {:08X} left out, {} so far: its own resolve is the last there was "
+              "(renut_restore_skip_own_resolve)", depth->guest_va, color->guest_va, kept);
+  return nullptr;
+}
+
 HostSurface *DepthRestoreSourceLocked(const HostSurface *depth) {
   if (!depth || !depth->depth || depth->samples != plume::RenderSampleCount::COUNT_1)
     return nullptr;
@@ -3006,7 +3255,7 @@ HostSurface *DepthRestoreSourceLocked(const HostSurface *depth) {
         best = c;
     }
     sasrt::gpu_round::Count(sasrt::gpu_round::kRtRestoreCandidates);
-    return best;
+    return best ? KeepOwnResolvedLocked(depth, best) : nullptr;  // port 2398
   }
   const uint64_t own = depth->table_key;
   if (own == HostSurface::kNoTableKey)
@@ -3025,7 +3274,7 @@ HostSurface *DepthRestoreSourceLocked(const HostSurface *depth) {
     if (!best || c->write_seq > best->write_seq)
       best = c;
   }
-  return best;
+  return best ? KeepOwnResolvedLocked(depth, best) : nullptr;  // port 2398
 }
 
 HostSurface *SurfaceByGenerationLocked(uint64_t generation) {

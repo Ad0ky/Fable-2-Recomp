@@ -51,6 +51,7 @@
 #include <cstdio>
 #include <cstdlib>  // blur-nx (2026-11-16): strtol (switch_profile_stacks_ms)
 #include <cstring>
+#include <new>  // port 2455
 #include <string>
 #include <string_view>
 #include <vector>
@@ -837,8 +838,8 @@ void AddressCensus(FILE* f, const std::vector<Sample>& samples, const std::vecto
 rex::perf::ReportInterval g_report_interval;
 bool g_report_exact_interval = true;
 
-void Report(u64 elapsed_ticks, u64 tick_freq, u64 counters_last[kCounterCount],
-            const char* mode) {
+// 'f': the report's file, as long as it is open.
+void WriteReport(u64 elapsed_ticks, u64 tick_freq, u64 counters_last[kCounterCount], const char* mode, FILE*& f) {
   elapsed_ticks = g_report_interval.Take(elapsed_ticks, armGetSystemTick(), g_report_exact_interval);
   const double seconds = double(elapsed_ticks) / double(tick_freq);
 
@@ -896,7 +897,7 @@ void Report(u64 elapsed_ticks, u64 tick_freq, u64 counters_last[kCounterCount],
   rex::ColdSort(order.begin(), order.end(),
             [](size_t a, size_t b) { return g_slots[a].cpu > g_slots[b].cpu; });
 
-  FILE* f = g_write_reports ? std::fopen(ReportPath().c_str(), "a") : nullptr;  // banjo-nx (port 230)
+  f = g_write_reports ? std::fopen(ReportPath().c_str(), "a") : nullptr;  // banjo-nx (port 230)
   if (!f) {
     g_sample_count = 0;
     return;
@@ -1417,6 +1418,25 @@ void Report(u64 elapsed_ticks, u64 tick_freq, u64 counters_last[kCounterCount],
   }
   std::fputc('\n', f);
   std::fclose(f);
+  f = nullptr;
+}
+
+// Port 2455 (fc4-nx, Steammaker212, 2026-12-30; its hw10): a report the heap has no room for is left out. Its lists threw std::bad_alloc on this
+// thread, which nothing caught: the end of the game, in the middle of what the report was to explain. (Beyond the peer's: its file is closed,
+// a file left open for writing cannot be opened again; and the samples go, as when there is no file.)
+void Report(u64 elapsed_ticks, u64 tick_freq, u64 counters_last[kCounterCount], const char* mode) {
+  FILE* f = nullptr;
+  try {
+    WriteReport(elapsed_ticks, tick_freq, counters_last, mode, f);
+  } catch (const std::bad_alloc&) {
+    if (f) {
+      std::fputs("\n[profile] the rest of this report is left out: no memory for it\n\n", f);
+      std::fclose(f);
+    }
+    g_sample_count = 0;
+    static unsigned logged = 0;
+    if (logged++ < 4) std::fprintf(stderr, "[profile] a report left out: no memory for it\n");
+  }
 }
 
 /*
@@ -1446,7 +1466,7 @@ struct TicOverlay {
     // starts at 1280x720 and the game corrects it when choosing the video mode), so the overlay's RES
     // row can show up even before the first frame.
     const uint32_t res = g_resolution.load(std::memory_order_relaxed);
-    rex::ui::switch_saltynx::Update(0.0, 0.0, res >> 16, res & 0xFFFF, presented);
+    rex::ui::switch_saltynx::Update(0.0, 0.0, res >> 16, res & 0xFFFF);
   }
 
   // Once per second. `with_clocks` turns off the Reverse-NX and clock sysmodule part, which is better
@@ -1470,8 +1490,7 @@ struct TicOverlay {
       }
     }
     const uint32_t res = g_resolution.load(std::memory_order_relaxed);
-    rex::ui::switch_saltynx::Update(fps, how_many ? sum / double(how_many) : fps, res >> 16, res & 0xFFFF,
-                                        presented_now);
+    rex::ui::switch_saltynx::Update(fps, how_many ? sum / double(how_many) : fps, res >> 16, res & 0xFFFF);
     // Reverse-NX is also told that the game keeps asking for the mode (its overlay requires it to show
     // the controls) and, if the system rules, the real mode is mirrored.
     // And if requested, the clock sysmodule is asked for its docked clocks.
@@ -2248,6 +2267,32 @@ NX_NORETURN void __wrap_diagAbortWithResult(Result res) {
   __real_diagAbortWithResult(res);
 }
 
+/*
+ * Port 2434 (fc4-nx, Steammaker212, 2026-12-30): libnx's mutexLock breaks (2168-0006) when the kernel refuses to wait for a lock's owner, and
+ * the report says neither who that is nor why. The first refusal goes to rex_crash.log: the owner in the lock, whether that thread is
+ * still there, the kernel's result. Not while the process ends (59: termination requested). The call itself stays in libnx's
+ * function, so a thread stopped in it is still found there (RexSwitchPausedInLockWait, port 1822).
+ */
+Result __real_svcArbitrateLock(u32 owner, u32* lock, u32 self);
+Result __wrap_svcArbitrateLock(u32 owner, u32* lock, u32 self) {
+  const Result rc = __real_svcArbitrateLock(owner, lock, self);
+  if (R_SUCCEEDED(rc) || rc == MAKERESULT(Module_Kernel, 59)) return rc;
+  static std::atomic<bool> told{false};
+  if (!told.exchange(true)) {
+    const u32 holds = *static_cast<volatile u32*>(lock);
+    u64 owner_id = 0, self_id = 0;
+    const Result owner_rc = svcGetThreadId(&owner_id, owner);
+    svcGetThreadId(&self_id, self);
+    char reason[240];
+    snprintf(reason, sizeof(reason),
+             "svcArbitrateLock: 0x%X (lock 0x%" PRIx64 ", owner 0x%X = thread %" PRIu64 " (0x%X), the lock holds 0x%X now, "
+             "self 0x%X = thread %" PRIu64 ")", rc, reinterpret_cast<u64>(lock), owner, owner_id, owner_rc, holds, self, self_id);
+    RexSwitchCrashLog(reason, NULL, reinterpret_cast<u64>(__builtin_frame_address(0)),
+                      reinterpret_cast<u64>(__builtin_return_address(0)));
+  }
+  return rc;
+}
+
 Result __wrap_nvAddressSpaceAllocFixed(NvAddressSpace* a, bool sparse, u64 size, iova_t iova) {
   const u64 from = armGetSystemTick();
   const Result rc = __real_nvAddressSpaceAllocFixed(a, sparse, size, iova);
@@ -2474,6 +2519,17 @@ bool RexSwitchPerfPresentAhead(void) {
   WaitQueued(a);
   mutexUnlock(&a.mutex);
   return true;
+}
+
+// banjo-nx (2026-12-30, banjo_gpu4_ui_into_swap): whether the helper has the window's next buffer: a dequeue returns at once now. Nothing is
+// waited for (the lock is held for a few words). False too when nothing is dequeued ahead.
+bool RexSwitchPerfPresentReady(void) {
+  AsyncPresent& a = g_async;
+  if (a.state.load(std::memory_order_acquire) <= 0) return false;
+  mutexLock(&a.mutex);
+  const bool ready = !a.queue_pending && a.held && R_SUCCEEDED(a.held_rc);
+  mutexUnlock(&a.mutex);
+  return ready;
 }
 
 Result __wrap_nwindowQueueBuffer(NWindow* nw, s32 slot, const NvMultiFence* fence) {

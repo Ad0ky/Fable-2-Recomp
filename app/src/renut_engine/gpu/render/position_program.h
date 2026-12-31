@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <span>
 #include <vector>
 
 // Port 2166 (2026-12-30; the idea of leaving a draw out that lies outside the view is pgr3-nx's, pgr3_gpu_view_cull, for its own shaders, and
@@ -78,6 +79,36 @@ inline uint32_t Operands(const Op &o) {
   }
 }
 
+// banjo-nx (2026-12-30): what a shader does first whose vertices hang on bones, and which Make reads only when it is asked to: the position is
+// put by a matrix that is the sum of up to four, each times a weight of the vertex's. The matrices lie in memory, 64 bytes from one to the next, three
+// rows of four floats each, by a fetch constant and a number that the vertex has. A weight other than the first counts for nothing when it is 0
+// (the shader asks). The rest of the program is of the position so put: x, y and z are the sum's rows with the attribute.
+// Such a place is a mean of what each bone alone makes of the vertex as long as the weights are not negative and sum to 1, which whoever reads
+// the vertices has to see to; and that the numbers lie inside the memory.
+struct Skin {
+  struct Influence {
+    uint8_t number = 0xFF, number_lane = 0;  // the attribute (usage << 4 | index) and the component of it that is the bone's number
+    uint8_t weight = 0xFF, weight_lane = 0;
+    bool always = false;                     // it is added whatever the weight is
+  };
+  uint8_t influences = 0;  // 0: none, the program is of the attribute itself
+  uint8_t fetch = 0;       // the vertex fetch constant that says where the bones are (0 to 95)
+  uint8_t from[4] = {};    // the component of the attribute (0 to 2, 3 the 1) that column i of a row is multiplied with
+  Influence influence[4];
+};
+
+// And a shader that draws many of one mesh at once, by indices alone (1,610 of Showdown Town's 4,400 draws a frame): vertex v of copy c has the
+// index v * copies + c. It takes the two apart with a constant 'scale' of the game's: v = floor(index * scale.x), c = v * scale.y + index (-copies
+// there), and puts the vertex by the rows that begin at the constant base + round(c * scale.w). The vertex it fetches itself.
+struct Copies {
+  bool on = false;
+  uint8_t scale = 0, vertex_lane = 0, less_lane = 0, step_lane = 0;  // the constant and the lanes of it: x, y and w above
+  uint8_t base = 0;
+  uint8_t fetch = 0, stride = 0, offset = 0;  // the vertex fetch constant, and in it: words from one to the next, and where the position lies
+  uint8_t format = 0;                         // 32: four halves, 57: three floats
+  uint8_t from[4] = {};                       // as Skin::from
+};
+
 struct alignas(64) Program {  // (banjo-nx, 2026-12-30: what a draw reads of one that is rows is its first line)
   static constexpr uint32_t kMostOps = 48, kRegisters = 24;
   uint8_t x = 0, y = 0, z = 0, w = 0;  // register * 4 + lane of the exported position's
@@ -87,6 +118,8 @@ struct alignas(64) Program {  // (banjo-nx, 2026-12-30: what a draw reads of one
   // banjo-nx (2026-12-30): which component of the attribute the program's third number is: 2 the z, 3 the w. Four halves whose words are
   // swapped by 32 bits arrive as y, x, w, z, so a fetch of "yxw1" (178 of Nuts & Bolts' 409 programs) has the mesh's z in w and reads no z.
   uint8_t third = 2;
+  // banjo-nx (2026-12-30): and which one has to be 1 with uses_w: 3 the w; 2 where such a fetch reads "zyxw" (18 shaders with bones).
+  uint8_t one = 3;
   // The attributes it makes a 1 of (usage << 4 | index; 0xFF: none): what they hold has to be numbers.
   uint8_t ones[2] = {0xFF, 0xFF};
   // banjo-nx (2026-12-30): x, y, w (and z with has_z) are nothing but a dot of the attribute with a constant each, a matrix's rows (363 of
@@ -102,6 +135,9 @@ struct alignas(64) Program {  // (banjo-nx, 2026-12-30: what a draw reads of one
   uint32_t constants[8] = {};      // the ones it reads
   Refusal refusal = Refusal::Container;
   uint8_t why = 0;                 // Opcode: the instruction's number (vector, or 64 + scalar)
+  Skin skin;                       // banjo-nx (2026-12-30): at the most one of the two
+  Copies copies;
+  bool Put() const { return skin.influences || copies.on; }  // the program is of the position after that, not of the attribute
   explicit operator bool() const { return refusal == Refusal::Taken; }
 };
 
@@ -124,6 +160,17 @@ struct Lane {
   Refusal why = Refusal::Taken;  // kUnknown: what made it so
   uint8_t what = 0;
   uint8_t attribute = 0xFF;      // kUnknown: an attribute's component, as it was fetched; kVertexIndex
+  // banjo-nx (2026-12-30), for Skin; a value that anything was done to has none of these.
+  enum Tag : uint8_t { kNone, kPosition, kInput, kBone, kBlend, kIndex, kScaled, kVertex, kCopy, kStep };
+  Tag tag = kNone;
+  uint8_t component = 0;  // kPosition: of the program's register 0; kInput: of 'attribute'; kBone, kBlend: the row's column
+  uint8_t row = 0;        // kBone, kBlend
+  uint8_t influence = 0;  // kBone: the attribute's component that is its number; kBlend: the influences in it, a bit each
+  uint8_t under = 0;      // it is this only while the predicate of that number holds (0: always)
+  bool own_w = false;     // kPosition: the attribute's own w
+  // kScaled (index * scale.x), kVertex (floor of it), kCopy, kStep (times scale.w): 'attribute' the constant, 'component' the lane of x, 'row' of y,
+  // 'influence' of w.
+  bool put = false;       // kWide: of the position the bones have put, not of the attribute
 };
 // Port 2185: the vertex's index, as the hardware leaves it in r0.x (no usage has the number). Always a number, so a 1 can be made of it: a
 // 'sges' of |r0.x| gives w in the vertex shaders of half of Project Gotham Racing 4's draws.
@@ -131,7 +178,9 @@ inline constexpr uint8_t kVertexIndex = 0xFE;
 
 class Maker {
 public:
-  Program Run(const uint8_t *container, size_t size) {
+  Program Run(const uint8_t *container, size_t size, bool skin, bool one_is_z = false) {
+    skins_ = skin;
+    one_is_z_ = one_is_z;
     p_.refusal = Parse(container, size);
     if (p_.refusal != Refusal::Taken) {
       p_.ops.clear();
@@ -171,6 +220,7 @@ private:
       for (auto &lane : temps_[r])
         lane = Unknown(Refusal::Fetch);  // (nothing wrote it: the vertex's index and what the hardware leaves there)
     temps_[0][0].attribute = kVertexIndex;
+    temps_[0][0].tag = Lane::kIndex;
     exports_left_ = PositionExports(code, dwords);
     bool flow = false, index = true;
     uint32_t end = dwords;
@@ -194,6 +244,7 @@ private:
           condition = ((cf[1] >> 10) & 1) ? 2 : 1;
         }
         predicate_ = opcode == 5 || opcode == 6;  // by the predicate
+        predicate_other_ = predicate_ && !((cf[1] >> 10) & 1);  // (where it does not hold)
         uint32_t sequence = (cf[0] >> 16) & 0xFFF;
         for (uint32_t i = 0; i < number; ++i, sequence >>= 2) {
           const uint32_t instruction = (address + i) * 3;
@@ -298,10 +349,24 @@ private:
   // A lane written: by an instruction that may not run, what was there may still be.
   void Write(uint32_t reg, uint32_t lane, Lane value, bool sure) {
     Lane &to = temps_[reg][lane];
+    if (!sure && value.under && value.tag == Lane::kBone) {  // (read only where the predicate holds: Of)
+      to = value;
+      return;
+    }
+    if (!sure && value.under && value.tag == Lane::kBlend && to.tag == Lane::kBlend && !to.under && to.row == value.row && to.component == value.component &&
+        (value.influence & ~to.influence) == predicate_now_.adds && (to.influence & ~value.influence) == 0) {
+      value.under = 0;  // (without the one whose weight is 0, or with it)
+      to = value;
+      return;
+    }
     if (!sure) {
+      value.tag = Lane::kNone;
+      value.under = 0;
+      if (value.type == kWide && to.type == kWide && value.put != to.put)
+        value = Unknown(Refusal::Fetch);
+      value.put |= to.type == kWide && to.put;
       if (to.type == kUnknown) {
-        value = to;
-        value.attribute = 0xFF;  // (port 2185: it may be the new one, of which nothing is known)
+        value = Unknown(to.why, to.what);  // (port 2185: it may be the new one, of which nothing is known)
       } else if (value.type != kUnknown)
         value.type = std::max(value.type, to.type);
     }
@@ -311,6 +376,13 @@ private:
   void Fetch(const uint32_t (&w)[3], uint32_t address, bool &index, uint8_t condition, uint8_t boolean) {
     const uint32_t opcode = w[0] & 0x1F, dst = (w[0] >> 12) & 0x3F, swizzle = w[1] & 0xFFF;
     const bool vertex = opcode == 0, mini = (w[1] >> 30) & 1, sure = !condition && !predicate_ && !(w[1] >> 31);
+    if (vertex && !mini) {
+      by_what_ = temps_[(w[0] >> 5) & 0x3F][(w[0] >> 30) & 3];
+      if ((w[0] >> 11) & 1)
+        by_what_ = {};
+      constant_ = uint8_t(((w[0] >> 20) & 31) * 3 + ((w[0] >> 25) & 3));
+      stride_ = uint8_t(w[2] & 0xFF);
+    }
     if (vertex && !mini)
       by_index_ = ((w[0] >> 5) & 0x3F) == 0 && ((w[0] >> 30) & 3) == 0 && index && !((w[0] >> 11) & 1);
     if (opcode >= 24)  // (texture gradients and levels: no register)
@@ -330,7 +402,7 @@ private:
     Refusal why = Refusal::Taken;
     if (!position)
       why = Refusal::Fetch;
-    else if (!by_index_)
+    else if (!by_index_ && !(skins_ && !condition && FetchOfCopies(w)))
       why = Refusal::Index;
     else if (predicate_ || (w[1] >> 31))
       why = Refusal::Predicate;
@@ -341,7 +413,13 @@ private:
       reads_z |= ((swizzle >> (i * 3)) & 7) == 2;
       reads_w |= ((swizzle >> (i * 3)) & 7) == 3;
     }
-    if (why == Refusal::Taken) {
+    if (why == Refusal::Taken && one_is_z_) {
+      if (!reads_z || !reads_w)
+        why = Refusal::Fetch;
+      third_known_ = true;
+      p_.third = 3;
+      p_.one = 2;
+    } else if (why == Refusal::Taken) {
       if (!third_known_ && (reads_z || reads_w)) {
         third_known_ = true;
         p_.third = reads_z ? 2 : 3;
@@ -367,15 +445,16 @@ private:
       if (s == 4 || s == 6) {
         zeros.lanes |= uint8_t(1u << i);
       } else {
-        const uint32_t from = s == 3 && w_is_third ? 2 : std::min(s, 3u);  // (5: the one)
+        const uint32_t from = s == 3 && w_is_third ? 2 : s == 2 && one_is_z_ ? 3 : std::min(s, 3u);  // (5: the one)
         move.lanes |= uint8_t(1u << i);
         move.a.swizzle |= uint8_t(from << (i * 2));
-        move.own_w |= uint8_t((s == 3 && !w_is_third ? 1u : 0u) << i);
+        move.own_w |= uint8_t(((s == 3 && !w_is_third) || (s == 2 && one_is_z_) ? 1u : 0u) << i);
         wide |= from != 3 ? 1u << i : 0;
       }
       if (dst == 0 && i == 0)
         index = false;
     }
+    const Lane bone = vertex && attribute == 0xFF && !condition ? Bone(w) : Lane{};
     if (why == Refusal::Taken) {
       if (move.lanes)
         ops_.push_back(move);
@@ -388,13 +467,136 @@ private:
       Lane l;
       if (why == Refusal::Taken) {
         l.type = (wide >> i) & 1 ? kWide : kPlain;
+        if ((move.lanes >> i) & 1) {
+          l.tag = Lane::kPosition;
+          l.component = (move.a.swizzle >> (i * 2)) & 3;
+          l.own_w = (move.own_w >> i) & 1;
+        }
       } else {
         l = Unknown(why);
         if (vertex && by_index_ && attribute != 0xFF && !condition && !predicate_ && !(w[1] >> 31))
           l.attribute = attribute;
+        if (l.attribute != 0xFF && ((swizzle >> (i * 3)) & 7) < 4) {
+          l.tag = Lane::kInput;
+          l.component = (swizzle >> (i * 3)) & 7;
+        }
+        if (bone.tag == Lane::kBone && ((swizzle >> (i * 3)) & 7) < 4) {
+          l = bone;
+          l.component = (swizzle >> (i * 3)) & 7;
+        }
       }
       Write(dst, i, l, sure);
     }
+  }
+  // banjo-nx (2026-12-30): what a fetch of a bone's row gives; without a tag when it is something else.
+  Lane Bone(const uint32_t (&w)[3]) {
+    const uint32_t offset = (w[2] >> 8) & 0x7FFFFF;
+    if (!skins_ || by_what_.tag != Lane::kInput || !Holds(by_what_) || stride_ != 16 || ((w[1] >> 16) & 63) != 38 || ((w[1] >> 24) & 63) != 0 ||
+        offset % 4 || offset > 8)
+      return {};
+    if (p_.skin.fetch != constant_ && fetches_)
+      return {};
+    fetches_ = true;
+    p_.skin.fetch = constant_;
+    Lane l = Unknown(Refusal::Fetch);
+    l.tag = Lane::kBone;
+    l.attribute = by_what_.attribute;
+    l.influence = by_what_.component;
+    l.row = uint8_t(offset / 4);
+    if (predicate_ || (w[1] >> 31)) {
+      if (predicate_other_ || ((w[1] >> 31) && !(w[2] >> 31)) || !predicate_now_.good)
+        return {};
+      l.under = predicate_now_.number;
+    }
+    return l;
+  }
+  // The position of a mesh drawn many times over, by the number of its vertex.
+  bool FetchOfCopies(const uint32_t (&w)[3]) {
+    const uint32_t format = (w[1] >> 16) & 63, offset = (w[2] >> 8) & 0x7FFFFF;
+    if (by_what_.tag != Lane::kVertex || predicate_ || (w[1] >> 31) || (format != 32 && format != 57) || ((w[1] >> 24) & 63) != 0 || offset > 255 || !stride_)
+      return false;
+    Copies c = p_.copies;
+    c.scale = by_what_.attribute;
+    c.vertex_lane = by_what_.component;
+    c.fetch = constant_;
+    c.stride = stride_;
+    c.offset = uint8_t(offset);
+    c.format = uint8_t(format);
+    if (fetches_ && std::memcmp(&c, &p_.copies, sizeof(c)) != 0)  // (one place for the position, and no bones beside it)
+      return false;
+    fetches_ = true;
+    p_.copies = c;
+    return true;
+  }
+  // Whether a value is what its tag says where the walk is now.
+  bool Holds(const Lane &l) const { return !l.under || (predicate_now_.on && l.under == predicate_now_.number); }
+  // A bone's row times a weight, and that added to the ones before (c: with 'plus').
+  Lane Blend(const Lane &a, const Lane &b, const Lane &c, bool plus) {
+    const Lane &bone = a.tag == Lane::kBone ? a : b, &weight = a.tag == Lane::kBone ? b : a;
+    if (bone.tag != Lane::kBone || weight.tag != Lane::kInput)
+      return {};
+    Skin::Influence made{bone.attribute, bone.influence, weight.attribute, weight.component, !predicate_now_.on};
+    uint32_t at = 0;
+    while (at < p_.skin.influences && (p_.skin.influence[at].number != made.number || p_.skin.influence[at].number_lane != made.number_lane ||
+                                       p_.skin.influence[at].weight != made.weight || p_.skin.influence[at].weight_lane != made.weight_lane))
+      ++at;
+    if (at == 4)
+      return {};
+    if (at == p_.skin.influences)
+      p_.skin.influence[p_.skin.influences++] = made;
+    p_.skin.influence[at].always |= made.always;
+    Lane l = Unknown(Refusal::Fetch);
+    l.tag = Lane::kBlend;
+    l.component = bone.component;
+    l.row = bone.row;
+    l.influence = uint8_t(1u << at);
+    if (plus) {
+      if (c.tag != Lane::kBlend || c.under || c.row != l.row || c.component != l.component || (c.influence & l.influence))
+        return {};
+      l.influence |= c.influence;
+    }
+    if (predicate_now_.on) {  // (only by its own weight: nothing is lost where that is 0)
+      if (!plus || !predicate_now_.good || predicate_now_.attribute != weight.attribute || predicate_now_.component != weight.component)
+        return {};
+      l.under = predicate_now_.number;
+      predicate_now_.adds = uint8_t(1u << at);
+    }
+    return l;
+  }
+  // Four such in a dot with the position: what the bones make of it, one of its three numbers.
+  bool Put(const Lane (&a)[4], const Lane (&b)[4], uint32_t mask, uint8_t to, uint8_t condition, Lane &result) {
+    if (condition || predicate_)
+      return false;
+    uint8_t from[4] = {}, seen = 0, seen_of = 0;
+    bool own_w = false;
+    const Lane *first = nullptr;
+    for (uint32_t i = 0; i < 4; ++i) {
+      const Lane &row = a[i].tag == Lane::kBlend ? a[i] : b[i], &of = a[i].tag == Lane::kBlend ? b[i] : a[i];
+      if (row.tag != Lane::kBlend || row.under || of.tag != Lane::kPosition || of.put)
+        return false;
+      if (first && (row.row != first->row || row.influence != first->influence))
+        return false;
+      first = &row;
+      from[row.component] = of.component;
+      seen |= uint8_t(1u << row.component);
+      seen_of |= uint8_t(1u << of.component);
+      own_w |= of.own_w;
+    }
+    if (seen != 15 || seen_of != 15 || (put_ && (put_ != first->influence || std::memcmp(from, p_.skin.from, 4) != 0)))
+      return false;
+    put_ = first->influence;
+    std::memcpy(p_.skin.from, from, 4);
+    put_w_ |= own_w;
+    Op move;
+    move.kind = Kind::Move;
+    move.dst = to;
+    move.lanes = uint8_t(mask);
+    move.a.swizzle = uint8_t(first->row * 0x55);  // (register 0 is the position so put from here on)
+    ops_.push_back(move);
+    result = {};
+    result.type = kWide;
+    result.put = true;
+    return true;
   }
   uint32_t ZeroOne() {
     if (zero_one_ < 0) {
@@ -444,7 +646,76 @@ private:
     Lane l = temps_[(o.s.reg - 1) & 63][(o.s.swizzle >> (lane * 2)) & 3];
     if (l.type == kWide && (o.s.sign & 2))
       return Unknown(Refusal::Opcode, 127);
+    if (o.s.sign || !Holds(l)) {
+      l.tag = Lane::kNone;
+      l.under = 0;
+    }
     return l;
+  }
+
+  // The index taken apart: what lane i of an addition or a product is.
+  Lane OfIndex(uint32_t opcode, const Operand &a, const Operand &b, const Operand &c, uint32_t i) const {
+    const Lane la = Of(a, i), lb = Of(b, i);
+    const Lane &l = la.tag ? la : lb;
+    const Operand &k = la.tag ? b : a;
+    if (k.relative || k.s.place != 1 || k.s.sign)
+      return {};
+    const uint8_t lane = (k.s.swizzle >> (i * 2)) & 3;
+    Lane to = Unknown(Refusal::Index);
+    to.attribute = k.s.reg;
+    if (opcode == 1 && l.tag == Lane::kIndex) {
+      to.tag = Lane::kScaled;
+      to.component = lane;
+    } else if (opcode == 11 && l.tag == Lane::kVertex && l.attribute == k.s.reg && Of(c, i).tag == Lane::kIndex) {
+      to.tag = Lane::kCopy;
+      to.component = l.component;
+      to.row = lane;
+    } else if (opcode == 1 && l.tag == Lane::kCopy && l.attribute == k.s.reg) {
+      to.tag = Lane::kStep;
+      to.component = l.component;
+      to.row = l.row;
+      to.influence = lane;
+    } else {
+      return {};
+    }
+    return to;
+  }
+  // A dot of the position with a copy's row: one of the numbers of where it is put.
+  bool PutCopy(const Lane (&of)[4], const Operand &row, uint32_t mask, uint8_t to, uint8_t condition, Lane &result) {
+    if (condition || predicate_ || !row.relative || row.s.place != 1 || row.s.sign || address_.tag != Lane::kStep || !by_a0_ || p_.skin.influences)
+      return false;
+    Copies c = p_.copies;
+    if (!fetches_ || c.scale != address_.attribute || c.vertex_lane != address_.component)
+      return false;
+    c.less_lane = address_.row;
+    c.step_lane = address_.influence;
+    if (!c.on)
+      c.base = row.s.reg;
+    c.on = true;
+    const uint32_t k = uint32_t(row.s.reg) - c.base;
+    uint8_t seen = 0, seen_of = 0;
+    for (uint32_t i = 0; i < 4; ++i) {
+      if (of[i].tag != Lane::kPosition || of[i].put || of[i].own_w)
+        return false;
+      const uint32_t column = (row.s.swizzle >> (i * 2)) & 3;
+      c.from[column] = of[i].component;
+      seen |= uint8_t(1u << column);
+      seen_of |= uint8_t(1u << of[i].component);
+    }
+    if (k > 2 || seen != 15 || seen_of != 15 || (p_.copies.on && std::memcmp(&c, &p_.copies, sizeof(c)) != 0))
+      return false;
+    p_.copies = c;
+    put_ = 1;
+    Op move;
+    move.kind = Kind::Move;
+    move.dst = to;
+    move.lanes = uint8_t(mask);
+    move.a.swizzle = uint8_t(k * 0x55);
+    ops_.push_back(move);
+    result = {};
+    result.type = kWide;
+    result.put = true;
+    return true;
   }
 
   struct Result {
@@ -455,8 +726,11 @@ private:
       return Unknown(a.why, a.what);
     if (b.type == kUnknown)
       return Unknown(b.why, b.what);
+    if (a.type == kWide && b.type == kWide && a.put != b.put)
+      return Unknown(Refusal::Fetch);
     Lane l;
     l.type = std::max(a.type, b.type);
+    l.put = (a.type == kWide && a.put) || (b.type == kWide && b.put);
     return l;
   }
   static Lane Product(const Lane &a, const Lane &b) {
@@ -500,6 +774,12 @@ private:
         r.lane[i] = product ? Product(la, lb) : Join(la, lb);
         if (opcode == 11)
           r.lane[i] = Join(r.lane[i], Of(c, i));
+        if (product && (la.tag == Lane::kBone || lb.tag == Lane::kBone) && !condition)
+          if (const Lane blend = Blend(la, lb, opcode == 11 ? Of(c, i) : Lane{}, opcode == 11); blend.tag)
+            r.lane[i] = blend;
+        if (skins_ && product && !condition && !predicate_)
+          if (const Lane part = OfIndex(opcode, a, b, c, i); part.tag)
+            r.lane[i] = part;
         (product && lb.type == kWide ? other : straight) |= 1u << i;
       }
       for (uint32_t turn = 0; turn < 2; ++turn) {
@@ -517,6 +797,13 @@ private:
       op.terms = opcode == 15 ? 4 : opcode == 16 ? 3 : 2;
       op.plus = opcode == 17;
       Lane all;
+      if (op.terms == 4 && skins_) {
+        const Lane rows[2][4] = {{Of(a, 0), Of(a, 1), Of(a, 2), Of(a, 3)}, {Of(b, 0), Of(b, 1), Of(b, 2), Of(b, 3)}};
+        if (Put(rows[0], rows[1], mask, to, condition, all) || PutCopy(rows[0], b, mask, to, condition, all) || PutCopy(rows[1], a, mask, to, condition, all)) {
+          set(mask, all);
+          return r;
+        }
+      }
       bool wide_a = false, wide_b = false;
       for (uint32_t i = 0; i < op.terms; ++i) {
         const Lane la = Of(a, i), lb = Of(b, i);
@@ -537,6 +824,25 @@ private:
     }
     default:
       break;
+    }
+    // banjo-nx (2026-12-30): a choice by numbers of the shader's own: which operand each lane takes is known (the compilers' way to put two
+    // registers together in one instruction). Only of a skin's program, as Several is.
+    if (skins_ && opcode == 12 && a.s.place == 2) {
+      for (uint32_t turn = 0; turn < 2; ++turn) {
+        uint32_t lanes = 0;
+        for (uint32_t i = 0; i < 4; ++i)
+          if (((mask >> i) & 1) && (p_.literals[a.s.reg * 4u + ((a.s.swizzle >> (i * 2)) & 3)] == 0.0f) == (turn == 0)) {
+            lanes |= 1u << i;
+            r.lane[i] = Of(turn ? c : b, i);
+          }
+        op.kind = Kind::Move;
+        op.lanes = uint8_t(lanes);
+        op.a = turn ? c.s : b.s;
+        op.b = op.c = {};
+        if (lanes)
+          ops_.push_back(op);
+      }
+      return r;
     }
     static constexpr struct { uint8_t opcode; Kind kind; uint8_t operands; } kPlainOnes[] = {
         {2, Kind::Max, 2}, {29, Kind::Max, 2}, {3, Kind::Min, 2}, {4, Kind::Seq, 2}, {5, Kind::Sgt, 2}, {6, Kind::Sge, 2}, {7, Kind::Sne, 2},
@@ -559,6 +865,10 @@ private:
             l = Join(l, Of(c, i));
           if (l.type == kWide)
             l = Unknown(Refusal::Opcode, uint8_t(opcode));
+          if (const Lane from = Of(a, i); opcode == 10 && (from.tag == Lane::kScaled || from.tag == Lane::kVertex) && !condition) {
+            l = from;  // (of a whole number once more: the same)
+            l.tag = Lane::kVertex;
+          }
         }
         r.lane[i] = l;
       }
@@ -666,15 +976,31 @@ private:
     case 40: plain(Kind::Sqrt, false); break;
     default: break;
     }
+    if (opcode >= 27 && opcode <= 34) {  // (it sets the predicate, for the instructions behind this one)
+      predicate_next_ = {};
+      predicate_next_.set = true;
+      if (opcode == 28 && sure && la.tag == Lane::kInput && !la.under) {
+        predicate_next_.good = true;
+        predicate_next_.attribute = la.attribute;
+        predicate_next_.component = la.component;
+      }
+    }
+    if (opcode == 23 || opcode == 24)  // (the address: round to the nearest, or down)
+      address_ = opcode == 23 && sure && la.tag == Lane::kStep && lb.tag == Lane::kStep && std::memcmp(&a.s, &b.s, sizeof(Source)) == 0 ? la : Lane{};
     if (saturate)
       result = Unknown(Refusal::Opcode, uint8_t(64 + opcode));
+    if (!sure && result.type == kWide && last.type == kWide && result.put != last.put)
+      result = Unknown(Refusal::Fetch);
     if (!sure) {
       if (predicate_)
         result = Unknown(Refusal::Predicate);
       else if (last.type == kUnknown)
         result = last;
-      else if (result.type != kUnknown)
+      else if (result.type != kUnknown) {
         result.type = std::max(result.type, last.type);
+        result.put |= last.type == kWide && last.put;
+        result.tag = Lane::kNone;
+      }
     }
     previous_ = result;
   }
@@ -699,6 +1025,10 @@ private:
     const bool was = predicate_;
     predicate_ |= predicated;
     const bool sure = !condition && !predicate_;
+    predicate_now_.on = predicate_ && predicate_now_.good && !predicate_other_ && !(predicated && !((w[1] >> 27) & 1));
+    predicate_now_.adds = 0;
+    predicate_next_ = {};
+    by_a0_ = (w[1] >> 29) & 1;
 
     // Both halves read the registers as they were before the instruction: the vector's result goes to a register of its own first.
     Result v;
@@ -708,10 +1038,12 @@ private:
         if ((vector_mask >> i) & 1) {
           if (vector_saturate)
             v.lane[i] = Unknown(Refusal::Opcode, uint8_t(vector));
-          if (predicate_)
+          if (predicate_ && (v.lane[i].tag != Lane::kBlend || !v.lane[i].under))
             v.lane[i] = Unknown(Refusal::Predicate);
         }
     }
+    if (vector == 29)
+      address_ = {};
     if (scalar != 50)
       Scalar(scalar, w, const1_relative, const0_relative, scalar_saturate, condition, boolean);
     const auto store = [&](uint32_t reg, uint32_t mask, uint8_t from, auto lane) {
@@ -754,6 +1086,14 @@ private:
     if ((exported_ & 0xB) == 0xB && !conditional_export_)
       export_seen_ = true;
     predicate_ = was;
+    predicate_now_.on = false;
+    if (predicate_next_.set || (vector >= 20 && vector <= 23 && vector_mask)) {
+      const uint8_t number = uint8_t(predicate_now_.number + 1);
+      predicate_now_ = predicate_next_;
+      predicate_now_.number = number;
+      if (!number)  // (none has 255 of them)
+        skins_ = false;
+    }
   }
 
   // ---- From the instructions as they came to the program: what x, y, w and z need of them, without the moves.
@@ -823,8 +1163,38 @@ private:
     return false;
   }
 
+  // banjo-nx (2026-12-30): the same where each lane has a move of its own, all of one register's (the three numbers of a position that bones put).
+  static bool Several(const std::vector<Op> &ops, size_t n, Source &s, uint32_t read, uint32_t lanes) {
+    Source to;
+    uint8_t of[4] = {};
+    bool first = true;
+    for (uint32_t lane = 0; lane < 4; ++lane) {
+      if (!((lanes >> lane) & 1))
+        continue;
+      const int m = Writer(ops, n, s.reg, 1u << lane);
+      if (m < 0 || ops[size_t(m)].kind != Kind::Move || ((ops[size_t(m)].own_w >> lane) & 1))
+        return false;
+      const Source &from = ops[size_t(m)].a;
+      of[lane] = (from.swizzle >> (lane * 2)) & 3;
+      if (!first && (from.place != to.place || from.reg != to.reg || from.sign != to.sign))
+        return false;
+      if (!from.place && Written(ops, size_t(m), n, from.reg, 1u << of[lane]))
+        return false;
+      to = from;
+      first = false;
+    }
+    if (first)
+      return false;
+    to.swizzle = 0;
+    for (uint32_t i = 0; i < 4; ++i)
+      to.swizzle |= uint8_t((((read >> i) & 1) ? of[(s.swizzle >> (i * 2)) & 3] : 0) << (i * 2));
+    to.sign = (s.sign & 2) ? s.sign : uint8_t(to.sign ^ (s.sign & 1));
+    s = to;
+    return true;
+  }
+
   // An operand that a move made is read where the move read it.
-  static bool Through(std::vector<Op> &ops) {
+  bool Through(std::vector<Op> &ops) {
     bool any = false;
     for (size_t n = 0; n < ops.size(); ++n)
       for (uint32_t k = 0; k < Operands(ops[n]); ++k) {
@@ -833,6 +1203,10 @@ private:
           continue;
         const uint32_t read = LanesRead(ops[n], k), lanes = LanesOf(s, read);
         const int m = Writer(ops, n, s.reg, lanes);
+        if (m < 0 && p_.Put() && Several(ops, n, s, read, lanes)) {
+          any = true;
+          continue;
+        }
         if (m < 0 || ops[size_t(m)].kind != Kind::Move)
           continue;
         const Source &from = ops[size_t(m)].a;
@@ -947,10 +1321,39 @@ private:
         return l.why;
       }
     }
+    // banjo-nx (2026-12-30): all of it of the position that the bones have put, or none.
+    bool put = false, own = false;
+    for (const uint32_t lane : {0, 1, 3}) {
+      const Lane &l = temps_[kExport][lane];
+      put |= l.type == kWide && l.put;
+      own |= l.type == kWide && !l.put;
+    }
+    if (put && own)
+      return Refusal::Fetch;
+    if (const Lane &l = temps_[kExport][2]; (exported_ & 4) && l.type == kWide && l.put != put)
+      temps_[kExport][2] = Unknown(Refusal::Fetch);
+    if (put && !p_.copies.on && !Influences())
+      return Refusal::Fetch;
+    if (!put || p_.copies.on)
+      p_.skin = {};
+    if (!put)
+      p_.copies = {};
     // z as well where it can be told; a program that is too long with it goes without.
     const bool z = (exported_ & 4) && temps_[kExport][2].type != kUnknown;
     const Refusal with = z ? Shorten(ops_, 0xF) : Refusal::Long;
     return with == Refusal::Long ? Shorten(ops_, 0xB) : with;
+  }
+  // The influences that the position is of, without the others (none of the game's shaders has any).
+  bool Influences() {
+    Skin &k = p_.skin;
+    uint8_t n = 0;
+    for (uint32_t i = 0; i < k.influences; ++i)
+      if ((put_ >> i) & 1)
+        k.influence[n++] = k.influence[i];
+    for (uint32_t i = n; i < 4; ++i)
+      k.influence[i] = {};
+    k.influences = n;
+    return n != 0;
   }
   // 'position_lanes': 0xF, or 0xB without z.
   Refusal Shorten(std::vector<Op> ops, uint32_t position_lanes) {
@@ -1015,6 +1418,7 @@ private:
     p_.has_z = position_lanes == 0xF;
     p_.w = uint8_t(position * 4 + lane_of[3]);
     p_.ops = ops;
+    p_.uses_w |= p_.skin.influences && put_w_;  // (of copies none reads its own w: PutCopy)
     p_.rows = Rows();
     return Refusal::Taken;
   }
@@ -1035,7 +1439,7 @@ private:
     uint8_t lanes[4] = {};
     for (uint32_t k = 0; k < count; ++k) {
       const Op *o = nullptr;
-      for (const Op &op : p_.ops)
+      for (const Op &op : std::span(p_.ops).first(count))  // (the four dots: the number may be added in the register that has z)
         if (op.dst == out[k] / 4 && ((op.lanes >> (out[k] % 4)) & 1))
           o = &op;
       if (!o || o->kind != Kind::Dot || o->terms != 4 || o->plus || o->condition || o->a.place || o->a.reg || o->a.sign || o->b.place != 1 || o->b.sign)
@@ -1068,15 +1472,34 @@ private:
   int32_t zero_one_ = -1;
   uint32_t exported_ = 0, exports_left_ = 0;
   bool export_seen_ = false, conditional_export_ = false, predicate_ = false, by_index_ = false, third_known_ = false;
+  // banjo-nx (2026-12-30), for Skin: the predicate as the walk has it (its number; whether it is that an input is not 0, and which one).
+  struct Predicate {
+    bool set = false, good = false, on = false;
+    uint8_t number = 0, attribute = 0xFF, component = 0, adds = 0;
+  };
+  Predicate predicate_now_, predicate_next_;
+  bool one_is_z_ = false;  // the attribute's z is the 1 (Program::one)
+  bool skins_ = false, predicate_other_ = false, fetches_ = false, put_w_ = false;
+  uint8_t put_ = 0;        // the influences of the matrix the position was put by; 0: it was not
+  Lane address_;           // for Copies: what the address register was made of
+  bool by_a0_ = false;     // the instruction's constants by address go by it (or by the loop's counter)
+  Lane by_what_;           // what the last full fetch read by, its constant and its stride
+  uint8_t constant_ = 0, stride_ = 0;
 
 public:
   Maker() { std::fill(std::begin(literal_at_), std::end(literal_at_), int16_t(-1)); }
 };
 }  // namespace detail
 
-// 'container': as the game gives it to CreateVertexShader (header, then the code), 'size' bytes that may be read.
-inline Program Make(const uint8_t *container, size_t size) {
-  return detail::Maker().Run(container, size);
+// 'container': as the game gives it to CreateVertexShader (header, then the code), 'size' bytes that may be read. 'skin': a program may be of
+// what bones make of the position (Program::skin); else a shader with bones has none.
+inline Program Make(const uint8_t *container, size_t size, bool skin = false) {
+  Program p = detail::Maker().Run(container, size, skin);
+  if (skin && !p) {  // (the attribute's z may be the 1: only for a program of bones)
+    if (Program other = detail::Maker().Run(container, size, true, true); other && other.skin.influences)
+      return other;
+  }
+  return p;
 }
 
 }  // namespace renut::gpu::position_program

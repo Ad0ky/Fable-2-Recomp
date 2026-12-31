@@ -7,6 +7,7 @@
 #include "renut_quad_gradients.h"  // port 1149
 #include "banjo_pred_select.h"
 #include "banjo_bool_spec.h"
+#include "renut_spirv_resume.h"  // port 2476
 #include <atomic>
 #include <cstdlib>  // port 194: getenv
 // banjo-nx: rewritten shaders (BANJO_HLSL_OVERRIDE) that fell back to their own text.
@@ -472,6 +473,15 @@ int main(int argc, char** argv)
 #endif
 
         std::atomic<uint32_t> progress = 0;
+#ifdef RENUT_RECOMP
+        // Port 2476 (remember-me-nx): BANJO_SPIRV_RESUME=1 goes on where a run that crashed in the shader compiler ended.
+        SpirvResume resume;
+        std::atomic<size_t> resumed{0};
+#ifdef XENOS_RECOMP_DXIL  // (a cache with DXIL needs every shader's DXIL too: such a run makes them all)
+        if (dekoOnly)
+#endif
+            resume.FromEnvironment(dekoOnly ? ".done" : ".smolv");
+#endif
 
         const auto translateOne = [&](auto& hashShaderPair)
             {
@@ -590,6 +600,31 @@ int main(int argc, char** argv)
                         }
                     }
                 }
+
+                // Port 2476: what an earlier run finished is taken; what crashed the compiler each time is left out.
+                const std::string resumeStem = fmt::format("{}_{:016X}", recompiler.isPixelShader ? "ps" : "vs", hash);
+                SpirvResume::Turn resumeTurn;
+                std::vector<uint8_t> resumeMade;
+                switch (resume.Begin(resumeStem, resumeMade, resumeTurn))
+                {
+                case SpirvResume::State::Finished:
+                    if (!dekoOnly)
+                        shader.spirv = std::move(resumeMade);
+                    ++resumed;
+                    ++progress;
+                    return;
+                case SpirvResume::State::GivenUp:
+                {
+                    std::error_code ec;
+                    std::filesystem::remove(resume.dir / (resumeStem + ".spv"), ec);  // (perhaps half of one)
+                    writeAllBytes((resume.dir / (resumeStem + ".fail")).string().c_str(), "dxc", 3);
+                    recordFailure("dxc-crashed-each-time");
+                    ++progress;
+                    return;
+                }
+                case SpirvResume::State::Compile:
+                    break;
+                }
 #endif
 
                 thread_local DxcCompiler dxcCompiler;
@@ -618,6 +653,7 @@ int main(int argc, char** argv)
                         const std::string path = (std::filesystem::path(dekoOnlyDir) / (stem + ".fail")).string();
                         writeAllBytes(path.c_str(), "dxc", 3);
                     }
+                    resume.Finish(resumeStem, "1", 1);  // port 2476
                     size_t dekoProgress = ++progress;
                     if ((dekoProgress % 500) == 0 || dekoProgress == shaders.size())
                         fmt::println("deko3d SPIR-V... {}/{}", dekoProgress, shaders.size());
@@ -700,6 +736,7 @@ int main(int argc, char** argv)
                         writeAllBytes(path.c_str(), "dxc", 3);
                     }
                 }
+                resume.Finish(resumeStem, shader.spirv.data(), shader.spirv.size());  // port 2476
 #endif
 
 #ifdef RENUT_RECOMP
@@ -799,6 +836,10 @@ int main(int argc, char** argv)
         std::for_each(std::execution::par_unseq, shaders.begin(), shaders.end(), translateOne);
 #endif
 
+#ifdef RENUT_RECOMP
+        if (!resume.dir.empty())
+            fmt::println("BANJO_SPIRV_RESUME: {} of {} shaders were finished by an earlier run", resumed.load(), shaders.size());
+#endif
         if (!g_failures.empty())
         {
             fmt::println(stderr, "Recompile failures ({}):", g_failures.size());

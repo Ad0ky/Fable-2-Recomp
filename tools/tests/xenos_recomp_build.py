@@ -15,8 +15,9 @@ def available():
     return os.path.isfile(CXX) or not CLANG
 
 
-def build(folder, main_text):
-    """The test's executable in folder, from its main (which may include "shader_recompiler.h")."""
+def build(folder, main_text, translator=None):
+    """The test's executable in folder, from its main (which may include "shader_recompiler.h"). translator: another text of
+    shader_recompiler.cpp (a planted mistake) in place of the tree's."""
     env = dict(os.environ)
     if CLANG:
         env['PATH'] = CLANG + os.pathsep + env.get('PATH', '')
@@ -24,12 +25,16 @@ def build(folder, main_text):
     open(main, 'w', encoding='utf-8').write(main_text)
     exe = os.path.join(folder, 'test' + ('.exe' if os.name == 'nt' else ''))
     source = os.path.join(RECOMP, 'XenosRecomp')
+    unit = os.path.join(source, 'shader_recompiler.cpp')
+    if translator is not None:
+        unit = os.path.join(folder, 'shader_recompiler.cpp')
+        open(unit, 'w', encoding='utf-8', newline='').write(translator)
     subprocess.run([CXX, '-std=c++20', '-O1', '-w', '-static', '-fms-extensions', '-fexperimental-library', '-DRENUT_RECOMP',
                     '-DFMT_HEADER_ONLY', '-DXXH_INLINE_ALL', '-DNOMINMAX', '-D_CRT_SECURE_NO_WARNINGS', '-include',
                     os.path.join(source, 'pch.h'), '-I', source] +
                    [a for d in ('fmt/include', 'xxHash', 'zstd/lib', 'smol-v/source', 'dxc-bin/inc')
                     for a in ('-I', os.path.join(RECOMP, 'thirdparty', d))] +
-                   [main, os.path.join(source, 'shader_recompiler.cpp'), '-o', exe], check=True, env=env)
+                   [main, unit, '-o', exe], check=True, env=env)
     return exe
 
 

@@ -1,6 +1,7 @@
 // Port 2173 (2026-12-30): see pre_pass.h.
 #include "renut_engine/gpu/backend/pre_pass.h"
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <iterator>
@@ -54,7 +55,8 @@ bool HoldsKick() { return plume::Deko3DPrePassHolds(BoundFramebuffer()); }
   if (!o.prePass)
     return;
   const plume::Deko3DPrePassStats &s = plume::g_deko3dPrePass;
-  static uint64_t before[8 + plume::Deko3DPrePassStats::kCauses + plume::Deko3DPrePassStats::kTurns] = {};
+  // Port 2225: one for each 'since' below (there were 9 single ones and room for 8: the last cause's was behind the end, a number out of nowhere).
+  static std::array<uint64_t, 9 + plume::Deko3DPrePassStats::kCauses + plume::Deko3DPrePassStats::kTurns> before{};
   uint32_t at = 0;
   const auto since = [&](const std::atomic<uint64_t> &count) {
     const uint64_t now = count.load(std::memory_order_relaxed), n = now - before[at];

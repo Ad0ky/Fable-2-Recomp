@@ -40,7 +40,7 @@ def python(e):
 
 hooks = body(DRAW, 'static bool CompositeHooksNowLocked(')
 # Port 1621, second part: the three marks all of it hangs on are asked before the call.
-want(re.search(r'return \(marks\.composite \| marks\.composite_earlier \| marks\.ui_follow\) != 0 && CompositeHooksNowLocked\(ps, targets, export_count\);',
+want(re.search(r'return \(marks\.composite \| marks\.composite_earlier \| marks\.ui_follow\) != 0 && CompositeHooksNowLocked\(ps, targets, export_count, device_state, drawn\);',
                body(DRAW, 'static inline bool CompositeHooksLocked(')), 'the hook is not asked for one of the marks')
 want(set(re.findall(r'DrawSummaryOf\(ps\)\.(\w+)', hooks)) == {'composite', 'composite_earlier', 'ui_follow', 'smaa_only'}, 'the hook goes by another mark')
 run = body(DRAW, 'bool CompositeHookRunLocked(')
@@ -87,7 +87,7 @@ for smaa_after, fxaa_after, taa_after, smaa_only, fsr3, redirected, same in iter
 want([bool(eval(python(after), {}, {'follow': f, 'redirected': r})) for f in (0, 1) for r in (0, 1)] == [False, False, False, True],
      'a final copy drawn into another target than the one it was given')
 
-want(re.search(r'const bool hooks_drew = ps && CompositeHooksLocked\(\*ps, targets, export_count\);', DRAW), 'the hook\'s answer is not taken')
+want(re.search(r'const bool hooks_drew = ps && CompositeHooksLocked\(\*ps, targets, export_count, replay \? nullptr : device_state\);', DRAW), 'the hook\'s answer is not taken')
 usable = upto(DRAW, re.search(r'const bool fast_usable =', DRAW).end())
 want(re.search(r'&& \(!hooks_drew \|\| behind_hook\) &&', usable) and '!FastAfterCompositeOn()' in usable, 'the kept state does not go by the hook\'s answer')
 state = body(DRAW, 'void StoreFastStateLocked(')
@@ -107,7 +107,7 @@ want(re.search(r'cases = DrawSummaryOf\(vs\)\.fast_case \| \(device_ps \? DrawSu
 want(re.search(r'bool hooked = f\.hooked && !\(shaders_changed && pk\);', fast) and re.search(r'if \(!current && !hooked(?: && !skins)?\)[^\n]*\s*HostPacketKeep\(', fast),
      'a host packet brings a composite, and the fast draw does not know it')
 want(len(re.findall(r'\bhooked = ', fast)) == 3 and 'f.hooked = hooked;' in fast, 'the kept state does not say that its shader is a composite')
-want(len(re.findall(r'\breturn 1;', fast)) == 1 and re.search(r'if \(hooked && ps\)[^;]*HookedDrawnLocked\(\*ps, f\.targets\);\s*return 1;\s*$', fast),
+want(len(re.findall(r'\breturn 1;', fast)) == 1 and re.search(r'if \(hooked && ps\)[^;]*HookedDrawnLocked\(\*ps, f\.targets, replay \? nullptr : device_state\);\s*return 1;\s*$', fast),
      'a composite drawn the fast way without its hook')
 # (port 1608: the rest of the question whether a draw may be a steady one is SteadyMakeLocked's)
 # (port 1892: but for a state's object made of it, whose draws run the hook behind themselves; and no steady draw is armed by one)
@@ -116,13 +116,13 @@ want(re.search(r'\(f\.hooked && !object\) \|\|[^{]*\{\s*(?:if \(Fw\(fw, kFwVerif
      'the draw after a composite may be a steady one, with no hook of its own')
 want(len(re.findall(r'SteadyMakeLocked\((?:f|g_fast_single), ew\)\)', DRAW)) == 2, 'a steady draw is armed as an object is')
 steady = body(DRAW, 'int SteadyDrawLocked(')
-want(re.search(r'if \(restate && restate->hooked\)[^{]*\{[^}]*f\.steady_headers = kSteadyNotMade;[^}]*if \(f\.steady_ps\)\s*HookedDrawnLocked\(\*f\.steady_ps, f\.targets\);\s*\}\s*\}\s*return 1;\s*$',
+want(re.search(r'if \(restate && restate->hooked\)[^{]*\{[^}]*f\.steady_headers = kSteadyNotMade;[^}]*if \(f\.steady_ps\)\s*HookedDrawnLocked\(\*f\.steady_ps, f\.targets, replay \? nullptr : device_state\);\s*\}\s*\}\s*return 1;\s*$',
                steady), 'a composite drawn from its state\'s object without its hook, or not as the last thing')
 objects = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'app', 'src', 'renut_engine', 'gpu', 'render', 'state_objects.inl'), encoding='utf-8').read()
 want(re.search(r'if \(o->hooked && !HookedFastLocked\(\*o->ps\)\)', objects), 'a final copy the redirect may move is drawn from its state\'s object')
 hooked_fast, drawn = (DRAW[DRAW.rindex(h):] for h in ('static bool HookedFastLocked(', 'static void HookedDrawnLocked('))
 want(re.search(r'!\(DrawSummaryOf\(ps\)\.ui_follow && UiRedirectedLocked\(\)\);', hooked_fast), 'a final copy the redirect may move is a fast draw')
-want(re.search(r'const bool passes = CompositeHooksLocked\(ps, targets, 0\);\s*if \(passes && FastBehindHookOn\(\)\)\s*HookPassedLocked\(g_fast_single, DrawSummaryOf\(ps\)\.composite\);\s*'
+want(re.search(r'const bool passes = CompositeHooksLocked\(ps, targets, 0, device_state\);\s*if \(passes && FastBehindHookOn\(\)\)\s*HookPassedLocked\(g_fast_single, DrawSummaryOf\(ps\)\.composite\);\s*'
                r'else if \(passes \|\| !FastAfterCompositeOn\(\)\)\s*g_fast_single\.valid = false;', drawn),
      'the draw behind a composite\'s passes starts from the fast one\'s kept state')
 # Port 1894 (renut_fast_after_hook): behind the upscale, SMAA and FXAA the kept state stays, and of it is asked again what they may have moved.
@@ -140,10 +140,25 @@ want(re.search(r'if \(FastBehindHookOn\(\)\)\s*return HookPassedLocked\(f, true\
 want(re.search(r'std::exchange\(g_smaa_strips\.target, nullptr\)', body(DRAW, 'void SmaaAfterStripsLocked(')), 'the strips wait still when their passes ran')
 # Another strip by its state's object: only one SmaaAfterStripsLocked would do nothing for (its two early answers), and with the strips' key.
 another, after = body(DRAW, 'static bool AnotherStripLocked(const u8 *device_state) {'), body(DRAW, 'void SmaaAfterStripsLocked(')
-want('!StripsKeepStateOn() || g_smaa_strips.frame != TextureFrameLocked() || !device.valid()' in another and
+want('g_smaa_strips.half || !StripsKeepStateOn() || g_smaa_strips.frame != TextureFrameLocked() || !device.valid()' in another and
      'return ps && DrawSummaryOf(*ps).composite;' in another and
      after.index('if (g_smaa_strips.frame != TextureFrameLocked())') < after.index('if (ps && DrawSummaryOf(*ps).composite)') <
      after.index('std::exchange(g_smaa_strips.target, nullptr)'), 'another strip is told otherwise than SmaaAfterStripsLocked tells it')
+# Port 2272 (renut_split_composite): half a composite waits the same way. While it does, every draw's entry asks (the kept word is made again at
+# both ends), a resolve comes behind the passes, and a replayed draw, whose entries ask once a buffer, never makes one wait.
+ZERO = r'g_draw_switches\.w\[::banjo::renut_gpu::kDwEntry\] = 0;'
+want(re.search(r'if \(device_state && !smaa_only && targets\.depth && (?:(?!CompositeHalfLocked).)*CompositeHalfLocked\(device_state, targets\.colors\[0\]\)\)[^{]*\{[^}]*g_smaa_strips\.half = 1;'
+               r'[^}]*' + ZERO + r'[^}]*return drawn_out \|\| !StripsKeepStateOn\(\);', hooks, re.S), 'half a composite does not wait, or no draw asks for it')
+want(hooks.index('g_smaa_strips = {') < hooks.index('CompositeHalfLocked(device_state') < hooks.index('CompositeHookRunLocked(targets.colors[0], smaa_after'),
+     'half a composite is asked for in another place')
+want(re.search(r'if \(g_smaa_strips\.half\)\s*::banjo::renut_gpu::' + ZERO + r'\s*if \(g_smaa_strips\.frame != ', after) and
+     after.index('g_smaa_strips.half = 2;') < after.rindex('g_smaa_strips.half = 0;') < after.index('std::exchange(g_smaa_strips.target, nullptr)'),
+     'the entry asks on when nothing waits')
+want(re.search(r'bit\(kEwStrips, REXCVAR_GET\(renut_smaa_after_last_strip\) \|\| g_smaa_strips\.half\);', DRAW), 'the entry does not ask for a half that waits')
+want(re.search(ZERO, body(DRAW, 'void SmaaStripsForget(')), 'the entry asks on for a target that went')
+resolve = DRAW[DRAW.rindex('\nvoid ResolveTargetsLocked('):]
+want(re.search(r'if \(g_smaa_strips\.half\) \[\[unlikely\]\]\s*SmaaAfterStripsLocked\(nullptr\);', resolve[:resolve.index('ResolveTargetsLockedImpl<')]),
+     'a resolve takes the picture before its passes')
 INL = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'app', 'src', 'renut_engine', 'gpu', 'render', 'state_objects.inl'),
            encoding='utf-8').read().replace('\r\n', '\n')
 want('((ew & kEwStrips) && g_smaa_strips.target && !AnotherStripLocked(device_state))' in INL, 'a state is taken up before the strips\' passes')

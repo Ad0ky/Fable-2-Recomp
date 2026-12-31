@@ -12,6 +12,8 @@
 
 #include "plume_render_interface.h"
 #include "plume_deko3d_cond.h"  // port 1174
+#include "plume_deko3d_repeat_copies.h"
+#include "plume_deko3d_checked_ring.h"
 #include "plume_deko3d_sample_marks.h"  // port 1660
 #include "plume_deko3d_words.h"  // port 1661
 
@@ -39,6 +41,13 @@
 #include "plume_deko3d_depth_marks.h"  // port 1976
 #include "plume_deko3d_sunk_clear.h"  // port 1289
 #include "plume_deko3d_pre_pass_rules.h"  // port 2173
+#include "plume_deko3d_point_strip.h"
+#include "plume_deko3d_twins.h"
+#include "plume_deko3d_own_depth.h"  // port 2279
+#include "plume_deko3d_texel_step.h"  // port 2471
+#include "plume_deko3d_code_gap.h"  // port 2430
+#include "plume_deko3d_retire_rule.h"  // port 2449
+#include "plume_deko3d_cover.h"  // port 2283
 
 namespace plume {
     // banjo-nx (2026-11-20): plume's atomic statistics bumps (Deko3DStats: binds, barriers, the GPU round's counts),
@@ -71,6 +80,10 @@ namespace plume {
     // read in the background (Deko3DOptions::asyncCacheReads) instead of on the drawing thread.
     using Deko3DShaderCacheContains = std::function<bool(uint64_t sourceHash)>;
     void SetDeko3DShaderCacheContains(Deko3DShaderCacheContains contains);
+    // banjo-nx (2026-12-30, plume_deko3d_twins.h): the second cache's lookup, set before the first shader is loaded, and whether the binds
+    // take the twins now (from any thread; a list made meanwhile takes them from its next bind on).
+    void SetDeko3DTwinCache(Deko3DShaderCacheLookup lookup);
+    void Deko3DSetTwins(uint32_t which, bool on);  // which: Deko3DTwinWhich
 
     // Counters for the renderer's reports.
     struct Deko3DStats {
@@ -129,13 +142,23 @@ namespace plume {
         // banjo-nx (2026-10-27): bindTextures' whole runs and the draws it skipped (Deko3DSetTextureSkip).
         std::atomic<uint64_t> textureRuns{0}, textureSkips{0};
         std::atomic<uint64_t> settledDraws{0};  // port 1663: draws not prepared again
+        // banjo-nx (2026-12-30, g7; Deko3DOptions::plainDraws): draws so made, those that set another base vertex, and the indexed draws that deko3d's
+        // program made all the same: of more instances or a first one, and where the base instance was not known (a list's first).
+        std::atomic<uint64_t> plainDraws{0}, plainBases{0}, plainInstanced{0}, plainUnknown{0};
         std::atomic<uint64_t> pipelineBindsByCalls{0};  // port 1662: of pipelineBinds: those that deko3d's calls made
+        // banjo-nx (2026-12-30, plume_deko3d_twins.h): variants with a twin of other code, of the same, without one; binds that took twins, by the same.
+        std::atomic<uint64_t> twinsOther{0}, twinsSame{0}, twinsMissing{0}, twinBytes{0};
+        std::atomic<uint64_t> fewPipelines{0}, fewVertexShaders{0};  // Deko3DSetUsualShader: pipelines with the short one; with a vertex shader that writes less for it
+        std::atomic<uint64_t> pointStrips{0}, pointStripsMissing{0};  // plume_deko3d_point_strip.h: pipelines made so, and left as they are for want of the variant
+        std::atomic<uint64_t> pointStripDraws{0}, pointStripPoints{0}, pointStripUsual{0};  // draws, their points; binds of the usual pipeline (4324's off half, or a draw a strip is not for)
+        std::atomic<uint64_t> usualBinds{0};                         // binds that took the usual ones (A/B 4321, 4322)
+        std::atomic<uint64_t> twinBindsOther{0}, twinBindsSame{0}, twinBindsMissing{0}, twinBindsOwn{0};  // (Own: 4320's off half)
         // banjo-nx (2026-10-19): copy-engine and 2D-engine work, by kind (each fenced by Full barriers in Renut):
         // buffer copies, buffer-to-image (texture uploads), image-to-buffer (readbacks), image copies, resolves, blits.
         std::atomic<uint64_t> copyBuffer{0}, copyImage{0}, copyUpload{0}, copyResolve{0}, copyReadback{0}, copyBlit{0};
         // renut-ultimate (2026-11-08): depth decompresses done where the target was bound, left for later
         // (depthResolveLazy), and done later for a read.
-        std::atomic<uint64_t> depthResolvesBound{0}, depthResolvesDeferred{0}, depthResolvesLater{0};
+        std::atomic<uint64_t> depthResolvesBound{0}, depthResolvesDeferred{0}, depthResolvesLater{0}, depthResolvesOpened{0};
         std::atomic<uint64_t> clearsDropped{0}, clearsSent{0}, clearsSentAlone{0};
         // Port 1530 (Deko3DOptions::sunkStencil): times a target's stencil clears stayed held at a draw that does not test the stencil
         // (or a read of the depth), and stencil clears sent.
@@ -401,6 +424,9 @@ namespace plume {
         bool writesVertexKill = false;
         // Port 1212 (fh1-nx): what a pixel shader's alpha test compares, when it is a float constant or a number.
         Deko3DAlphaSource alphaSource;
+        // banjo-nx (2026-12-30, tools/deko3d_glsl_opt.py alphatexel): a pixel shader whose left-out alpha (constant 901) is that of the texel it
+        // samples from this binding ("// dk-alphatexel N"); -1: no such shader.
+        int8_t alphaTexel = -1;
         // banjo-nx (2026-11-23, banjo_renut_tile_twin_merge): a pixel shader's banjo-dk "twin=R" (tools/deko3d_glsl_opt.py
         // twinsel): R + 1, the float register the lower predicated tile's value replaces below a row; 0: none.
         uint32_t twinRegPlusOne = 0;
@@ -439,6 +465,8 @@ namespace plume {
         // Specialization constant ids the GLSL defines (SPIRV_CROSS_CONSTANT_ID_n), so a variant key holds only those.
         std::vector<uint32_t> specIds;
         std::string name;
+        const Deko3DShader *usual = nullptr;  // banjo-nx (2026-12-30): Deko3DSetUsualShader
+        bool pointSprite = false;             // banjo-nx (2026-12-30): Deko3DMarkPointSprite
 
         void setName(const std::string &name) override { this->name = name; }
     };
@@ -458,6 +486,10 @@ namespace plume {
         uint16_t preFacts = Deko3DPrePassGroup::kStores;  // port 2173: what its program does of Deko3DPrePassGroup's facts (kStores: not known)
         uint32_t bindWords[24] = {};
         DkShader shader{};
+        // banjo-nx (2026-12-30, plume_deko3d_twins.h): set before the variant is given to anybody; the device owns the twin.
+        const Deko3DShaderVariant *twin = nullptr;
+        Deko3DTwin twinKind = Deko3DTwin::None;
+        const Deko3DShaderVariant *usual = nullptr;  // what the usual shader is in this one's place (Deko3DTakeUsual); atomic, null: none
         // The variant a pipeline's const DkShader * is part of.
         static const Deko3DShaderVariant *of(const DkShader *s) {
             return reinterpret_cast<const Deko3DShaderVariant *>(reinterpret_cast<const char *>(s) - offsetof(Deko3DShaderVariant, shader));
@@ -575,7 +607,7 @@ namespace plume {
         // blend, attribute and vertex buffer states (over a kilobyte): a new pipeline (60 % of the city's draws) cost
         // four to five misses in setPipeline, bindGraphicsBuffers, bindTextures and Deko3DRefreshPipeline (the b35
         // console profile's hottest plume lines). Callers prefetch these lines once they know the pipeline.
-        bool valid = false;
+        uint8_t valid = kPipelineInvalid;  // (banjo-nx, 2026-12-30: or kPipelinePointStrip, plume_deko3d_point_strip.h)
         bool boundTextures = false;
         bool textures = false;
         bool texturesUnknown = false;  // port 776: Deko3DShaderUsage::texturesUnknown of any stage
@@ -589,6 +621,8 @@ namespace plume {
         bool noUserClip = false;
         bool dynamicStencilReference = false;
         bool dynamicDepthBias = false;
+        mutable bool takesCover = false;  // port 2283 (Deko3DTakesCover): one of the game's draws
+        uint8_t ownDepth = 0;  // port 2279 (Deko3DOwnDepth): 1 its pixel shader gives the depth it writes, 2 with a test that lets everything through
         std::atomic<bool> provisional{false};  // (see pending, below; counted in g_deko3dProvisionalPipelines)
         Deko3DGraphicsPipeline();   // banjo-nx (2026-11-01): counted (Deko3DPipelineCount)
         ~Deko3DGraphicsPipeline();  // banjo-nx (2026-10-28): a provisional pipeline that goes leaves the count
@@ -682,6 +716,7 @@ namespace plume {
         uint32_t attribCount = 0;
         DkVtxBufferState vtxBuffers[16]{};
         uint32_t vtxBufferCount = 0;
+        std::unique_ptr<Deko3DGraphicsPipeline> usual;  // banjo-nx (2026-12-30, plume_deko3d_point_strip.h): the one with the geometry shader
         // banjo-nx (2026-10-21, Deko3DOptions::asyncVariants): the stages drawn with their shader's generic variant
         // while their own is compiled in the background: what to compile (Deko3DVariantRequest: the variant's key, the
         // shared text and its defines; not the shader object, which Renut's prebuild workers destroy when a batch is
@@ -698,6 +733,17 @@ namespace plume {
     PLUME_DEKO3D_HIDDEN extern Deko3DStateLine *g_deko3dStateLines;
     // After summarise(), once: the pipeline's numbers, and the words of the states that no pipeline had before. Any thread.
     void Deko3DGiveStateNumbers(DkDevice device, Deko3DGraphicsPipeline &p);
+    // A target's blending as the six registers behind dkCmdBufBindBlendStates (deko3d 0.5.0's wrong FuncAlphaDst: plume_deko3d.cpp).
+    inline void Deko3DBlendWords(uint32_t words[7], uint32_t target, const DkBlendState &s) {
+        const auto factor = [](uint32_t f) { return (f & 0x1Fu) | ((f & 0x20u) ? 0xC000u : 0u); };
+        words[0] = (1u << 29) | (6u << 16) | (0u << 13) | (0x781u + 8u * target); // increasing, 6 words, 3D subchannel
+        words[1] = s.colorBlendOp;
+        words[2] = factor(s.srcColorBlendFactor);
+        words[3] = factor(s.dstColorBlendFactor);
+        words[4] = s.alphaBlendOp;
+        words[5] = factor(s.srcAlphaBlendFactor);
+        words[6] = factor(s.dstAlphaBlendFactor);
+    }
 
     struct Deko3DComputePipeline : Deko3DPipeline {
         const DkShader *shader = nullptr;
@@ -857,6 +903,8 @@ namespace plume {
         // Port 1530 (Deko3DOptions::sunkStencil): the bound depth target has stencil clears held, which its draws have not needed so
         // far: a pipeline that tests the stencil makes it sunkBound (setPipeline).
         bool sunkStencil = false;
+        Deko3DOwnDepth ownDepth;  // port 2279
+        void ownDepthDraw(const Deko3DGraphicsPipeline *p);
         // sasrt-nx (2026-11-08, leanBarrierSkip): a dispatch since the last wait for idle (a fragment barrier does not wait
         // for compute jobs: it then leaves workSinceFragmentWait set).
         bool dispatchSinceIdle = true;
@@ -876,6 +924,7 @@ namespace plume {
         uint8_t settleDraws = 0;  // Deko3DOptions::settledDraws, taken at begin()
         bool emptyLines = false;  // port 1669 (Deko3DOptions::emptyLines)
         uint8_t clearKinds = 0;  // port 1664: the kinds of target (Deko3DClearKind) whose clears the options let be held, taken at begin()
+        words::PlainDraws plain;  // banjo-nx (2026-12-30, g7; Deko3DOptions::plainDraws)
         // banjo-nx (2026-10-19, render-thread proposal 13): per-draw counters of this list, added to the totals at end()
         // (no atomic read-modify-write per draw: the A57 has no LSE).
         uint64_t statDraws = 0;
@@ -934,7 +983,11 @@ namespace plume {
         uint64_t boundVertex = 0;
         uint8_t attribsSet = 32, buffersSet = 16;
         uint16_t depthMark = 0;  // port 1976 (Deko3DDepthMarks): the bound depth target's draws are marked: their number and one
+        uint16_t cover = 0;      // port 2283 (Deko3DCover::Mode): beside it, the two are asked about together at a bind
         void setPipelineMarked(const Deko3DGraphicsPipeline *p);
+        void setPipelineCovered(const Deko3DGraphicsPipeline *p);
+        void bindCover();
+        void coverIs(uint32_t mode, bool clear);
         void bindMark();
         void markTargets(const Deko3DTexture *depth);
         void loseMarks(const Deko3DTexture *t, uint64_t why);
@@ -1003,6 +1056,7 @@ namespace plume {
         Deko3DCommandQueue *queue = nullptr;
         DkCmdList list = 0;
         bool open = false;
+        mutable uint64_t retireNumber = 0;  // port 2449: this recording's number (Deko3DRetireRule); 0: not begun, or submitted
         // Port 2173 (Deko3DOptions::prePass; plume_deko3d_pre_pass.inl): the pieces this list is made of before 'list', and what goes in front of
         // them; null: off. restDraw: what nextDraw goes back to (kNextPrePass while a pass is followed). blockBytes: a block of command memory.
         struct Deko3DPrePass *prePass = nullptr;
@@ -1035,6 +1089,7 @@ namespace plume {
         DkGpuAddr transientGpu = 0;
 
         uint32_t texSizeShadow[96][4] = {};  // ssasr-nx (2026-12-01): + entries 64-95 (tsxMask)
+        Deko3DTexelStepMemo texelSteps;  // port 2471
         Deko3DSlots graphicsUbo, graphicsSsbo;  // port 1450
         // banjo-nx (2026-10-26, Unleashed-style step 2): the vertex buffers bound in this list (a slot's address and
         // size), so a slot bound again with the same range is not sent again (the renderer binds every stream and the
@@ -1116,6 +1171,25 @@ namespace plume {
         void flushDescriptorInvalidate();
         void dropDescriptorCaches(uint64_t descriptors, uint64_t code);  // port 1450: its work when a number moved
         Deko3DCondDraws condDraws;
+        // banjo-nx (2026-12-30; plume_deko3d_repeat_copies.h, plume_deko3d_repeat.inl): something is kept of this list's copies (beside condDraws'
+        // count, which setFramebuffer reads); the copies; the windows' counts, where they are, how many are used, the copies in each of them that
+        // were left to the counts. The check's own: the texels of one copy's target before it and behind it.
+        bool repeatAny = false;
+        Deko3DRepeatCopies repeats;
+        static constexpr uint32_t kRepeatWindows = 32;
+        DkMemBlock repeatBlock = nullptr;
+        bool repeatFailed = false;
+        uint8_t repeatDrawn[kRepeatWindows] = {};
+        uint32_t repeatUsed = 0;
+        uint32_t repeatCheckTurn = 0, repeatCheckBytes = 0, repeatCheckWindow = 0, repeatCheckRoom = 0;
+        DkMemBlock repeatCheckBlock = nullptr;
+        bool repeatRoom();
+        void repeatTargets(const Deko3DFramebuffer *f);
+        void repeatWritten(const Deko3DTexture *t);
+        void repeatCleared();
+        void repeatRead();
+        bool repeatCheck(const Deko3DTexture *t);
+        bool repeatDraw(DkPrimitive prim, uint32_t vertexCount, uint32_t instanceCount, uint32_t startVertex, uint32_t startInstance);
         DkCmdBuf captureCmd = nullptr;  // port 1458 (bindTargetsFirst)
         DkMemBlock condBlock = nullptr;
         uint32_t condUsed = 0;
@@ -1201,6 +1275,9 @@ namespace plume {
         void bindVertexInputChecked(const Deko3DGraphicsPipeline *p, uint32_t drop, bool changed);
         void setPipelineByCalls(const Deko3DGraphicsPipeline *p, const DkShader *(&want)[5], uint32_t differ, uint32_t drop, bool vertexInput);
         void ablateShaders(const Deko3DGraphicsPipeline *p, const Deko3DGraphicsPipeline *before, const DkShader *(&want)[5]);  // fable2-nx: five stages
+        const Deko3DGraphicsPipeline *takeTwins(const Deko3DGraphicsPipeline *p, const DkShader *(&want)[5]);
+        void drawPointStrip(uint32_t vertexCount, uint32_t instanceCount, uint32_t startVertex, uint32_t startInstance);  // banjo-nx (2026-12-30)
+        bool bindUsualPoints();
         void setVertexBuffersOther(uint32_t startSlot, const RenderVertexBufferView *views, uint32_t viewCount, const RenderInputSlot *inputSlots);
         // Port 1656: setVertexBuffers for streams given by their addresses (not with Deko3DOptions::vtxStateChecked, which needs the strides).
         void bindVertexRanges(const Deko3DVertexRange *ranges, uint32_t count);
@@ -1262,8 +1339,8 @@ namespace plume {
         void bindChangedBuffers();  // port 1450: its work when a slot or the pipeline changed
         DkPrimitive takePrimitive();  // port 1450: the next draw's (Deko3DSetNextPrimitive's, once, or the pipeline's)
         // port 1538: Deko3DDiscardNextDraw, Deko3DNextDrawBehind; port 2060: Deko3DNextDrawIndirect; port 1978: Deko3DNextDrawCounts
-        // port 2173: kNextPrePass, every draw of a pass that is followed
-        enum NextDraw : uint8_t { kNextPlain, kNextDiscarded, kNextBehind, kNextIndirect, kNextCounts, kNextOver, kNextPrePass };
+        // port 2173: kNextPrePass, every draw of a pass that is followed; kNextRepeat: Deko3DRepeatCopyNext
+        enum NextDraw : uint8_t { kNextPlain, kNextDiscarded, kNextBehind, kNextIndirect, kNextCounts, kNextOver, kNextPrePass, kNextRepeat };
         uint64_t nextIndirect = 0;  // port 2060: where kNextIndirect's numbers are
         uint32_t noteDraw(const Deko3DGraphicsPipeline *p);  // port 1450: what both draws note; the draw's NextDraw
         // Port 1663: a draw like the one before it but for its vertices, indices and constants.
@@ -1280,6 +1357,7 @@ namespace plume {
         void drawIndexedPrepared(uint32_t indexCount, uint32_t instanceCount, uint32_t startIndex, int32_t baseVertex, uint32_t startInstance);
         void bindTextures();
         void restoreScissors();
+        void decompressWhole(const Deko3DTexture *t);  // port 2353
         // renut-ultimate (2026-11-08, Deko3DOptions::depthResolveLazy): the bound dirty depth target left for later (its
         // texture's depthPending), and a pending one decompressed through its own view (rebind: the bound targets
         // bound again after).
@@ -1379,8 +1457,15 @@ namespace plume {
         // Shader code: blocks, bump allocated.
         std::mutex codeMutex;
         std::vector<std::pair<DkMemBlock, uint32_t>> codeBlocks; // block, used
+        Deko3DCodeGap codeGap; // port 2430: codeMutex held
+        std::atomic<uint64_t> submitsBegun{0}; // port 2430: counted before a submission's first command goes to the queue
         std::atomic<uint64_t> codeEpoch{1}; // advances with each code load (command lists invalidate the shader cache)
         std::unordered_map<uint64_t, std::unique_ptr<Deko3DShaderVariant>> variants; // by variant source hash
+        std::vector<std::unique_ptr<Deko3DShaderVariant>> twins;  // banjo-nx (2026-12-30, plume_deko3d_twins.h): variantMutex held
+        std::unique_ptr<RenderPipeline> pointStrip(const RenderGraphicsPipelineDesc &desc, std::unique_ptr<Deko3DGraphicsPipeline> &usual);
+        void takeUsual(const RenderGraphicsPipelineDesc &desc, const Deko3DShader *vertex, const Deko3DShader *geometry,
+                       const DkShader *const (&own)[3], bool lessWritten);
+        void giveTwin(uint64_t key, const std::vector<uint8_t> &dksh, const char *what, Deko3DShaderVariant &variant);
         std::mutex variantMutex;
 
         // The uam worker: one thread (uam is not reentrant), 8 MB of stack.
@@ -1445,8 +1530,15 @@ namespace plume {
             uint64_t serial;
             Deko3DImageAlloc image;
             DkMemBlock block;
+            uint64_t after = 0;  // port 2449: the last list begun when it was retired (serial: Deko3DRetireRule::Waits)
         };
         std::vector<Retired> retired;
+        // Port 2449: the lists begun and not yet submitted, and how many of the retired wait for one.
+        Deko3DRetireRule retireRule;
+        size_t retireWaiting = 0;
+        void listBegins(uint64_t &number);
+        void listGoes(uint64_t number);
+        void stampWaiting(uint64_t serial);
         std::atomic<bool> anythingRetired{false};  // port 1666: anything in retired, poolPending or poolReady (set under the lock)
         void freeRetired(Retired &r);  // port 1457: collectRetired's and noteSubmission's parts that seldom run
         void passPending(uint64_t done);
@@ -1461,6 +1553,7 @@ namespace plume {
             Deko3DImageAlloc alloc;
             DkImage image;
             bool compressed;
+            uint64_t after = 0;  // port 2449: as Retired's
         };
         std::vector<PooledImage> poolPending, poolReady;
         // Port 451 (2026-11-30): poolReady.size() for takePooledImage's test without the lock, and its misses counted
@@ -1657,6 +1750,11 @@ namespace plume {
     // Constants 1470-1477 of such a pipeline are its raw attributes (createGraphicsPipeline): bit 31, 32-bit words (bits
     // 16-18), vertex buffer (8-11), 16-byte part of the vertex (0-7); they follow the shader's own inputs.
     const std::vector<uint32_t> *Deko3DShaderRawInputs(const RenderShader *shader);
+    // Port 2447 (fc4-nx, 2026-12-30): the original locations its text reads (its banjo-dk line; empty: none, or not said); nullptr
+    // for no shader, and while a draw's vertex attributes are not cut to what its program reads (vsInputMask).
+    const std::vector<uint32_t> *Deko3DShaderVertexInputs(const RenderShader *shader);
+    // banjo-nx (2026-12-30): Deko3DShaderUsage::alphaTexel; -1 for null.
+    int Deko3DShaderAlphaTexel(const RenderShader *shader);
     const std::vector<uint32_t> *Deko3DShaderPreshader2(const RenderShader *shader);
     // ssasr-nx (2026-12-01, the shader work's second set): the GPU's MUFU.RCP of any single, made on the CPU from the
     // GPU's own reciprocals of the 2^23 significands (rcp_mantissa_cs at start, Deko3DSetRcpMantissas: kept as their
@@ -1690,6 +1788,9 @@ namespace plume {
     // (plume_deko3d_ctrl_chunks.h). Every command buffer in the program is cleared and destroyed through these two.
     void Deko3DCmdBufClear(DkCmdBuf cmd);
     void Deko3DCmdBufDestroy(DkCmdBuf cmd);
+    // Port 2284 (Sonic Unleashed's deko3d port, 2026-12-31): the report of a lost GPU ("GPU FAULT") for a queue that is not the device's own (LSFG's
+    // present queue), when it is in error. deko3d itself says nothing and ends the program at the queue's next use.
+    void Deko3DReportQueue(DkQueue queue, const char *where);
     // At the device's start, on its thread: the layout those two rely on, proven on a scratch command buffer.
     void Deko3DProveCtrlChunks(DkDevice device);
     // Port 1661 (host code round 2, 2026-12-27; Deko3DOptions::ownWords): at the device's start, on its thread: every form of
@@ -1785,6 +1886,10 @@ namespace plume {
     // changes (Deko3DCommandList::sampleMaskSet; 0xFFFF: every sample). Targets of one sample are written whatever it says: a pass of the
     // renderer's own between a game's draws (a drawn resolve, the composite's) is not under the mask of the draw before it.
     void Deko3DSetSampleMask(RenderCommandList *commandList, uint32_t mask);
+    // Port 2283 (plume_deko3d_cover.h): from here on the pipelines are bound with the alpha factors of a share ('mode': Deko3DCover::Mode, kOff at a
+    // list's start), and before that ('clear') the first bound target's alpha is made 1. Deko3DTakesCover: a pipeline of the game's draws (kGame).
+    void Deko3DCoverIs(RenderCommandList *commandList, uint32_t mode, bool clear);
+    void Deko3DTakesCover(const RenderPipeline *pipeline);
     // sasrt-nx (2026-11-08, sasrt_gpu_export_list_topology; the fourth GPU round): the next draw recorded with this
     // DkPrimitive instead of its pipeline's (with the rasterizer off: only which vertices the vertex shader runs for).
     void Deko3DSetNextPrimitive(RenderCommandList *commandList, uint32_t primitive);
@@ -1801,6 +1906,20 @@ namespace plume {
     void Deko3DCondDrawOverwritten(RenderCommandList *commandList, const RenderTexture *image);
     void Deko3DSetCondDrawPoison(bool on);
     void Deko3DCondDrawStats(uint64_t &made, uint64_t &leftOut);
+    // banjo-nx (2026-12-30, banjo_gpu2_repeat_resolves; plume_deko3d_repeat_copies.h). Deko3DRepeatCopyNext: the next drawInstanced copies 'from', a
+    // target of one sample, into 'to' (its framebuffer's one attachment, checked) by its colour or its depth alone, not its stencil. Where the
+    // same copy was drawn before in this list, the GPU leaves it out if no draw since passed a sample. With nullptr: the copy is done (or was not
+    // drawn after all). Deko3DSetRepeatCopyCheck (a test): some such copies are made whatever the counts say and their target compared before and
+    // behind. Deko3DRepeatCopyStats, so far.
+    struct Deko3DRepeatStats {
+        // Windows between copies; copies left to the counts; of them: with counts that say nothing was drawn, left out by the GPU, left out although
+        // something was drawn (never); copies the check read back, those of them with nothing drawn (compared), different (never), of one value all over.
+        enum Kind : uint32_t { kWindows, kAsked, kNothing, kLeftOut, kWrong, kChecked, kCompared, kDiffer, kFlat, kCount };
+        uint64_t n[kCount] = {};
+    };
+    void Deko3DRepeatCopyNext(RenderCommandList *commandList, const RenderTexture *from, const RenderTexture *to);
+    void Deko3DRepeatCopyStats(Deko3DRepeatStats &to);
+    void Deko3DSetRepeatCopyCheck(bool on);
     // sasrt-nx (2026-11-08, sasrt_gpu_convert_lead_wait): the list's buffer barriers so far (Deko3DCommandList::bufferWaits).
     uint64_t Deko3DBufferWaits(const RenderCommandList *commandList);
     // sasrt-nx (2026-11-08, Deko3DOptions::trackedImageInvalidate): the texture-cache drop epoch (plume_deko3d_commands.cpp).
@@ -1851,10 +1970,15 @@ namespace plume {
     // triangles the clipper passed on; how many such draws were counted so far, and how many of them had any.
     constexpr uint32_t Deko3DCheckedDraw = 0x50475233u;
     void Deko3DCheckedDraws(uint64_t &checked, uint64_t &wrong);
+    // banjo-nx (2026-12-30, banjo_gpu2_water_patches_verify; plume_deko3d_checked_ring.h): with that first instance and one of these for a
+    // base vertex the draw is drawn with 0 for both and counted in a ring of its own: one of what was left out, or the draw beside it.
+    constexpr int32_t Deko3DCheckedOwnLeftOut = 0x50475230, Deko3DCheckedOwnOther = 0x50475231;
+    void Deko3DCheckedOwnDraws(Deko3DCheckedCounts &counts);
     // pgr3-nx (2026-12-15, diagnostic, NOT pixel-identical): commands left out of the lists: bit 0 the renderer's constant
     // updates, 1 the texture handles, 2 the vertex and index buffer binds, 4 the draws; or made twice: bit 3 the shader binds, 5 the
     // constant updates, 6 the state groups.
     PLUME_DEKO3D_HIDDEN extern uint32_t g_deko3dAblate;
+    PLUME_DEKO3D_HIDDEN extern uint32_t g_deko3dTwins;  // banjo-nx (2026-12-30, plume_deko3d_twins.h): not 0: the binds take the twins
     PLUME_DEKO3D_HIDDEN extern uint64_t g_deko3dAblatePs;  // the pixel shaders' float constants: the only updates bit 0 leaves out (a vertex shader's hold addresses)
     // banjo-nx (2026-10-27, render thread night): whether bindTextures skips a draw whose pipeline, descriptors and
     // texture words are those of its last run (default true); and the 64-byte lines of the CPU copy of the shared
@@ -1939,6 +2063,14 @@ namespace plume {
     // Port 1148 (gracemeria-nx, 2026-12-26): the varying locations a shader reads, a bit each (Deko3DShaderUsage::inputMask, of its
     // text: every variant's are among them); 0 for null.
     uint32_t Deko3DShaderInputMask(const RenderShader *shader);
+    uint32_t Deko3DShaderOutputMask(const RenderShader *shader);  // banjo-nx (2026-12-30): likewise what it writes
+    // banjo-nx (2026-12-30): 'few', a geometry shader, writes and reads less than 'usual' and makes the same picture where it is used
+    // (render/pipeline.cpp says where): the vertex shaders in front of it write only what it reads (Deko3DOptions::geometryInputs),
+    // and with Deko3DOptions::keepUsual the usual ones are loaded beside them for the A/B's off half. Before any pipeline is made.
+    void Deko3DSetUsualShader(RenderShader *few, const RenderShader *usual);
+    // banjo-nx (2026-12-30, plume_deko3d_point_strip.h): a geometry shader that makes point sprites as shaders/host/point_sprite_gs.hlsl does. With
+    // Deko3DOptions::pointStrips a pipeline with it is made without it where the cache has its vertex shader's variant for that.
+    void Deko3DMarkPointSprite(RenderShader *geometry);
     // banjo-nx (2026-11-23): whether a pixel shader may read gl_FragCoord (Deko3DShaderUsage::readsFragCoord); true for null.
     bool Deko3DShaderReadsFragCoord(const RenderShader *shader);
     // banjo-nx (2026-10-21, asyncVariants): this thread does not draw (Renut's pipeline prebuild workers): the variants it
@@ -2167,6 +2299,10 @@ namespace plume {
         // shader reads of the ones it writes (none without a pixel shader; not with a geometry shader): banjo-nx's
         // tools/deko3d_glsl_opt.py, pass vsout, drops the other outputs and what computes them.
         bool vsOutputs = false;
+        // banjo-nx (2026-12-30, banjo_gpu1_point_vs): likewise in front of a geometry shader that has a usual one (Deko3DSetUsualShader): what
+        // that one reads. keepUsual: the usual ones are kept beside, for the in-run A/Bs 4321 and 4322.
+        bool geometryInputs = false, keepUsual = false;
+        bool pointStrips = false;  // banjo-nx (2026-12-30, banjo_gpu1_point_strip): Deko3DMarkPointSprite
         // uam's banjo-nx codegen passes (uam_api.h setBanjoFlags): 1 PRMT byte moves, 2 storage buffer offsets in the
         // load, 4 shift distribution, 8 + 16 the input interpolation cache where it pays.
         unsigned uamFlags = 447;
@@ -2211,6 +2347,8 @@ namespace plume {
         // only (a quarter of the last compile), not backgroundCompileShare's; and one the prebuild had queued last is moved
         // ahead once a draw needs it. false: the urgent ones always first, the draws' behind the rests, as before.
         bool drawCompilesTurn = false;
+        // Port 2237: the most of a core (percent) those may take; 80: the quarter's rest above.
+        int drawCompilesShare = 80;
         // banjo-nx (2026-10-23, the user's request): boost mode (CPU 1785 MHz, GPU 76.8 MHz) while a drawing thread
         // waits for a compile, normal again as soon as it is done. Background compiles never boost.
         bool compileWaitBoost = false;
@@ -2300,6 +2438,8 @@ namespace plume {
         // through another view. Ridge Racer 6, which reads no depth, paid 0.46 ms a frame on the console for the eager
         // form. Every read of a depth target goes through a barrier (Renut's other back ends need the layout).
         bool depthResolveLazy = false;
+        // Port 2353 (re_tasm2-nx, daitama, 2026-12-23): a decompression covers the image, not what the last draw's scissor left of it.
+        bool depthResolveWhole = true;
         // sasrt-nx (2026-11-08, sasrt_gpu_precise_depth_resolve): with depthResolve, a depth target is decompressed when
         // it leaves the bind point or is read only if its image was written since its last decompression
         // (Deko3DTexture::depthUnresolved), not every time it was bound. Draws that only test depth (the lighting
@@ -2314,6 +2454,9 @@ namespace plume {
         // its full barriers before and after the copy as pending ones (mergeBarriers): one with the pending barrier
         // before it, one with the next barrier after it (emitted before the next work or at the list's end).
         bool readbackMerge = false;
+        // Port 2319 (DI-nx, ramonDias07, 2026-12-30; renut_readback_copy_fence_flush): the full barrier behind such a copy waits for it and
+        // drops no L2 cache: executeCommandLists signals the submission's fence with the cache flush, and the CPU reads behind that.
+        bool readbackFenceFlush = false;
         // sasrt-nx (2026-11-08, sasrt_gpu_data_cache_invalidate): a buffer barrier invalidates the shaders' global-data
         // and constant caches only (Maxwell 3D method 0x369 InvalidateShaderCaches, bits 4 and 12), not their
         // instruction cache (DkInvalidateFlags_Shader sets bit 0 as well): Deko3DDataInvalidate in the pending flags.
@@ -2334,6 +2477,9 @@ namespace plume {
         // the stencil, a copy, or a read of a target whose stencil has a view; the depth goes alone. Also a single-sampled depth
         // target's clears then.
         bool sunkStencil = false;
+        // Port 2279 (renut_zcull_own_depth, A/B 2279), with zcull: the Zcull data dropped round draws whose pixel shader gives the depth.
+        // plume_deko3d_own_depth.h. Read at each such draw.
+        bool ownDepthZcull = false;
         // Port 1545 (renut_covered_clears, A/B 670), with sunkClears: also the clears of a single-sampled colour target that
         // Deko3DHoldColourClears named, and the draw that Deko3DNextDrawCovers announces drops them.
         bool coveredClears = false;
@@ -2386,6 +2532,12 @@ namespace plume {
         // instruction, so its code differs from the same program's without them (plume_deko3d_program_mark.h). Read as a
         // program is loaded.
         bool earlyProgramsMarked = true;
+        // Port 2430 (renut_deko3d_code_gap): a program loaded behind code the GPU may have run lies past what the GPU has read ahead
+        // of it (plume_deko3d_code_gap.h). Read as a program is loaded.
+        bool codeGap = true;
+        // Port 2449 (renut_deko3d_retire_by_list): the memory of what is destroyed while command lists are open waits for the last of them
+        // (plume_deko3d_retire_rule.h). Read as a list begins.
+        bool retireByList = true;
         // sasrt-nx (2026-11-08, sasrt_gpu_texture_drop_tracked; the third GPU round): a texture moved into a read layout
         // drops the texture cache only when it was bound for sampling since the last drop that waited for the GPU
         // (Deko3DTexture::sampledEpoch): the cache holds no line of an image no draw sampled since.
@@ -2465,6 +2617,12 @@ namespace plume {
         // Port 1669 (host code round 2, 2026-12-27; renut_stage_empty_lines): with cachedCommands and ownWords, constants of 128 bytes and more: the
         // cache lines they fill whole are not read from memory first (dc zva). Taken at a list's begin. The same words.
         bool emptyLines = true;
+        // Port 2471 (saintsrow-nx, 2026-12-20; renut_stage_texel_memo): a list keeps the texel step sizes it worked out last
+        // (plume_deko3d_texel_step.h). The same sizes.
+        bool texelStepMemo = true;
+        // banjo-nx (2026-12-30, g7; banjo_gpu7_plain_draws, A/B 4450; words::PlainDraws): an indexed draw of one instance written as the registers it
+        // sets instead of deko3d's program for it. Needs ownWords and shaders that do not read gl_BaseVertex. Taken at a list's begin.
+        bool plainDraws = false;
         // Port 2173 (renut_pre_pass; plume_deko3d_pre_pass.inl): the few opaque draws of a view that hide much are drawn into its depth first, in
         // front of it. Needs ownWords and stateWords. prePass: from the first list on (the constants pushed are kept from there), prePassOn: now;
         // prePassCheck: what they hide is counted and compared; prePassLeast: the samples a draw has to hide for each of its indices.

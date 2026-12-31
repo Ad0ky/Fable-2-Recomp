@@ -11,6 +11,17 @@
 
 #include "../../../../../thirdparty/reblue-XenosRecomp/XenosRecomp/renut_interpolators.h"  // port 576: RENUT_INTERPOLATOR_TANGENT1
 
+#if defined(RENUT_GS_FEW)  // banjo_gpu1_point_gs (below): what it takes is what plume_deko3d lets the vertex shader write (geometryInputs)
+struct Vertex
+{
+    float4 position : SV_Position;
+    [[vk::location(0)]] float4 texcoord0 : TEXCOORD0;
+    [[vk::location(1)]] float4 texcoord1 : TEXCOORD1;
+    [[vk::location(16)]] float4 color0 : COLOR0;
+    [[vk::location(RENUT_LOCATION_POINTCOORD + 1)]] float pointSize : POINTSIZE;
+    float clipDistance : SV_ClipDistance0;
+};
+#else
 struct Vertex
 {
     float4 position : SV_Position;
@@ -35,6 +46,7 @@ struct Vertex
     // renut-ultimate (the user clip plane, every vertex shader writes it): passed through, so the GPU clips the sprite with it.
     float clipDistance : SV_ClipDistance0;
 };
+#endif
 
 // ilomilo-nx (2026-11-25, ilomilo_renut_gs_no_clip): point_sprite_noclip_gs.hlsl defines RENUT_GS_NO_CLIP and includes
 // this file: the same sprites with no clip distance written, for the draws whose vertex shader writes none (see
@@ -44,7 +56,38 @@ struct Vertex
 // sprites with only the position, the fog and the point coordinate written, at the locations the pixel shader has them, for the
 // draws whose pixel shader reads no other interpolator (render/pipeline.cpp). The usual one writes 25 more registers a
 // corner, which the GPU stores and carries to the rasteriser for nobody. deko3d alone picks them (it knows what a shader reads).
-#if defined(RENUT_GS_LEAN)
+//
+// banjo-nx (2026-12-30, banjo_gpu1_point_gs): point_sprite_few{,_noclip}_gs.hlsl define RENUT_GS_FEW: TEXCOORD0, TEXCOORD1, COLOR0 and
+// the point coordinate, which is all that Nuts & Bolts' particles read (every point pipeline of its list). 36,700 points a frame,
+// 27,900 of them dead ones of the 5,000-slot rings the game draws whole, took 4.1 ms, about 90 ns each whatever their vertex shader:
+// the room for four corners of 27 registers is set aside for a dead point too.
+#if defined(RENUT_GS_FEW)
+struct OutVertex
+{
+    float4 position : SV_Position;
+    [[vk::location(0)]] float4 texcoord0 : TEXCOORD0;
+    [[vk::location(1)]] float4 texcoord1 : TEXCOORD1;
+    [[vk::location(16)]] float4 color0 : COLOR0;
+    [[vk::location(RENUT_LOCATION_POINTCOORD)]] float2 pointCoord : POINTCOORD;
+#if !defined(RENUT_GS_NO_CLIP)
+    float clipDistance : SV_ClipDistance0;
+#endif
+};
+
+OutVertex Out(Vertex v)
+{
+    OutVertex o;
+    o.position = v.position;
+    o.texcoord0 = v.texcoord0;
+    o.texcoord1 = v.texcoord1;
+    o.color0 = v.color0;
+    o.pointCoord = 0.0;  // (main sets it)
+#if !defined(RENUT_GS_NO_CLIP)
+    o.clipDistance = v.clipDistance;
+#endif
+    return o;
+}
+#elif defined(RENUT_GS_LEAN)
 struct OutVertex
 {
     float4 position : SV_Position;

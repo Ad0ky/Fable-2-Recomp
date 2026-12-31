@@ -19,6 +19,7 @@ class SwapTargetRule {
 public:
   static constexpr uint32_t kFrames = 8;    // the same place for as many presents
   static constexpr uint32_t kDraws = 64;    // a longer pass gains from the compression that a swap image does not have
+  static constexpr uint32_t kUiDraws = 160;  // the HUD behind the UI scale's pass: small quads (banjo_gpu4_ui_into_swap; some 50 to 70)
   static constexpr uint32_t kRest = 120, kRestMost = 7680;
   static constexpr uint32_t kGood = 600;
 
@@ -27,6 +28,7 @@ public:
     const void *target = nullptr;  // null: not taken whole from a target this frame
     uint32_t image = 0;
     uint64_t writes = 0;
+    uint32_t most = kDraws;  // more writes than these: not to be drawn there
   };
 
   // Whether image number 'image' of 'target', about to be cleared whole, is expected to be the presented one.
@@ -47,7 +49,7 @@ public:
       if (++good_ >= kGood)
         next_rest_ = kRest;
     }
-    if (!plain || !from.target || from.writes > kDraws) {
+    if (!plain || !from.target || from.writes > from.most) {
       same_ = 0;
       place_ = {};
       return;

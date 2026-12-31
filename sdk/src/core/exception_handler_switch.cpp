@@ -86,8 +86,10 @@
 #include "resume_ctx.h"
 #include "rex_decode.h"
 #include "crash_format.h"             // port 2073
+#include "crash_turn.h"               // port 2311
 #include "commit_first_touch_rule.h"  // port 960
 #include "transient_fault_rule.h"     // port 1260
+#include "split_access_rule.h"        // port 2230
 
 /* Provided by seh_switch.cpp. Returns true if it redirected execution. */
 extern "C" bool RexSwitchSehHandleFault(ThreadExceptionDump* ctx);
@@ -167,6 +169,7 @@ uint32_t __nx_exception_ignoredebug = 1;
 // memory_switch.cpp sets it from switch_transient_fault_retry.
 uint32_t g_rex_transient_fault_retry = 1;
 uint32_t g_rex_transient_fault_repair = 0;  // port 1292
+uint32_t g_rex_serve_split_reads = 1;       // port 2230 (switch_serve_split_reads, memory_switch.cpp)
 struct RexReadCensusSlot {
   uint64_t key;
   uint32_t count;
@@ -767,15 +770,25 @@ extern "C" uint64_t RexTransientRepairs(void) { return g_transient_repairs.load(
 // blur-nx (2026-11-18): sdk/src/ui/switch_crash_hooks.c's (weak: an executable without the crash hooks has none).
 extern "C" __attribute__((weak)) const char* RexSwitchStderrRecent(size_t* len);
 
+// Port 2594: whether the memory can be read, for who says what an object holds before a stop (function_dispatcher.cpp).
+extern "C" bool RexCrashReadable(const void* address, size_t bytes) {
+  MemoryInfo mi;
+  return QueryReadable(reinterpret_cast<uint64_t>(address), bytes, &mi);
+}
+extern "C" char *fake_heap_start, *fake_heap_end;  // libnx: the malloc heap's bounds
+
 extern "C" const char* RexAppBuildStamp(void);  // port 193: switch_crash_hooks.c (weak), app/src/build_stamp.cpp
 extern "C" int RexCrashCurrentGuestBacktrace(uint32_t* out_addrs, int max_frames);
 
 extern "C" void RexSwitchCrashLog(const char* reason, const ThreadExceptionDump* ctx,
                                   uint64_t stack, uint64_t pc) {
-  // A second fault while the first is being written (on this thread or another)
-  // does not write: the first one is what explains what happened.
-  static std::atomic_flag busy = ATOMIC_FLAG_INIT;
-  if (busy.test_and_set()) {
+  // A fault inside the report (on the thread that writes it) does not write: the first one is what explains what happened.
+  // Port 2311 (LP2-nx, ramonDias07, 2026-12-30): another thread's fault waits for the report before it writes its own. It
+  // returned at once, and its caller ended the process under the first report: a file of 0 bytes, or cut short.
+  u64 tid = 0;
+  svcGetThreadId(&tid, CUR_THREAD_HANDLE);
+  static rex::crash::ReportTurn turn;
+  if (!turn.Take(tid, [] { svcSleepThread(10'000'000); })) {
     return;
   }
   static CrashBuf b;
@@ -788,8 +801,6 @@ extern "C" void RexSwitchCrashLog(const char* reason, const ThreadExceptionDump*
     text_lo = mi.addr;
     text_hi = mi.addr + mi.size;
   }
-  u64 tid = 0;
-  svcGetThreadId(&tid, CUR_THREAD_HANDLE);
 
   Append(b, "==== %s ====\n", reason ? reason : "?");
   Append(b, "%s\n", RexAppBuildStamp());  // port 193 (TFU-nx's): ties the report to its NRO and ELF
@@ -901,7 +912,13 @@ extern "C" void RexSwitchCrashLog(const char* reason, const ThreadExceptionDump*
     WriteCrashFile(tail, tail_len);
     WriteCrashFile("\n", 1);
   }
-  busy.clear();
+  // Port 2594 (MPayne3-nx): what the heap has never taken: a stop for want of memory shows here. Last: sbrk has a lock.
+  if (const char* const top = static_cast<const char*>(sbrk(0)); fake_heap_end && top >= fake_heap_start && top <= fake_heap_end) {
+    b.len = saved = 0;
+    Append(b, "memory: heap %u MB, %u MB of it never used\n\n", unsigned((fake_heap_end - fake_heap_start) >> 20), unsigned((fake_heap_end - top) >> 20));
+    Save();
+  }
+  turn.Give();
 }
 
 // The table of the loads made through a guess (SkipSpeculativeLoad below); the linker gives a section of this name its ends.
@@ -937,12 +954,6 @@ bool InGuestWindow(uint64_t addr) {
   return addr >= b && addr < b + RexGmSize();
 }
 
-/*
- * Emulates the access of the instruction at PC by reading or writing through the shadow, and
- * advances the PC. Returns false if it could not: unrecognized instruction, no backing, or an
- * access that crosses into another backing chunk (the shadow is not contiguous across chunks, so it
- * cannot be emulated in one go).
- */
 /*
  * Every emulated read is a round trip through a user exception, and each one risks the NEON state
  * of the faulting thread (see g_rex_exc_neon_fix): measured with RexSwitchNeonProbe, 3.6 % of the
@@ -989,6 +1000,11 @@ void NoteWatchedRead(uint64_t far) {
   }
 }
 
+/*
+ * Emulates the access of the instruction at PC by reading or writing through the shadow, and
+ * advances the PC. Returns false if it could not: unrecognized instruction, or no backing. The shadow is not
+ * contiguous across backing chunks: an access over the edge of two is put together from its two parts (port 2230).
+ */
 bool EmulateViaShadow(ThreadExceptionDump* ctx) {
   const uint32_t insn = *reinterpret_cast<const uint32_t*>(ctx->pc.x);
   RexAccess acc;
@@ -998,11 +1014,46 @@ bool EmulateViaShadow(ThreadExceptionDump* ctx) {
   const size_t total = static_cast<size_t>(acc.bytes) * (acc.rt2 != 0xFF ? 2 : 1);
   void* ini = RexGmShadowFor(acc.address);
   void* end = RexGmShadowFor(acc.address + total - 1);
-  if (!ini || !end || static_cast<uint8_t*>(end) != static_cast<uint8_t*>(ini) + total - 1) {
+  if (!ini || !end) {
     return false;
+  }
+  if (static_cast<uint8_t*>(end) != static_cast<uint8_t*>(ini) + total - 1) {
+    // Port 2230 (fh2-recompiled-nx, santiagax99, 2026-12-30: an LDP of two guest words over two chunks; here stores and
+    // whole vectors too, a page's edge instead of a byte at a time): split_access_rule.h.
+    switch_fault::SplitAccess split;
+    if (!g_rex_serve_split_reads || !switch_fault::SplitAt(acc.address, total, RexGmShadowFor, &split)) {
+      return false;
+    }
+    uint8_t bytes[switch_fault::kSplitMaxBytes];
+    if (acc.kind == REX_ACC_LOAD) {
+      split.Gather(bytes);
+      RexEmulateAccess(ctx, &acc, bytes);
+    } else {
+      RexEmulateAccess(ctx, &acc, bytes);
+      split.Scatter(bytes);
+    }
+    ctx->pc.x += 4;
+    return true;
   }
   RexEmulateAccess(ctx, &acc, ini);
   ctx->pc.x += 4;
+  return true;
+}
+
+/*
+ * Port 2230: a read of a watched page (REX_GM_READ) that EmulateViaShadow could not serve: an instruction the decoder does
+ * not know (an atomic's LDXR / LDAR, LD1), or a part without backing. The SDK's handler sees a readable page, takes it for a
+ * watch another thread just removed and asks for a retry, and the same read faulted for ever: a thread stuck at 100 % of
+ * a core, or a hang. The page's watch ends instead, exactly that page, as after a served read: then the page is mapped and the
+ * instruction itself runs. Returns whether a watch was removed. When there was none (the guest itself made the page
+ * read-only) nothing can serve the read, and the caller ends the retries (UnservedReads) with the crash report.
+ */
+bool EndWatchForRead(uint64_t far) {
+  const auto hook = g_rex_hot_read_hook;
+  if (!g_rex_serve_split_reads || !hook || !hook(far)) {
+    return false;
+  }
+  __atomic_fetch_add(&g_rex_hot_read_unwatches, 1, __ATOMIC_RELAXED);
   return true;
 }
 
@@ -1152,6 +1203,7 @@ bool SkipSpeculativeLoad(ThreadExceptionDump* ctx) {
     RexResumeFromException(ctx);
   }
 
+  bool unserved_read = false;  // port 2230: a read of a readable page that neither the shadow nor the watch's end served
   if (data_abort && in_window) {
     size_t long_value = 0x1000;
     RexGmAccess access = REX_GM_NONE;
@@ -1176,6 +1228,15 @@ bool SkipSpeculativeLoad(ThreadExceptionDump* ctx) {
         NoteWatchedRead(far);
       }
       RexResumeFromException(ctx);
+    }
+    // Port 2230: (1) could not serve it.
+    if (!is_write && has_permission && access == REX_GM_READ) {
+      if (EndWatchForRead(far)) {
+        RexSwitchPerfCount(2);
+        RexResumeFromException(ctx);
+      }
+      static switch_fault::UnservedReads unserved;  // (one thread of the process at a time is in a user exception)
+      unserved_read = g_rex_serve_split_reads && unserved.Stuck(pc, far);
     }
 
     /* (2) Committed, but not yet mapped in this view. */
@@ -1208,7 +1269,8 @@ bool SkipSpeculativeLoad(ThreadExceptionDump* ctx) {
       constexpr size_t kChunk = 0x400000;  // 4 MB: fewer chunks and fewer mappings
       size_t offset = 0;
       if (RexGmWindowToOffset(far, &offset) && offset >= kPhysicalIni && offset < kPhysicalEnd) {
-        if (RexGmCommit(offset & ~(kChunk - 1), kChunk, REX_GM_WRITE)) {
+        // Port 2431: with no 4 MB to be had, the 64 KB around the access will do (switch_gm_commit_fallback).
+        if (RexGmCommitTouched(offset & ~(kChunk - 1), kChunk, offset)) {
           const RexGmFault answer = RexGmFaultInResult(far, &map_failure);
           if (answer == REX_GM_FAULT_RETRY) {
             RexSwitchPerfCount(17);
@@ -1276,7 +1338,9 @@ bool SkipSpeculativeLoad(ThreadExceptionDump* ctx) {
         const bool ok = RexGmQueryProtect(reinterpret_cast<uint8_t*>(far), &len, &a);
         // A read can be retried on REX_GM_READ: it will fault again, but it will land
         // in step 1 and be emulated. A write needs WRITE.
-        const bool retryable = ok && (is_write ? a == REX_GM_WRITE : a != REX_GM_NONE);
+        // (Port 2230: not when that is where it comes from, unserved: it would come back here for ever.)
+        const bool retryable =
+            ok && (is_write || unserved_read ? a == REX_GM_WRITE : a != REX_GM_NONE);
         if (!retryable) {
           if (EmulateViaShadow(ctx)) {
             RexSwitchPerfCount(3);
@@ -1344,7 +1408,7 @@ extern "C" void RexSpecLoadReport(FILE* f) {
 // the crash report says where. The only place the handler's way out is taken on purpose.
 // Port 1155 (kanelynch-nx, spongebob-nx, burnout-nx, 2026-12-26): not tried, and 0xFFFFFFFE, where it could only do harm:
 // in a program without another such load (its one entry is this function's own; a game with no prefetch rules, which every
-// new port is), and without a loader's process handle (an emulator: Ryujinx gives the program no exception and ended it
+// new port is), and where the views are filled at once (port 2510; it was: without a loader's process handle; an emulator: Ryujinx gives the program no exception and ended it
 // here, 25 s into a run).
 // Port 1485 (host code round, 2026-12-27): "another such load" is one of the game's code. The run-ahead helper's look, which is in
 // every program, counted as one, so the test was made in games without a rule too. count_own (renut_prefetch_selftest_rules_only
@@ -1352,7 +1416,7 @@ extern "C" void RexSpecLoadReport(FILE* f) {
 extern "C" uint32_t RexSpecLoadSelfTest(uint32_t count_own) {
   if (!RexGmBase()) return 0xFFFFFFFFu;
   const ptrdiff_t own = count_own ? 1 : __stop_rex_spec_load_own - __start_rex_spec_load_own;
-  if (__stop_rex_spec_load - __start_rex_spec_load <= own || envGetOwnProcessHandle() == INVALID_HANDLE) return 0xFFFFFFFEu;
+  if (__stop_rex_spec_load - __start_rex_spec_load <= own || RexGmEagerViews()) return 0xFFFFFFFEu;
   uint32_t v = 0xFFFFFFFFu;
   __asm__ __volatile__(
       "1:\tldr %w0, [%1]\n\t.pushsection rex_spec_load, \"a\", %%progbits\n\t.balign 4\n\t.word 1b - .\n\t.popsection\n\t"

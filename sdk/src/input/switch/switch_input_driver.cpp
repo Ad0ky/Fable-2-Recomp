@@ -317,6 +317,7 @@ REXCVAR_DEFINE_STRING(input_play, "", "Input",
 void (*rex_switch_capture_combo)() = nullptr;
 
 REXCVAR_DECLARE(bool, input_rumble_shaped);  // input_system.cpp (port 543)
+REXCVAR_DECLARE(bool, input_single_player);  // input_system.cpp (port 552)
 REXCVAR_DECLARE(int32_t, input_rumble_intensity);  // input_system.cpp (ports 1022 and 1570)
 REXCVAR_DECLARE(bool, input_keystroke_repeat_held);  // input_system.cpp (port 1020)
 
@@ -2131,6 +2132,9 @@ void SwitchInputDriver::OnDevicesAssigned(const std::vector<DeviceInfo>& devices
     const DeviceInfo* assigned = nullptr;
     for (const DeviceInfo& device : devices)
       if (device.id == slot->id) ordinal = device.ordinal, assigned = &device;
+    // Port 2359 (re_tasm2-nx, daitama, 2026-12-22): with input_single_player every controller is player 1, and its buttons are
+    // player 1's map (input_p1_*), not the map of the player its number on the Switch would be.
+    if (REXCVAR_GET(input_single_player)) ordinal = 0;
     slot->ordinal = ordinal;
     // banjo-nx (2026-10-21): which controller is which player, in the log (two-player checks).
     if (assigned) {

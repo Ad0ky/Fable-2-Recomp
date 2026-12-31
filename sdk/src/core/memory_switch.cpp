@@ -48,6 +48,7 @@
 // kameo-nx (2026-11-05): defined at the end of this file.
 bool RexWindowBlocksOn();
 bool RexWindowAvoidTlsOn();  // port 1300
+bool RexSelfHandleOn();      // port 2510
 // renut-ultimate port 892: defined at the end of this file.
 bool RexPhysicalViewWrapOn();
 // Ports 990 and 991: defined at the end of this file.
@@ -59,6 +60,7 @@ extern "C" uint64_t RexTransientFaults(uint64_t* tries, uint32_t* longest, uint6
 extern "C" uint64_t RexTransientRepairs(void);  // port 1292
 #include <rex/memory/physical_view_wrap.h>
 #include <rex/memory/utils.h>
+#include <rex/system.h>  // port 2595
 #include <rex/system/xmemory.h>  // port 1487: FixedHostPageSize
 
 #include "guest_memory_switch.h"
@@ -177,11 +179,14 @@ void* AllocFixed(void* base_address, size_t length, AllocationType allocation_ty
     // once more per 360 view. The limit figures come from the profiler
     // (switch_perf.cpp); switch.h cannot be included here without clashing with
     // the SDK types.
+    uint64_t smaller = 0, waited = 0, failed = 0;  // port 2431
+    RexGmCommitFallbacks(&smaller, &waited, &failed);
     REXLOG_ERROR("AllocFixed: could not commit 0x{:X} bytes at 0x{:016X}. Failure 0x{:08X}; "
-                 "backing {} MB in {} chunks, mapped {} MB counting mirrors.",
+                 "backing {} MB in {} chunks, mapped {} MB counting mirrors; {} smaller pieces taken so far, {} commits "
+                 "had by waiting, {} waited in vain.",
                  length, reinterpret_cast<uintptr_t>(base_address), RexGmLastResult(),
                  RexGmCommittedBytes() >> 20, RexGmChunkCount(),
-                 RexGmMappedBytes() >> 20);
+                 RexGmMappedBytes() >> 20, smaller, waited, failed);
     return nullptr;
   }
 
@@ -339,12 +344,17 @@ bool QueryProtect(void* base_address, size_t& length, PageAccess& access_out) {
   if (!RexGmBase()) {
     RexGmSetWindowBlocks(RexWindowBlocksOn());
     RexGmSetAvoidTls(RexWindowAvoidTlsOn());  // port 1300
+    RexGmSetSelfHandle(RexSelfHandleOn());    // port 2510
     RexApplyFaultKeys();  // ports 990 and 991
   }
   if (!RexGmBase() && !RexGmInit(AlignUp(length))) {
     REXLOG_ERROR("Could not reserve the guest window of 0x{:X} bytes. "
                  "Title takeover is required: in applet mode there is no room.",
                  length);
+    // Port 2595 (PES18-NX, JohnJames29, 2026-12-30): on the screen too: with the logs off the game went back to the menu without a word.
+    ShowSimpleMessageBox(SimpleMessageBoxType::Error,
+                         "The console gave the game too little memory to start. Start it from its own icon or hold R while a game starts, not from "
+                         "the album. If it has an icon of its own, make that again for a 64-bit program with a 39-bit address space.");
     return kFileMappingHandleInvalid;
   }
   REXLOG_INFO("[window blocks] guest window at 0x{:X}, {} a 2 MB boundary (banjo_window_blocks)",
@@ -357,6 +367,13 @@ bool QueryProtect(void* base_address, size_t& length, PageAccess& access_out) {
     REXLOG_INFO("[window tls] window 0x{:X}-0x{:X}, main thread's local page 0x{:X}; kept out of 0x{:X}-0x{:X}: {} "
                 "(switch_window_avoid_tls)", begin, end, tls, lo, hi,
                 state == 1 ? "yes" : state == 2 ? "NO, no room outside it" : "not tried");
+  }
+  if (const uint32_t asked = RexGmPseudoHandleResult(); asked != 0xFFFFFFFFu) {  // port 2510: without a loader only
+    const uint32_t made = RexGmSelfHandleResult();
+    REXLOG_INFO("[gm] no loader's process handle; the kernel's answer to the pseudo-handle 0x{:X}, a handle of our own: {}; the "
+                "views are filled {} (switch_self_handle)", asked,
+                made == 0xFFFFFFFFu ? "not needed" : made == 0 ? "made" : fmt::format("FAILED, 0x{:X}", made),
+                RexGmEagerViews() ? "at once (an emulator)" : "at their first access");
   }
   REXLOG_INFO("{}", RexCodeBlocksStatus());
   return kSwitchMapping;
@@ -444,6 +461,14 @@ REXCVAR_DEFINE_BOOL(switch_window_avoid_tls, true, "Memory",
                     "(PES18-NX: some starts froze the console). false: anywhere, as before")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 bool RexWindowAvoidTlsOn() { return REXCVAR_GET(switch_window_avoid_tls); }
+// Port 2510 (Transformers2ROTF-NX, mzy1996, 2026-12-30): switch_forwarder_rule.h, guest_memory_switch.cpp ChooseHandle.
+REXCVAR_DEFINE_BOOL(switch_self_handle, true, "Memory",
+                    "Started without a homebrew loader (the port as an installed title of its own, or in an emulator), the game asks the "
+                    "kernel whether it maps memory without a real handle of the process, and makes itself one where it does not. A "
+                    "console does not: an installed title had no guest memory without it. With a loader nothing changes. false: "
+                    "never asked, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+bool RexSelfHandleOn() { return REXCVAR_GET(switch_self_handle); }
 
 // renut-ultimate port 892 (ncaa14-nx cce4e0bf): read at the guest window's mapping, like banjo_window_blocks.
 REXCVAR_DEFINE_BOOL(memory_physical_view_wrap, true, "Memory",
@@ -467,6 +492,13 @@ REXCVAR_DEFINE_INT32(switch_gm_test_holes, 0, "Memory",
 REXCVAR_DEFINE_BOOL(switch_gm_protect_runs, true, "Memory",
                     "Pages of guest memory side by side that get the same permission (a watch set or taken away) get it in one "
                     "kernel call, and one by one only where the kernel refuses that. false: always one by one, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// Port 2431 (fc4-nx, Steammaker212, 2026-12-30; commit_fallback.h, guest_memory_switch.cpp).
+REXCVAR_DEFINE_BOOL(switch_gm_commit_fallback, true, "Memory",
+                    "The game's memory is taken from the heap in whole 2 MB; when the heap has none free in one piece, smaller pieces do, "
+                    "at last the pages asked for alone, and with nothing at all it is asked again for up to 3 s while the renderer gives "
+                    "its reserves back. fc4-nx: a level's load stood still for good after some thirty such refusals with 170 MB free. "
+                    "Nothing changes while there is memory. false: refused at once, as before")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 // Port 993 (Transformers3DOTM-NX, 2026-12-26; guest_memory_switch.cpp).
 REXCVAR_DEFINE_INT32(switch_lazy_commit_min_mb, 0, "Memory",
@@ -496,6 +528,11 @@ REXCVAR_DEFINE_BOOL(switch_transient_fault_repair, false, "Kernel",
                     "permission afresh, which makes the kernel write its entry again. For a crash seen twice in 243 starts and runs "
                     "(in malloc). Not proven on a console yet, so off")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// Port 2230 (fh2-recompiled-nx, santiagax99, 2026-12-30; exception_handler_switch.cpp, split_access_rule.h).
+REXCVAR_DEFINE_BOOL(switch_serve_split_reads, true, "Kernel",
+                    "A read of memory the GPU watches that lies over the edge of two blocks of memory, or that the fault handler cannot "
+                    "decode (atomics), is served instead of faulting for ever, which froze the thread. false: as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 // Port 1261 (MPayne3-nx, maafeu, 2026-12-26; rex/ui/thread_blocks_rule.h, ui/switch_perf.cpp).
 REXCVAR_DEFINE_BOOL(switch_thread_blocks_wait, true, "Kernel",
                     "A new thread the kernel cannot make because it is out of memory blocks (0xCE01) waits for them, 5 s at most, "
@@ -504,11 +541,13 @@ REXCVAR_DEFINE_BOOL(switch_thread_blocks_wait, true, "Kernel",
 extern "C" __attribute__((weak)) uint32_t g_rex_thread_blocks_wait;  // weak: a program without switch_perf.cpp has none
 extern "C" uint32_t g_rex_transient_fault_retry;
 extern "C" uint32_t g_rex_transient_fault_repair;
+extern "C" uint32_t g_rex_serve_split_reads;
 extern "C" uint32_t RexTransientFaultInit(void);
 [[gnu::cold]] void RexApplyFaultKeys() {
   const bool heal = REXCVAR_GET(switch_gm_heal_holes);
   RexGmSetHealHoles(heal, heal ? uint32_t(REXCVAR_GET(switch_gm_test_holes)) : 0u);
   RexGmSetProtectRuns(REXCVAR_GET(switch_gm_protect_runs));
+  RexGmSetCommitFallback(REXCVAR_GET(switch_gm_commit_fallback));  // port 2431
   // Port 993: never below 32 MB (stacks, streamed files and the like would only pay for the faults).
   const int32_t lazy_mb = REXCVAR_GET(switch_lazy_commit_min_mb);
   RexGmSetLazyCommit(lazy_mb > 0 ? size_t(std::max(lazy_mb, 32)) << 20 : 0);
@@ -516,6 +555,7 @@ extern "C" uint32_t RexTransientFaultInit(void);
   if (&g_rex_thread_blocks_wait) g_rex_thread_blocks_wait = REXCVAR_GET(switch_thread_blocks_wait) ? 1u : 0u;
   g_rex_transient_fault_retry = REXCVAR_GET(switch_transient_fault_retry) ? 1u : 0u;
   g_rex_transient_fault_repair = REXCVAR_GET(switch_transient_fault_repair) ? 1u : 0u;
+  g_rex_serve_split_reads = REXCVAR_GET(switch_serve_split_reads) ? 1u : 0u;
   if (g_rex_transient_fault_retry) {
     if (const uint32_t rc = RexTransientFaultInit()) {
       REXLOG_WARN("[faults] no page to drop the cores' translations with (0x{:X}): a lasting fault on mapped host memory "

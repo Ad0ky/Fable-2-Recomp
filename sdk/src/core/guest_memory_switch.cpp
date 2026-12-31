@@ -3,9 +3,11 @@
 #if defined(__SWITCH__)
 
 #include "guest_memory_switch.h"
+#include "commit_fallback.h"  // port 2431
 #include "lazy_ranges.h"  // port 993
 #include "page_runs.h"    // port 1488
 #include "window_tls_rule.h"  // port 1300
+#include <rex/switch_forwarder_rule.h>  // port 2510
 
 #include <malloc.h>
 #include <stdio.h>
@@ -203,10 +205,15 @@ State& S() { return g_state.s; }
  * handle to this process comes from copying the pseudo-handle over IPC to ourselves: the kernel turns a copied
  * pseudo-handle into a real one. Done once, from RexGmInit, before virtmemLock (threadCreate takes it too).
  *
- * REX_GM_SELF_HANDLE (0 by default: the build option for an emulator that needs it; Ryujinx runs with the pseudo-handle
- * as before). Only without a loader (envGetOwnProcessHandle() is INVALID_HANDLE); any failure keeps the pseudo-handle.
- * The helper thread waits at most kSelfHandleWaitNs and the client session is closed before it is waited for, so a
+ * Only without a loader (envGetOwnProcessHandle() is INVALID_HANDLE); any failure keeps the pseudo-handle. The helper thread waits at most kSelfHandleWaitNs and the client session is closed before it is waited for, so a
  * kernel that does not support the IPC can neither hang the start nor leak a thread.
+ *
+ * Port 2510 (Transformers2ROTF-NX, mzy1996, 2026-12-30): the port as an installed title (its main is the title's NSO, no
+ * loader) had no guest memory at all: a console refuses the pseudo-handle as Eden does. The kernel is asked once
+ * (ProbePseudoHandle) and a real handle made where it refuses (switch_self_handle, on); Ryujinx takes the pseudo-handle
+ * and runs as before. REX_GM_SELF_HANDLE=1: made without asking, as port 832's build option did. An installed title with
+ * its handle gets the lazy views too: the console gives it its data aborts, and all of the 360's views mapped at once is what
+ * the process limit on mappable memory does not allow (see RexGmCommit).
  */
 #ifndef REX_GM_SELF_HANDLE
 #define REX_GM_SELF_HANDLE 0
@@ -214,7 +221,10 @@ State& S() { return g_state.s; }
 Handle g_self_handle = INVALID_HANDLE;
 uint32_t g_self_handle_rc = 0xFFFFFFFFu;  /* not tried */
 
-#if REX_GM_SELF_HANDLE
+bool g_self_handle_on = true;             /* port 2510: switch_self_handle */
+uint32_t g_pseudo_handle_rc = 0xFFFFFFFFu; /* port 2510: the kernel's answer to a map with the pseudo-handle; not asked */
+bool g_faults_without_loader = false;      /* port 2510: an installed title with its own handle */
+
 constexpr u64 kSelfHandleWaitNs = 2000000000ull;
 
 struct SelfHandleServer {
@@ -262,9 +272,32 @@ void InitSelfHandle() {
     if (R_SUCCEEDED(rc)) g_self_handle = ctx.got;
     g_self_handle_rc = R_SUCCEEDED(rc) ? 0 : rc;
 }
-#else
-void InitSelfHandle() {}
-#endif
+
+/*
+ * Port 2510: does this kernel take the pseudo-handle for svcMapProcessMemory? Asked with a map that can never be made: from an
+ * address no program can have (over every address space: 39 bits here). The handle is looked at before the address, so the real
+ * kernel says 0xE401, and one that takes the handle refuses the address before it looks at any memory. Nothing is mapped either way
+ * (undone if it were). NOT from a page of ours where nothing is mapped, as it was first: Ryujinx's range check never looks at a range that
+ * lies in one block, takes the page for a mapped one and ends the program (F109, 31 December: every game, at its start).
+ */
+constexpr u64 kNoProgramHasThis = 1ull << 48;
+void ProbePseudoHandle(uint8_t* window) {
+    if (g_pseudo_handle_rc != 0xFFFFFFFFu || envGetOwnProcessHandle() != INVALID_HANDLE) return;
+    g_pseudo_handle_rc = svcMapProcessMemory(window, CUR_PROCESS_HANDLE, kNoProgramHasThis, kPageSize);
+    if (R_SUCCEEDED(g_pseudo_handle_rc)) svcUnmapProcessMemory(window, CUR_PROCESS_HANDLE, kNoProgramHasThis, kPageSize);
+}
+
+/* Port 2510: from RexGmInit, with the window reserved and virtmemLock free (threadCreate takes it). */
+void ChooseHandle(uint8_t* window) {
+    const bool loader = envGetOwnProcessHandle() != INVALID_HANDLE;
+    if (g_self_handle_on) ProbePseudoHandle(window);
+    const bool refused = rex::switchrt::NeedsSelfHandle(loader, g_pseudo_handle_rc);
+    if (REX_GM_SELF_HANDLE || refused) InitSelfHandle();
+    u64 program = 0;
+    svcGetInfo(&program, InfoType_ProgramId, CUR_PROCESS_HANDLE, 0);
+    g_faults_without_loader = !loader && rex::switchrt::FaultsReachTheProgram(
+        loader, rex::switchrt::IsInstalledTitle(envIsNso(), program), refused, g_self_handle != INVALID_HANDLE);
+}
 
 Handle Proc() {
   const Handle h = envGetOwnProcessHandle();
@@ -276,9 +309,9 @@ Handle Proc() {
  * banjo-nx (2026-10-17): without a loader (the same test) the views are mapped when a chunk is committed, not on the
  * first access: an emulator (Ryujinx) does not deliver data aborts to the homebrew's exception handler, so the fault
  * that RexGmFaultIn answers on a console ends the process there. A console always has the loader's handle and keeps
- * the lazy views (the process limit on mappable memory, see RexGmCommit).
+ * the lazy views (the process limit on mappable memory, see RexGmCommit). Port 2510: an installed title has none, and keeps them too.
  */
-bool EagerViews() { return envGetOwnProcessHandle() == INVALID_HANDLE; }
+bool EagerViews() { return envGetOwnProcessHandle() == INVALID_HANDLE && !g_faults_without_loader; }
 
 bool Intersect(size_t a, size_t al, size_t b, size_t bl, size_t* lo, size_t* hi) {
     const size_t l = a > b ? a : b;
@@ -328,7 +361,13 @@ size_t g_lazy_commit_min = 0;
 constexpr size_t kLazyChunk = 0x400000;  /* as the first touch of physical memory (exception_handler_switch.cpp) */
 constexpr size_t kPhysicalOffset = 0x100000000ull;
 
-bool CommitLocked(State& s, size_t begin, size_t end);
+bool CommitLocked(State& s, size_t begin, size_t end, size_t asked_lo, size_t asked_hi);
+
+/* Port 2431 (fc4-nx, Steammaker212, 2026-12-30; commit_fallback.h): switch_gm_commit_fallback, who gives memory back, and the counts. */
+bool g_commit_fallback = true;
+std::atomic<void (*)(void)> g_pressure{nullptr};
+std::atomic<uint64_t> g_commit_small{0}, g_commit_waited{0}, g_commit_failed{0};
+uint64_t g_commit_failed_ns = 0;  /* the last commit that waited in vain; under the lock */
 
 /* Port 993: is this offset committed and not backed yet? Then its 4 MB are backed now (zero-filled, as every new chunk). */
 Chunk* BackLazyAt(State& s, size_t offset) {
@@ -336,7 +375,13 @@ Chunk* BackLazyAt(State& s, size_t offset) {
     if (s.lazy.empty() || !s.lazy.At(offset, &lo, &hi)) return nullptr;
     lo = std::max(lo, AlignDown(offset, kLazyChunk));
     hi = std::min(hi, AlignDown(offset, kLazyChunk) + kLazyChunk);
-    if (!CommitLocked(s, lo, hi)) return nullptr;
+    if (!CommitLocked(s, lo, hi, lo, hi)) {
+        /* Port 2431: not all of the 4 MB: the 64 KB around the access alone. */
+        if (!g_commit_fallback || s.last_result != REX_GM_ERR_NOMEM) return nullptr;
+        lo = std::max(lo, AlignDown(offset, 0x10000));
+        hi = std::min(hi, AlignDown(offset, 0x10000) + 0x10000);
+        if (!CommitLocked(s, lo, hi, lo, hi)) return nullptr;
+    }
     s.lazy.Remove(lo, hi);
     return ChunkAt(s, offset);
 }
@@ -689,7 +734,6 @@ extern "C" {
     State& s = S();
     std::lock_guard<std::mutex> lock(s.mutex);
     if (s.base) return s.base;
-    InitSelfHandle();  /* port 832: before virtmemLock (see Proc) */
 
     /*
      * kameo-nx (2026-11-05, found by the Torchlight port): the second argument of virtmemFindAslr is a guard, not an
@@ -726,6 +770,7 @@ extern "C" {
         s.base = nullptr;
         return nullptr;
     }
+    ChooseHandle(s.base);  /* ports 832 and 2510: before the first map, with virtmemLock free (see Proc) */
     s.size = size;
     g_size_fast.store(size, std::memory_order_release);
     g_base_fast.store(s.base, std::memory_order_release);
@@ -826,6 +871,10 @@ int RexGmProtectionMode(void) {
 }
 
 uint32_t RexGmSelfHandleResult(void) { return g_self_handle_rc; }
+/* Port 2510: see the header. */
+void RexGmSetSelfHandle(bool on) { g_self_handle_on = on; }
+uint32_t RexGmPseudoHandleResult(void) { return g_pseudo_handle_rc; }
+bool RexGmEagerViews(void) { return EagerViews(); }
 
 uint32_t RexGmLastResult(void) {
     State& s = S();
@@ -891,6 +940,8 @@ void RexGmHoles(uint64_t* left, uint64_t* healed, uint64_t* refused, uint64_t* s
     return true;
 }
 
+static bool CommitAsked(size_t offset, size_t length, size_t asked_lo, size_t asked_hi);
+
 bool RexGmCommit(size_t offset, size_t length, RexGmAccess access) {
     /*
      * Memory is always committed accessible. Restricting permissions is the job of
@@ -903,10 +954,20 @@ bool RexGmCommit(size_t offset, size_t length, RexGmAccess access) {
      * it. Pages that already had logical protection keep it.
      */
     (void)access;
-    if (length == 0) return true;
+    return length == 0 || CommitAsked(offset, length, AlignDown(offset, kPageSize), AlignUp(offset + length, kPageSize));
+}
 
+/* Port 2431: see the header. */
+bool RexGmCommitTouched(size_t offset, size_t length, size_t touched) {
+    if (!g_commit_fallback) return RexGmCommit(offset, length, REX_GM_WRITE);
+    const size_t lo = std::max(offset, AlignDown(touched, 0x10000));
+    return CommitAsked(offset, length, lo, std::min(offset + length, lo + 0x10000));
+}
+
+/* The commit: [offset, offset + length) as far as there is memory, and [asked_lo, asked_hi) of it at least. */
+static bool CommitAsked(size_t offset, size_t length, size_t asked_lo, size_t asked_hi) {
     State& s = S();
-    std::lock_guard<std::mutex> lock(s.mutex);
+    std::unique_lock<std::mutex> lock(s.mutex);
     if (!s.base) return false;
 
     /*
@@ -932,16 +993,41 @@ bool RexGmCommit(size_t offset, size_t length, RexGmAccess access) {
             return true;
         }
         s.lazy.Remove(begin, end);
+        asked_lo = begin;  /* port 2431: a part only noted so far may lie beside the asked pages: all of the granules, or nothing */
+        asked_hi = end;
     }
-    return CommitLocked(s, begin, end);
+    asked_hi = std::min(asked_hi, s.size);
+    if (CommitLocked(s, begin, end, asked_lo, asked_hi)) return true;
+    /*
+     * Port 2431 (fc4-nx): the heap has not even that. The renderer is told to give back what it holds in reserve, and the commit is
+     * tried again meanwhile, 3 s at most and without the lock: other threads' faults and commits go on.
+     */
+    if (!g_commit_fallback || s.last_result != REX_GM_ERR_NOMEM) return false;
+    const int tries = rex::gm::CommitTries(g_commit_failed_ns != 0, NowNs() - g_commit_failed_ns);
+    for (int i = 0; i < tries; ++i) {
+        if (void (*const pressure)(void) = g_pressure.load(std::memory_order_acquire)) pressure();
+        lock.unlock();
+        svcSleepThread(50000000);
+        lock.lock();
+        if (!s.base) return false;
+        if (CommitLocked(s, begin, end, asked_lo, asked_hi)) {
+            g_commit_waited.fetch_add(1, std::memory_order_relaxed);
+            return true;
+        }
+        if (s.last_result != REX_GM_ERR_NOMEM) return false;
+    }
+    g_commit_failed_ns = NowNs() | 1;
+    g_commit_failed.fetch_add(1, std::memory_order_relaxed);
+    return false;
 }
 
 }  // extern "C"
 
 namespace {
 
-/* Backs [begin, end), whole granules, where there is no chunk yet (RexGmCommit's body before port 993). */
-bool CommitLocked(State& s, size_t begin, size_t end) {
+/* Backs [begin, end), whole granules, where there is no chunk yet (RexGmCommit's body before port 993). Port 2431: true too when only
+ * [asked_lo, asked_hi) of it could be backed. */
+bool CommitLocked(State& s, size_t begin, size_t end, size_t asked_lo, size_t asked_hi) {
     size_t cur = begin;
     while (cur < end) {
         if (Chunk* existing = ChunkAt(s, cur)) {
@@ -955,11 +1041,29 @@ bool CommitLocked(State& s, size_t begin, size_t end) {
         if (behind < s.chunks.size() && s.chunks[behind].offset < gap_end)
             gap_end = s.chunks[behind].offset;
 
-        const size_t sz = gap_end - cur;
-        const size_t align = (sz >= kBlockSize && (cur & (kBlockSize - 1)) == 0)
-                                 ? kBlockSize : kPageSize;
+        size_t sz = gap_end - cur;
+        size_t align = (sz >= kBlockSize && (cur & (kBlockSize - 1)) == 0)
+                           ? kBlockSize : kPageSize;
 
         void* backing = memalign(align, sz);
+        if (!backing && g_commit_fallback) {  /* port 2431: the next smaller piece (commit_fallback.h) */
+            rex::gm::CommitPiece piece{cur, gap_end, align};
+            rex::gm::CommitNext next;
+            while ((next = rex::gm::NextCommitPiece(piece, asked_lo, asked_hi, kBlockSize, kPageSize)) == rex::gm::CommitNext::kTry &&
+                   !(backing = memalign(piece.align, piece.hi - piece.lo))) {
+            }
+            if (next == rex::gm::CommitNext::kSkip) {
+                cur = piece.hi;
+                continue;
+            }
+            if (backing) {
+                cur = piece.lo;
+                gap_end = piece.hi;
+                sz = gap_end - cur;
+                align = piece.align;
+                g_commit_small.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
         if (!backing) {
             s.last_result = REX_GM_ERR_NOMEM;
             return false;
@@ -1364,6 +1468,15 @@ bool RexGmQueryProtect(uint8_t* address, size_t* length, RexGmAccess* out_access
         p += kPageSize;
     if (length) *length = p - begin;
     return true;
+}
+
+/* Port 2431: see the header. */
+void RexGmSetCommitFallback(bool on) { g_commit_fallback = on; }
+void RexGmSetPressureCallback(void (*callback)(void)) { g_pressure.store(callback, std::memory_order_release); }
+void RexGmCommitFallbacks(uint64_t* smaller, uint64_t* waited, uint64_t* failed) {
+    *smaller = g_commit_small.load(std::memory_order_relaxed);
+    *waited = g_commit_waited.load(std::memory_order_relaxed);
+    *failed = g_commit_failed.load(std::memory_order_relaxed);
 }
 
 /* Port 993: see the header. */

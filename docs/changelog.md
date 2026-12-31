@@ -2372,3 +2372,189 @@ fixes are taken over too. Each port's source, evidence, key and test are in its 
 - Port 2216: Drawing takes less of the busiest thread (Banjo-Kazooie: Nuts & Bolts: up to 2.9 ms a frame in its town).
 - Port 2217: For people who make ports: the table of what each shader costs the graphics chip is right for very big scenes too.
 - Port 2218: One of the savings of port 2216 works in every game, not only in games that play recorded drawing back.
+- Port 2219: For people who make ports: the check for missing waits in shaders finds all of them now. Run it again over your shader file.
+- Port 2220: For people who make ports: two shader files can be compared in one run.
+- Port 2221: Particles take less of the graphics chip (Banjo-Kazooie: Nuts & Bolts: 1.5 ms a frame in its town). The same picture.
+- Port 2222: Particles that a game draws once per part of the screen are drawn once (Nuts & Bolts: 1.2 ms of the graphics chip a frame).
+- Port 2223: With the 3D picture smaller than the screen, the finished picture is no longer copied once more before it is shown (Nuts & Bolts: 0.4 ms of the graphics chip a frame).
+- Port 2224: For people who make ports: a second game in the same build can have its own list of places where the order of memory matters.
+- Port 2225: One number in the log about the depth drawing in advance was nonsense; it is right now.
+- Port 2226: Nuts & Bolts: characters, vehicles and repeated objects outside the picture are no longer drawn (about 1.5 ms of the graphics chip a frame in town).
+- Port 2227: Copying the scene's depth costs the graphics chip less (Nuts & Bolts: 0.3 ms a frame).
+- Port 2228: Nuts & Bolts: shadows can be drawn with fewer repeated corner points (0.2 ms of the graphics chip a frame). Off until its own check agrees with it.
+- Port 2229: Nuts & Bolts: water outside the picture is no longer drawn (0.7 ms of the graphics chip a frame).
+- Port 2230: a rare freeze on the Switch is gone: a read of memory the GPU watches that lay over the edge of two memory blocks was tried again for ever.
+- Port 2231: a game that keeps asking for a DLL's function no longer runs out of addresses and crashes after a while.
+- Port 2232: a request to the console's studio service is refused at once instead of being waited for.
+- Port 2233: a DLL that is already loaded is no longer loaded a second time under its short name.
+- Port 2234: full-screen effects behind a stencil mask no longer cover what the mask leaves out (Forza Horizon 2's cockpit windows).
+- Port 2235: for porters: setjmp and longjmp are found by themselves, or the code generator says what is missing.
+- Port 2236: for porters: generated code no longer loses a register or a rounding around a conditional jump into another function.
+- Port 2237: Switch: new shaders are compiled on whichever core has room, and take 20 % of one at most (before: always on core 2, at times most of it).
+- Port 2238: For porters: the check for registers that are read before they are written (tools/read_before_write.py) knows today's generated code: no false reports.
+- Port 2239: For porters: the warning "this code was processed before" no longer comes with freshly generated code.
+- Port 2240: Nuts & Bolts: small pictures (icons, the blur) are no longer copied before something is drawn over all of them.
+- Port 2241: Logos, menus and the HUD that were missing on the Switch only, in games that draw them right at the front, are back (Tekken 6).
+- Port 2243: "to the power of" sums on the 360's vector unit give 0 for 0, as on the console, not a broken number (needs the code generator's next run).
+- Port 2244: Nuts & Bolts: the depth behind the HUD is no longer prepared for the whole screen when one speech bubble needs it (about 0.5 ms a frame).
+- Port 2245: particles need fewer changes of the GPU's work between draws (0.3 ms a frame in Nuts & Bolts).
+- Port 2246: Nuts & Bolts: the last step of a frame no longer copies the picture first where that can be proven needless (new shader files needed).
+- Port 2247: simple draws are handed to the GPU with fewer commands.
+- Port 2248: an option to draw point sprites without a geometry shader (off, no gain where it was tried).
+- Port 2249: an option to draw only the visible parts of large models (off, it cost more than it saved where it was tried).
+- Port 2250: games that draw a narrower picture for the console to widen (880x720, 1024x720) now fill the screen instead of showing bars at the sides.
+- Port 2251: Kinect games get an answer when they open a system message, the sign-in or the storage choice, instead of waiting for ever.
+- Port 2252: groundwork for playing Kinect games with controllers. Nothing changes in other games.
+- Port 2253: for porters: a test run in the emulator says when wrong colours are the emulator's fault.
+- Port 2254: for porters: how a game's main thread can help its worker threads instead of waiting for them.
+- Port 2255: for porters: the frame recorder finishes much sooner on the console.
+- Port 2256: a release build (PGO + LTO) could freeze at its start when a thread began before the profiler's lock was made (seen in Sonic Unleashed).
+- Port 2257: the Switch program is packed: about 18 MB instead of 48 in Katamari, and it takes less memory while it runs (idea: mf2_nx 0.3.0,
+  MasaGratoR). The unpacked one lies beside it, for emulators. [switch-packed-nro.md](switch-packed-nro.md).
+- Port 2270: games that clear the picture through a second view of the console's video memory no longer show black frames.
+- Port 2271: the same clear also reaches the next thing drawn, so no squares of an old picture are left.
+- Port 2272: a menu picture drawn in two halves is no longer half black when docked.
+- Port 2273: games that copy each half of the picture out themselves no longer have a dark lower part.
+- Port 2274: clears through a very thin view of the picture's memory are no longer refused.
+- Port 2275: a long session no longer runs out of video memory from old pictures of earlier stages.
+- Port 2276: a full-screen draw over an old depth picture no longer has that picture copied back first (less GPU work in games with shadow maps).
+- Port 2278: videos in the VC-1 advanced format (a build option) no longer jerk backwards at still pictures.
+- Port 2279: no missing parts of the picture behind draws that set the depth themselves (a blue cutscene in Devil May Cry 4).
+- Port 2280: games that wait until their frames are shown no longer hang at the first picture.
+- Port 2281: frame generation leaves the HUD, menus and text alone: they stay sharp, only the 3D scene is generated (menu row "LSFG: leave 2D alone", on).
+- Port 2282: with frame generation on, movies, menus and loading screens are shown as they are, nothing is generated between their pictures.
+- Port 2283: see-through parts of the HUD show the generated scene moving behind them.
+- Port 2284: with frame generation on, the game could end without a word behind a loading screen (seen in Sonic Unleashed); repaired.
+- Port 2310: on PC, a game that first asks for a file's attributes and then reads it no longer gets the dirty-disc screen.
+- Port 2311: when two threads crash together, the crash report is written whole.
+- Port 2312: for porters: the code generator script finds its log again when given a relative name.
+- Port 2313: two switches for games that need the network's empty wait or a missing cache partition (nothing changes by itself).
+- Port 2314: a switch that tells a game less free memory than there is (off).
+- Port 2316: less work for the processor in games with packed vertex data (Dead Island's kind).
+- Port 2317: a texture's size is worked out once, not once for every smaller picture in it.
+- Port 2318: full-screen effects no longer count as if they changed the depth picture.
+- Port 2319: pictures read back by the game cost the graphics chip less.
+- Port 2320: one full-screen copy less a frame in games made with the Unreal engine.
+- Port 2321: black scenes in games that read one picture's memory as plain numbers (with two switches that are off).
+- Port 2322: games that build their shaders' records themselves are no longer black.
+- Port 2323: a black picture in games with two render targets of one kind in the same memory (with a switch that is off).
+- Port 2324: a few short stalls less when a new kind of draw appears.
+- Port 2325: a save can no longer be lost when the card is full, or when the game looks at its saves from two places at once.
+- Port 2326: a wrong picture for a moment in games that draw from two threads.
+- Port 2327: a draw with nonsense sizes no longer freezes or closes the game.
+- Port 2328: two textures can no longer end up in one place.
+- Port 2329: for porters: one bad shader no longer holds up the whole shader cache.
+- Port 2330: games that start the network the newer way are no longer told that it failed.
+- Port 2331: the FPS counter costs a third of what it did when nothing else is on screen.
+- Port 2332: some heavy shaders (Lost Planet 2's depth of field) are translated into far less code for the graphics chip.
+- Port 2333: characters whose bones are kept in a texture no longer have parts far away from their body.
+- Port 2334: for porters: a switch for games whose vertex shaders read a fourth colour.
+- Port 2335: an option for games whose bright scenes glow too much: light is cut off where the console cut it (off).
+- Port 2336: a freeze in games with their own job system (Dead Island) is gone: a sleeping worker is always woken.
+- Port 2337: CMAA2 takes less GPU time, with the same picture.
+- Port 2338: SMAA takes less GPU time, with the same picture.
+- Port 2339: SMAA's search for edges can be done sooner where there are none (off: no gain where it was timed).
+- Port 2350: long sessions no longer lose hundreds of megabytes to pictures the game stopped using (pausing often, changing scenes).
+- Port 2351: after a hitch the sound gets its reserve back, so that the next one is not heard again and again.
+- Port 2352: some meshes no longer show another mesh's texture coordinates or colours.
+- Port 2353: Switch: shadows no longer show traces of earlier frames in parts of the shadow map.
+- Port 2354: pictures the game brightens or packs while it copies them no longer stay a frame behind or flip back.
+- Port 2355: no more crash when a game frees a mesh that is still being drawn (loading screens); on the PC too.
+- Port 2356: SMAA and CMAA2 now also smooth the edges in games with a 10-bit picture.
+- Port 2357: no more hitch every sixteenth frame in games with very many meshes.
+- Port 2358: less work for the graphics chip in games that clear the same memory several times a frame.
+- Port 2359: with single-player input any controller has player 1's buttons.
+- Port 2360: a game started from the Album no longer shows a long black screen first.
+- Port 2361: frame generation finds its shader cache in the game's own folder as well.
+- Port 2362: very bright lights no longer turn into green or black blotches in games that keep them in 16-bit pictures.
+- Port 2363: Switch: about half a millisecond less waiting in frames that wait for the graphics commands.
+- Port 2364: games with a large pipeline list start a little sooner.
+- Port 2365: Switch: fixes rare crashes in games that protect their memory with simple locks.
+- Port 2366: Switch: frame pacing at a frame cap goes by the refresh an image is really shown at (less input lag, fewer uneven frames).
+- Port 2367: Switch: nothing is written to the card for a home-menu shortcut that already has four cores.
+- Port 2368: the FPS overlay no longer misses one frame a second: its frame number was written from two counts (mf2_nx 0.3.0).
+- Port 2390: games that wait for the screen's refresh by reading its current line no longer hang (Family Guy hung before its movies).
+- Port 2391: games that look through their own call stack when they start no longer crash (the LEGO games).
+- Port 2392: music and cutscenes no longer stop in games that keep several sound streams in one buffer (LEGO The Lord of the Rings).
+- Port 2393: loading screens that sometimes never ended are fixed: work handed to a waiting thread can no longer be taken back before it starts (LEGO Batman 3).
+- Port 2394: shaders with leftover bytes behind their code are translated instead of being left out.
+- Port 2395: when a game stops itself with an error, the log now names the error and where it came from.
+- Port 2397: the LEGO games' and The Hobbit's engine moves its textures in memory without losing any (black ground, scrambled menu panels).
+- Port 2398: a switch for games whose menus lose their picture to the EDRAM depth restore (off).
+- Port 2399: in split screen the second player's half is drawn whole below the display's resolution, and smoothed like the first.
+- Port 2400: a new game port no longer stops at its first memory allocation while one of its addresses is still unknown.
+- Port 2401: a broken shader in a game's files no longer stops the shader conversion.
+- Port 2402: two tools that find a new game's setjmp pair and the system calls nothing answers.
+- Port 2403: a tool that lists which game functions a build replaces.
+- Port 2404: test runs that list the shader variants no longer hitch from writing the list.
+- Port 2405: the tool that reads captured frames works without extra Python modules.
+- Port 2430: a graphics fault that could stop the Switch's GPU while a game makes new shaders is closed (from Far Cry 4's port).
+- Port 2431: a game that needs memory while the Switch has only small pieces free goes on instead of standing still (from Far Cry 4's port).
+- Port 2432: a game no longer stands still when the Switch has too little memory in one piece for one of its threads (from Far Cry 4's port).
+- Port 2433: in games that rebuild their depth from a colour picture, effects are no longer drawn through objects where only the stencil was marked (from Far Cry 4's port).
+- Port 2434: when a game file cannot be read, the log now names the file and the error (from Far Cry 4's port).
+- Port 2435: games that rebuild depth and stencil from a colour picture do it with one pass instead of up to nine (from Far Cry 4's port).
+- Port 2436: the code generator no longer relies on a list of known writes when it shortens vector copies (the fault that made props fly in Fallout 3's port).
+- Port 2437: fewer waits for the SD card: a part of something just read is taken from memory.
+- Port 2438: glow, blur and brightness steps whose picture sizes are not multiples of 8 show what the game drew (from Driver: San Francisco's port).
+- Port 2439: a crash in games that use fibers, when one thread closed another's handle, is gone (from Far Cry 3's port).
+- Port 2440: a game that asks its network sockets without a network, or frees memory it does not own, no longer stands still or crashes (from Far Cry 3's port).
+- Port 2441: games that end a thread from inside a fiber no longer run on freed memory (from Far Cry 3's port).
+- Port 2442: a texture that was missing because memory was short for a moment comes back by itself (after Far Cry 3's port).
+- Port 2443: for porters: a wrong address for D3D's format table no longer gives sheared pictures and failed surfaces; the log names it (after Guitar Hero III's port).
+- Port 2444: meshes made of strips that a game cuts at an index of its own are no longer torn (after Guitar Hero III's port).
+- Port 2445: the build option that leaves out register saves no longer drops a value a function keeps there for itself (after Driver: San Francisco's port).
+- Port 2446: notes for porting games of XDK 2.0.20500, 2.0.6132 and the Dunia engine.
+- Port 2447: less processor work for draws whose shader uses only part of a mesh's data (shadow passes, instanced scenery) on the Switch.
+- Port 2448: a picture that has to move to a larger buffer is no longer lost for a frame.
+- Port 2449: the Switch's graphics memory is no longer reused while a picture that needs it is still to be drawn (a possible crash or black frame).
+- Port 2450: no more single empty frame about every half minute in games that draw everything into one picture.
+- Port 2451: games that copy their shaders in memory (Far Cry 4) no longer lose the things drawn with the copies.
+- Port 2452: a leftover surface header no longer costs hundreds of megabytes of graphics memory (a level that never finished loading).
+- Port 2453: for people who port games: a PC setting that logs which pictures the game reads back with the CPU (renut_diag_cpu_reads).
+- Port 2454: the Eden emulator no longer closes at the start of a game (the peer's finding; not tried here).
+- Port 2455: with logging on, the profiler no longer ends a game that is short of memory.
+- Port 2470: For porters: two more forms of generated code that the register analyses read right (none is written today).
+- Port 2471: a little less work for each texture drawn at a scaled resolution.
+- Port 2472: dark areas no longer get a green tint in games whose colour grading is a small 3D table (Unreal Engine 3).
+- Port 2473: games that skip broken triangles no longer lose repeated pieces of a scene (walls, pillars).
+- Port 2474: a new option (off) for games that ask the graphics chip what is hidden: late answers come from what was hidden a moment ago, so less is drawn.
+- Port 2475: For porters: the native Vulkan renderer (not in use) knows more vertex shaders and draws rectangles whole.
+- Port 2476: making a game's shaders no longer starts from the beginning when Microsoft's shader compiler crashes in the middle.
+- Port 2477: a fault of the graphics chip is in the log before the driver is asked about it.
+- Port 2478: games that let the graphics chip load a character's bones by itself draw their characters whole (a port's hook).
+- Port 2479: games that record their scene in advance no longer lose it when their own buffer for it is full (a port's hook).
+- Port 2480: a hiccup of the SD card at the start no longer throws away the compiled shaders (long stutters until they were made again).
+- Port 2510: a port installed as a title of its own (without the homebrew menu or a forwarder) can start.
+- Port 2511: a shader whose code points past its own end is always translated the same way.
+- Port 2512: script tests that read a whole number as a float (NieR: a boss fight that never went on) work in the Switch build's fast float mode.
+- Port 2513: For developers: the place of the texture slots comes from the declared layout, so a game built with another version of the 360's tools compiles.
+- Port 2514: sound no longer stays away for half a second after the audio thread has waited for nothing.
+- Port 2515: when a game's sound comes late, the hole fades in and out instead of clicking.
+- Port 2516: An optional drawing shortcut (off) no longer uses the wrong part of the screen in games that draw in tiles.
+- Port 2517: With dynamic resolution, a picture that stays on screen (a loading screen) no longer jumps to a zoomed or bordered copy of itself.
+- Port 2518: No more single black frames when a game shows a picture it has not finished yet: the last one stays on screen.
+- Port 2519: Above 720 lines (docked), a step that makes smaller copies of the picture costs the graphics chip less; a still cheaper form can be turned on (`renut_resolve_mips_filtered`, off: it may round a colour to the next step).
+- Port 2520: Fixed a possible crash or stretched picture on the Switch in games that copy one drawing surface to pictures of two heights.
+- Port 2521: For porters: the check of the calling convention (tools/cc_entry_census.py) no longer names registers that are only cleared.
+- Port 2550: a game can no longer stand still because a waiting thread keeps the thread it waits for off its core.
+- Port 2551: games that run their memory full on purpose no longer stutter from the log lines about it.
+- Port 2552: a little less work on the drawing thread when a game loads new parts of its world.
+- Port 2553: For porters: the register analyses no longer stop at a function that was left out of the build.
+- Port 2554: For porters: a tool finds loops that wait by reading memory alone, and a list lets them rest (empty: nothing changes).
+- Port 2556: changing the anisotropic filtering in the game menu now changes every texture on the screen at once, not only those loaded afterwards.
+- Port 2557: When a game drops a level, the pictures made for it leave the graphics memory with it. Before, they stayed until memory ran short, and some stayed for good.
+- Port 2558: Games that draw their depth back to front can keep blood, dirt and bullet marks from flickering far away, with a setting that is off by default.
+- Port 2590: thin vertical lines in shadows and effects at resolutions below 720p are gone (games that restore their depth buffer, such as Max Payne 3).
+- Port 2591: frame generation gives all its memory back when it is started again or turned off.
+- Port 2592: games that record or copy to the console's cache drive while they run no longer stop when the SD card is slow to answer (key `cache_write_behind_mb`, 16 MB, 0 = off). Saves are written as before.
+- Port 2593: the log names slow writes to the card as well as slow reads.
+- Port 2594: when a game stops itself, `rex_crash.log` now says the reason even with every log off (key `log_critical_in_crash_report`).
+- Port 2595: a game that gets too little memory to start (a wrongly made icon) says so on the screen instead of closing without a word.
+- Port 2597: the game menu's anti-aliasing rows show what is in use when it was never chosen, and a stick value typed into the settings file moves to the next step instead of jumping to the default.
+- Port 2598: shaders compiled while playing no longer wait for the SD card where the installer made an uncompressed shader package (key `renut_glsl_in_memory_mb`).
+- Port 2599: Particle data that games compute on the graphics chip is converted in one go instead of piece by piece.
+- Port 2600: For developers: a repeated copy of the picture can be left out by the graphics chip (key `banjo_gpu2_repeat_resolves`, off: no gain measured).
+- Port 2630: the Switch program is 1 MB smaller.
+- Port 2631: depth effects (depth of field, bloom, fog) that read an anti-aliased scene's depth through a second view get the real depth.
+- Port 2632: a title update copied into the game's folder is used whole, also the data files the game asks for on "UPDATE:".

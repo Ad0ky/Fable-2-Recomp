@@ -77,6 +77,7 @@
 namespace renut::gpu {
 // render/draw.cpp (banjo-nx 2026-11-24): a resolve left in the target's image, settled as at a whole clear.
 void HandOverBeforeWholeWriteLocked(HostSurface *surface);
+void UiTargetBeforeWholeWriteLocked(HostSurface *ui);  // (the same, and banjo_gpu4_ui_into_swap: the display's image for it)
 namespace {
 
 struct UiScalePass {
@@ -379,10 +380,10 @@ plume::RenderPipeline *DepthPipeline(VideoState &s, plume::RenderFormat format) 
 // stencil cleared, the rest of the frame's lookups redirected to it). 'rects' / 'rect_count': the parts of the UI target
 // (host pixels) to fill from the scene's depth; rects null: all of it. Each pixel is the same nearest texel whichever
 // part writes it.
-HostSurface *UiDepthPassLocked(HostSurface *depth, bool begin, const plume::RenderRect *rects, uint32_t rect_count);
+HostSurface *UiDepthPassLocked(HostSurface *depth, bool begin, const plume::RenderRect *rects, uint32_t rect_count, bool clear_stencil);
 
 HostSurface *UiDepthAfterCompositeLocked(HostSurface *depth) {
-  return UiDepthPassLocked(depth, true, nullptr, 0);
+  return UiDepthPassLocked(depth, true, nullptr, 0, true);
 }
 
 // ssasr-nx (2026-12-01, ssasr_cascade_layers): the same pass one to one: 'fb' (a depth target of 'depth_format', w x h)
@@ -417,7 +418,7 @@ bool UiDepthCopyLocked(plume::RenderFramebuffer *fb, plume::RenderFormat depth_f
   return true;
 }
 
-HostSurface *UiDepthPassLocked(HostSurface *depth, bool begin, const plume::RenderRect *rects, uint32_t rect_count) {
+HostSurface *UiDepthPassLocked(HostSurface *depth, bool begin, const plume::RenderRect *rects, uint32_t rect_count, bool clear_stencil) {
   VideoState &s = State();
   UiScalePass &p = g_pass;
   if (p.depth_failed || !UiRedirectedLocked() || !depth || !depth->depth || !depth->texture ||
@@ -437,6 +438,11 @@ HostSurface *UiDepthPassLocked(HostSurface *depth, bool begin, const plume::Rend
     p.depth_generation = ui->generation;
     if (!p.depth_framebuffer)
       return nullptr;
+  }
+  if (begin && rects && !rect_count && !clear_stencil) {  // banjo-nx (2026-12-30, banjo_gpu4_ui_depth_corners): nothing to draw yet
+    RedirectDepthToUiLocked();
+    banjo::renut_gpu::CountUiDepth(true);
+    return ui;
   }
   static const uint32_t kLabel = gpu_profile::Label("UI depth upscale");
   gpu_profile::Mark(s, kLabel);
@@ -469,7 +475,7 @@ HostSurface *UiDepthPassLocked(HostSurface *depth, bool begin, const plume::Rend
   cmd->setGraphicsDescriptorSet(s.sampler_set.get(), 1);
   cmd->setFramebuffer(p.depth_framebuffer.get());
   // The stencil is not the scene's (a shader cannot write it): 0, as cleared.
-  if (begin && plume::RenderFormatIsStencil(ui->format))
+  if (clear_stencil && plume::RenderFormatIsStencil(ui->format))
     cmd->clearDepthStencil(false, true, 0.0f, 0);
   cmd->setViewports(plume::RenderViewport(0.0f, 0.0f, float(width), float(height)));
   cmd->setPipeline(pipeline);
@@ -570,7 +576,7 @@ bool UiScaleAfterCompositeLocked(HostSurface *surface, uint32_t source_override,
   // banjo-nx (2026-11-24, banjo_renut_ui_scale_handover): the pass writes every pixel of the UI target, so a resolve
   // left in its image (the front buffer) takes that image first, as at a whole clear. Before the framebuffer's check:
   // the target then has another image (and generation).
-  HandOverBeforeWholeWriteLocked(ui);
+  UiTargetBeforeWholeWriteLocked(ui);
   UiScalePass &p = g_pass;
   if (p.target != ui || p.target_generation != ui->generation || !p.framebuffer) {
     const plume::RenderTexture *colors[1] = {ui->texture.get()};
@@ -850,7 +856,7 @@ bool FxaaToUiLocked(HostSurface *surface) {
   if (!ui || source_slot == kInvalidDescriptor)
     return false;
   // As the upscale: the pass writes every pixel of the UI target (a resolve left in its image takes it first).
-  HandOverBeforeWholeWriteLocked(ui);
+  UiTargetBeforeWholeWriteLocked(ui);
   UiScalePass &p = g_pass;
   if (p.target != ui || p.target_generation != ui->generation || !p.framebuffer) {
     const plume::RenderTexture *colors[1] = {ui->texture.get()};

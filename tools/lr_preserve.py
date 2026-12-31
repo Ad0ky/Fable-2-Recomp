@@ -147,7 +147,7 @@ def flow(nodes, ins, chunks, pres, assume):
         if called:
             if node.call and node.call[1]:
                 callee = node.call[0]
-                if '%08X' % callee in NORETURN:
+                if '%08X' % callee in NORETURN and not lds.conditional_tail(node):  # (port 2236)
                     continue
                 if not pres(callee):
                     lr = T

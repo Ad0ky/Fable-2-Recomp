@@ -1,5 +1,6 @@
 // banjo-nx (2026-10-17): see banjo_renut_tuning.h.
 #include "banjo_switch_default.h"  // banjo-nx (port 251): BANJO_SWITCH_DEFAULT
+#include "renut_engine/gpu/d3d/particles_once.h"
 #include "renut_engine/gpu/ab_kept.h"  // port 2136
 #include "renut_engine/gpu/backend/latched_switch.h"  // port 1446
 #include "renut_engine/gpu/backend/cold_start.h"  // port 1562
@@ -126,10 +127,13 @@ REXCVAR_DEFINE_BOOL(banjo_system_core_compiles, false, "Banjo/Threads",
 // core 2 actually": 2 by default (the game's core 2, as banjo_background_compile_core's default). -1: every core of the
 // process (with four cores, the system core too), no preferred core: the kernel places them (floating). -2: as before
 // (banjo_background_compile_core / banjo_system_core_compiles / banjo_system_core_uam).
-REXCVAR_DEFINE_INT32(sasrt_compile_threads_core, 2, "Banjo/Threads",
+// Port 2237 (2026-12-30): -1 by default, the user's word of this evening ("any core ... but max 20%"), after LP2-nx's and DI-nx's
+// console runs (ramonDias07: the longest wait for new shaders 17.9 s pinned, 1.6 to 3.7 s floating). The most it may take of a
+// core goes with it: banjo_deko3d_background_compile_share and renut_deko3d_draw_compiles_share, 20 % each, of one and the same thread's time.
+REXCVAR_DEFINE_INT32(sasrt_compile_threads_core, -1, "Banjo/Threads",
                      "The shader compile threads' core (uam, the pipeline prebuild workers, the list writer, the cache "
-                     "saver): 0-3 pinned there (2: the user, 2026-11-22), -1 every core with no preferred one "
-                     "(floating), -2 as banjo_background_compile_core / banjo_system_core_compiles / "
+                     "saver): 0-3 pinned there (2: the default until port 2237), -1 every core with no preferred one "
+                     "(floating: the system puts them where there is room), -2 as banjo_background_compile_core / banjo_system_core_compiles / "
                      "banjo_system_core_uam place them")
     .range(-2, 3)
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
@@ -300,7 +304,9 @@ REXCVAR_DEFINE_BOOL(banjo_deko3d_uam_prmt, true, "Banjo/Enhancements",
                     "deko3d renderer (2026-10-18): uam turns the shaders' byte swaps (the big-endian words the vertex "
                     "fetch reads from memory: bones, skinned vertices) into Maxwell's PRMT, one instruction each. Off: "
                     "the shifts and masks as before, with a DKSH cache of their own (deko3d_shaders_f446.bin, "
-                    "compiled by the console as it goes). Same pixels");
+                    "compiled by the console as it goes). Same pixels on the console; an emulator that "
+                    "does not know PRMT (Ryujinx as released) skips it and shows wrong colours: off in its test toml "
+                    "only");
 REXCVAR_DEFINE_BOOL(banjo_deko3d_uam_gvn, true, "Banjo/Enhancements",
                     "deko3d renderer (2026-10-18): uam's value numbering over the dominator tree: what a shader computes "
                     "again later (the texture fetch of the early alpha test, repeated by the main body; equivalent "
@@ -842,14 +848,15 @@ REXCVAR_DEFINE_INT32(banjo_renut_prebuild_release_s, 180, "Banjo/Enhancements",
                      "meanwhile: the same pixels). 0: they stay built")
     .range(0, 100000)
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-REXCVAR_DEFINE_INT32(banjo_deko3d_background_compile_share, 10, "Banjo/Enhancements",
+REXCVAR_DEFINE_INT32(banjo_deko3d_background_compile_share, 20, "Banjo/Enhancements",  // port 2237: 20 (was 10)
                      "deko3d renderer (2026-10-23): the share of its core (percent, 1-100) the background shader "
                      "compiles may use. The uam thread cannot run below the game's threads (0x3B is an application's "
                      "lowest priority) and took about half of core 2 from them while a backlog compiled; after each "
                      "background compile it now rests in proportion (at most 30 s). A compile a draw waits for ends the "
                      "rest and is never held back. 100: no rests. Same pixels (the generic variant draws meanwhile). "
                      "2026-10-28: 10 (was 25): the c4 console runs compiled run-time variants without end (50 and 135 "
-                     "a run, about 2.1 s each), a quarter of core 2 taken from saturated game cores");
+                     "a run, about 2.1 s each), a quarter of core 2 taken from saturated game cores. 2026-12-30: 20 of one "
+                     "core, wherever it runs (sasrt_compile_threads_core -1)");
 REXCVAR_DEFINE_BOOL(banjo_deko3d_async_cache_reads, true, "Banjo/Enhancements",
                     "deko3d renderer (2026-10-23, the console's stutters on entering an area: hundreds of new pipelines, "
                     "each variant read from deko3d_shaders.bin on the card by the render thread): a variant the cache "
@@ -1075,7 +1082,8 @@ REXCVAR_DEFINE_BOOL(blur_renut_surface_size_guard, true, "Banjo/Renut",
                     "From blur-nx (2026-11-10, port 76; A/B 217): a surface header that reads wider or taller than 8192 "
                     "(no Xbox 360 target is) makes no host target: the header is not one (Blur's temporary surfaces on "
                     "the stack, read after the stack was reused, came out as 12120x26733 and the like; in Ryujinx each "
-                    "failed allocation set off a memory emergency). Off: Renut tries")
+                    "failed allocation set off a memory emergency). Off: Renut tries. Since port 2452 (from fc4-nx) also one "
+                    "of over 2 Mi pixels whose pitch is another width's")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 // renut-ultimate (2026-11-11, port 77; the user's rule: a key that breaks graphics in a specific game is off by
 // default): vivapinata-nx's fade frames (a clear through another layout at the same EDRAM base, which covers every tile
@@ -1278,6 +1286,7 @@ std::atomic<uint64_t> g_ui_upscales[2]{};    // internal resolution (2026-10-21)
 std::atomic<uint64_t> g_ui_depth[2]{};       // internal resolution: UI depth targets filled, draws kept a smaller one
 std::atomic<uint64_t> g_resolves_skipped[2];  // banjo_renut_resolve_skip (2026-10-19): colour, depth
 std::atomic<uint64_t> g_words_lazy[3];  // banjo_renut_depth_words_lazy: not written, written late, read stale
+std::atomic<uint64_t> g_short_depth_resolves{0};  // banjo_gpu1_depth_resolve_short
 std::atomic<uint64_t> g_handover[11];   // banjo_deko3d_depth_handover (CountHandOver; [10]: port 1179); [6] h4's binds that kept it,
 std::atomic<uint64_t> g_color_handover[10];  // kameo-nx (2026-11-03): CountColorHandOver
 std::atomic<uint64_t> g_color_not_left[5];   // kameo-nx (2026-11-03): CountColorNotLeft
@@ -1516,9 +1525,25 @@ uint64_t FirstThreadTicks() {
   // banjo-nx (2026-12-29): the drawing thread's geometry in the direct mode, 4250 to 4299.
   case 4250: return "a replayed draw's whole buffers from its objects' own lines (banjo_renut_geometry_quick)";
   case 4251: return "a draw's kept fetch copies found directly (banjo_renut_fetch_kept)";
+  case 4320: return "the other cache's code for every shader (banjo_gpu1_other_cache; off: deko3d_shaders.bin's)";
+  case 4321: return "point sprites' geometry shader with only what the particles read (banjo_gpu1_point_gs; off: the usual one, and its vertex shader)";
+  case 4322: return "... and their vertex shaders writing no more than that (banjo_gpu1_point_vs)";
+  case 4323: return "the scene depth's resolve by a shader for its format alone (banjo_gpu1_depth_resolve_short)";
+  case 4324: return "point sprites as strips of four corners, an instance a point (banjo_gpu1_point_strip; off: through the geometry shader)";
   case 4255: return "the short fetch section with the fetch cache's copies (banjo_renut_fetch_quick_kept)";
   case 4253: return "a recorded op's marked chunks in one pass (banjo_renut_record_one_pass; the job threads)";
   case 4254: return "a recorded op's texture slots by changed words (banjo_renut_record_slot_words; the job threads)";
+  case 4450: return "indexed draws as plain registers instead of deko3d's program for them (banjo_gpu7_plain_draws)";
+  case 4454: return "of a mesh that the view or a shadow map sees a part of, only the parts of its index list that may be seen (banjo_gpu7_index_ranges)";
+  case 4455: return "... of draws of many copies of a mesh alone (banjo_gpu7_index_ranges)";
+  case 4456: return "... of draws that take a depth twin's list alone (banjo_gpu7_index_ranges)";
+  case 4340: return "draws of vertices on bones left out when every bone's lie outside the view (banjo_gpu3_bone_cull)";
+  case 4341: return "draws of a mesh's copies left out when every copy lies outside the view (banjo_gpu3_copy_cull)";
+  case 4342: return "depth alone: one vertex for all that give the same position, and the triangles' order (banjo_gpu3_depth_twins)";
+  case 4343: return "depth alone: the triangles in an order that suits the GPU's batches (banjo_gpu3_depth_order)";
+  case 4345: return "a pass proven to draw over all of its target leaves the resolve in it uncopied, for shaders without a constant table (banjo_gpu3_cover_bare)";
+  case 4346: return "a clear of the depth alone leaves the resolve in the colour target beside it (banjo_gpu3_depth_clear_alone)";
+  case 4344: return "the recording threads look at every draw's box but where none of 256 is outside (banjo_gpu3_view_every)";
   case 4110: return "whether the view sees a recorded draw asked where it is recorded, not at the replay (banjo_renut_view_cull_recorded)";
   case 4113: return "a recorded op's targets known not to be on the guest's stack by their addresses (banjo_renut_record_bare; the job threads)";
   case 4111: return "a recorded op's objects by their place in the last recording (banjo_renut_objects_in_order; the job threads)";
@@ -1579,12 +1604,15 @@ uint64_t FirstThreadTicks() {
   case 1002: return "renut_pcf_gather";  // port 1173
   case 1003: return "renut_resolve_cond_copy";  // port 1174
   case 1004: return "renut_handover_cover_proof";  // port 1175
+  case 2276: return "renut_handover_cover_depth";
+  case 2279: return "renut_zcull_own_depth";
   case 1005: return "renut_wake_once";  // port 1177
   case 1006: return "renut_depth_handover_stencil_ok";  // port 1179
   case 1007: return "renut_restore_exchange";  // port 1181
   case 1013: return "renut_clear_takes_handover";  // port 1305
   case 1014: return "renut_handover_edges_drawn";  // port 1307
   case 1015: return "renut_resolve_mips_direct";  // port 1309
+  case 2519: return "renut_resolve_mips_filtered";
   case 1016: return "the command stage at its key's priority, not 0x2E (banjo_deko3d_command_stage_priority)";  // port 1310
   case 1017: return "a 60 cap's releases steered to a margin before the refresh (display_sync_margin_ms)";  // port 1311
   // Ports 1670-1679 (host code round 2, 2026-12-27): the kernel's waits, events, semaphores and critical sections.
@@ -1939,6 +1967,11 @@ uint64_t FirstThreadTicks() {
   case 1361: return "CMAA2: its edges by red, green and blue; off: without blue (renut_cmaa2_edges_without_blue, port 2063: not the same picture; with renut_cmaa2_compute = false)";
   case 1364: return "CMAA2: the corners' colours by a compute pass, a draw fewer (renut_cmaa2_corner_colours, port 2067); off: added up by a draw of their own";
   case 1365: return "CMAA2: its edges with each pixel read once a group of blocks (renut_cmaa2_edges_shared, port 2068); off: 24 gathers a block. The same bits";
+  case 2281: return "frame generation without the 2D: the generator gets the scene alone, the 2D is laid over what it makes (renut_lsfg_keep_2d, port 2281); off: the 2D is generated too";
+  case 2283: return "frame generation without the 2D: the scene is seen through the 2D by the target's alpha (renut_lsfg_keep_2d_seen_through, port 2283); off: the 2D cut out";
+  case 2337: return "CMAA2: its edges' pixels gathered four at a time, in 30 registers (renut_cmaa2_edges_gathered, port 2337); off: read one at a time (port 2068). The same bits";
+  case 2338: return "SMAA: the weights look for an edge's two ends at once (renut_smaa_both_ends, port 2338); off: one after the other. The same bits";
+  case 2339: return "SMAA: the edge pass is done where no step is an edge (renut_smaa_edges_short, port 2339); off: as pgr3_gpu_smaa_quad_rows has it. The same bits";
   case 1362: return "CMAA2: compute passes, corners as points (renut_cmaa2_compute, port 2065); off: pixel passes, rectangles. The same bits";
   case 1027: return "a dynamic_cast gives the last one's answer for an object of the same class (renut_cast_sites, port 1863)";
   case 1022: return "loops that clear fields of every object of a list skip unwritten pages (renut_reset_guard)";
@@ -1953,6 +1986,9 @@ uint64_t FirstThreadTicks() {
   case 1232: return "renut_direct: a held draw lets the turn and the drawing side's lock go behind one barrier (renut_direct_one_release)";
   case 1290: return "an image lent for one resolve's draw leaves the kept surfaces alone (renut_lent_image_quiet)";
   case 1293: return "the code of a clear, a resolve, a kick and the tiles asked for in one burst as the game calls them (renut_direct_pass_code)";
+  case 2357: return "the passes over the kept vertex and index copies a sixteenth a frame (renut_cache_walk_slices)";
+  case 2363: return "a wait for the command stage wakes it from between two looks (renut_stage_wake_at_wait)";
+  case 2358: return "a clear's other views on the same EDRAM that hold it already are not cleared again (renut_clear_alias_repeat)";
   case 1292: return "the passes over every kept vertex and index copy every 240th frame while there is room (renut_cache_walk_rarely)";
   case 1291: return "renut_direct: a kick's flush and fence done where the game kicks; a kick that ends no list leaves a few hundred bytes to the next (renut_direct_kick_here)";
   case 1240: return "renut_direct: the Swap waits for the display before it takes the renderer's turn, and that wait is slack for late input (renut_direct_wait_outside)";
@@ -2133,10 +2169,18 @@ uint64_t FirstThreadTicks() {
   case 4201: return "a shader's literal constants read by the stage where they are kept (banjo_literals_where_kept)";
   case 4202: return "memory exports' results compared, written and kept in one pass, their seeds shared (banjo_export_write_once)";
   case 4203: return "resolved levels copied back four texels at a time, one of the same place left out (banjo_level_readback_rows)";
+  case 2319: return "an image copied for the CPU without an L2 flush of its own (renut_readback_copy_fence_flush)";  // port 2319
+  case 2320: return "a resolve left in its target's image not drawn out before one that writes its texture whole (renut_overwritten_resolve_dropped)";
   case 1289: return "the next draw's state object asked for a draw ahead, its parts before its name is compared (renut_state_ask_ahead, port 1881)";
   case 1288: return "the constants of draws without a chain, behind another's or of a recording the short way (renut_floats_any_draw, port 1880)";
   case 1287: return "a texture slot without a kept answer bound from the short way (renut_fill_binds_short, port 1879)";
+  case 2447: return "a vertex stream that the draw's shader reads nothing of left out (renut_read_streams_only)";
   case 4310: return "a recorded draw's shader records and bind by its place in the last recording, none looked up at the draw (banjo_renut_shaders_in_ops)";
+  case 4420: return "the HUD drawn straight into the display's image behind the 3D image's upscale (banjo_gpu4_ui_into_swap)";  // banjo-nx 2026-12-30
+  case 4422: return "the exported vertex streams of all draws converted at the first of them (banjo_gpu4_convert_ahead)";  // banjo-nx 2026-12-30
+  case 4424: return "the last composite's target given another image, its alpha written from the texel (banjo_gpu4_alpha_from_texel)";  // banjo-nx 2026-12-30
+  case 4425: return "exported vertex streams with a gap that no draw reads converted at the first draw too (banjo_gpu4_convert_pools)";  // banjo-nx 2026-12-30
+  case 4421: return "the interface's depth target filled only where the corners of the draws that test it lie (banjo_gpu4_ui_depth_corners)";  // banjo-nx 2026-12-30
   case 4160: return "the usual replayed draw in a short form of its own (banjo_renut_short_draw)";  // banjo-nx 2026-12-30
   case 4161: return "a draw's pipeline looked for first where a small table says it stands (banjo_renut_pipeline_tags)";  // banjo-nx 2026-12-30
   case 4162: return "a recorded draw's empty texture slots named by their fetch constants (banjo_renut_empty_slots_named)";  // banjo-nx 2026-12-30
@@ -2156,6 +2200,9 @@ uint64_t FirstThreadTicks() {
   case 5220: return "a draw is told that its textures and buffers lie far from all exports, it does not ask (banjo_renut_exports_told)";  // banjo-nx 2026-12-30
   case 5221: return "buffers read by address that no copy is queued or kept of yet bound the short way too (banjo_renut_fetch_quick_fresh)";  // banjo-nx 2026-12-30
   case 5222: return "what a shader without bound inputs reads by address in a short form in front of the others (banjo_renut_fetch_short)";  // banjo-nx 2026-12-30
+  case 4330: return "the particles drawn once over all tiles, not once per tile (banjo_gpu2_particles_once)";  // banjo-nx 2026-12-30
+  case 4331: return "a resolve drawn again left out by the GPU where nothing was drawn since (banjo_gpu2_repeat_resolves)";  // banjo-nx 2026-12-30
+  case 4332: return "the game's water drawn without the patches outside the view (banjo_gpu2_water_patches)";
   case 5202: return "a draw that skins once a frame takes the fast way too (banjo_renut_skin_fast)";  // banjo-nx 2026-12-30
   case 1286: return "the kept spec answers compared by the scalars' number and the sizes' bits (renut_spec_short_compare, port 1878)";
   case 1285: return "the kept spec answers outlive another size of a texture slot (renut_spec_sizes_kept, port 1877)";
@@ -2166,6 +2213,7 @@ uint64_t FirstThreadTicks() {
   case 1162: return "a pipeline bound by copying the command words kept for its shaders and states (renut_stage_state_words)";
   case 1163: return "a draw like the one before it not prepared again (renut_stage_settled_draws)";
   case 1164: return "the cache lines that constants fill in command memory not read from memory first (renut_stage_empty_lines)";
+  case 2471: return "a texel step's size at a scaled texture kept by the command list (renut_stage_texel_memo)";
   // Port 2127 (pgr3-nx, 2026-12-29): textures, shader constants and draw state on the drawing thread without the render thread.
   case 3400: return "a fill with a slot read through tfetch3D takes the short way, its words stacked there (renut_fill_stacked_short; port 2127)";
   case 3401: return "a slot read through tfetch3D by the draw and the last fill both kept as any other (renut_keep_stacked_slots; port 2127)";
@@ -2371,6 +2419,17 @@ static inline bool StatsNotRead() {
     if (bits != plume::g_deko3dAblate)
       plume::g_deko3dAblate = bits;
   }
+  if (target == 4320) {  // banjo-nx (2026-12-30): which cache's code the binds take (nothing without banjo_gpu1_other_cache)
+    plume::Deko3DSetTwins(plume::kTwinOwnCode, !on);  // (the off half looks at the twins as well)
+    plume::Deko3DSetTwins(plume::kTwinOtherCode, on);
+  }
+  // banjo-nx (2026-12-30): the off half takes the usual shaders, kept beside the short ones when the number is among the targets
+  if (target == 4321)
+    plume::Deko3DSetTwins(plume::kTwinUsualGeometry, !on);
+  if (target == 4322)
+    plume::Deko3DSetTwins(plume::kTwinUsualVertex, !on);
+  if (target == 4324)
+    plume::Deko3DSetTwins(plume::kTwinUsualPoints, !on);
   if (target == 39)  // banjo-nx (2026-10-27): plume's flag
     plume::Deko3DSetTextureSkip(on && REXCVAR_GET(banjo_deko3d_texture_skip));
   if (target == 68)  // banjo-nx (2026-10-28): plume's flag
@@ -2661,6 +2720,12 @@ void StatsGameFrame(std::chrono::steady_clock::time_point now) {
     REXLOG_INFO("[renut] {}", ta);
   if (const std::string so = ::renut::gpu::ShaderOrderReport(); !so.empty())  // banjo-nx (2026-12-29)
     REXLOG_INFO("[renut] {}", so);
+  if (const std::string po = ::renut::gpu::ParticlesOnceReport(); !po.empty())  // banjo-nx (2026-12-30)
+    REXLOG_INFO("[renut] {}", po);
+  if (const std::string rr = ::renut::gpu::RepeatResolvesReport(); !rr.empty())  // banjo-nx (2026-12-30)
+    REXLOG_INFO("[renut] {}", rr);
+  if (const std::string wp = ::renut::gpu::WaterPatchesReport(); !wp.empty())  // banjo-nx (2026-12-30)
+    REXLOG_INFO("[renut] {}", wp);
   REXLOG_INFO("[renut] {}", ::renut::gpu::CheckAheadReport());  // pgr4-nx (2026-12-08, A/B 513)
   if (const std::string cs = ::renut::gpu::cold_start::Report(); !cs.empty())  // port 1562
     REXLOG_INFO("[renut] {}", cs);
@@ -2780,7 +2845,8 @@ void StatsGameFrame(std::chrono::steady_clock::time_point now) {
               "{} with the copy (made only when resolved since); {} binds of a depth resolve's float target; {} colour "
               "resolves drawn (banjo_deko3d_draw_resolves); resolves of an unchanged source not done again "
               "(banjo_renut_resolve_skip): {} colour, {} depth; depth resolves without their words "
-              "(banjo_renut_depth_words_lazy): {}, words written late {}, read stale {}",
+              "(banjo_renut_depth_words_lazy): {}, words written late {}, read stale {}; with them by the D24FS8 shader "
+              "(banjo_gpu1_depth_resolve_short, A/B 4323): {}",
               g_words_viewed.exchange(0, std::memory_order_relaxed), g_words_copied.exchange(0, std::memory_order_relaxed),
               g_depth_float_sampled.exchange(0, std::memory_order_relaxed),
               g_resolves_drawn.exchange(0, std::memory_order_relaxed),
@@ -2788,7 +2854,7 @@ void StatsGameFrame(std::chrono::steady_clock::time_point now) {
               g_resolves_skipped[1].exchange(0, std::memory_order_relaxed),
               g_words_lazy[0].exchange(0, std::memory_order_relaxed),
               g_words_lazy[1].exchange(0, std::memory_order_relaxed),
-              g_words_lazy[2].exchange(0, std::memory_order_relaxed));
+              g_words_lazy[2].exchange(0, std::memory_order_relaxed), g_short_depth_resolves.exchange(0, std::memory_order_relaxed));
   // renut-ultimate (2026-11-13, sasrt-nx's resolve project R1): while sasrt_gpu_diag_depth_words is on.
   if (const std::string words = ::renut::gpu::DepthWordsCensusReport(); !words.empty())
     REXLOG_INFO("{}", words);
@@ -3869,6 +3935,12 @@ void CountLazyWordsNow(int what) {
   if (!Latch().counts)
     return;
   Bump(g_words_lazy[what], 1);
+}
+
+void CountShortDepthResolveNow() {
+  if (!Latch().counts)
+    return;
+  Bump(g_short_depth_resolves, 1);
 }
 
 void CountSkippedResolveNow(bool depth) {

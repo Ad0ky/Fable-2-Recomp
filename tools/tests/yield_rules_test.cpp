@@ -1,11 +1,13 @@
 // Ports 998-1000 (2026-12-26): host test of sdk/include/rex/thread/yield_rules.h: which spin-wait hint yields
 // (switch_spin_hint_every), the smart nap of a low priority Sleep(0) (switch_smart_nap) with WaitOnAddress for
-// svcWaitForAddress, and the limit of an exempt thread's quick yields (switch_yield_exempt_limit).
+// svcWaitForAddress, and the limit of an exempt thread's quick yields (switch_yield_exempt_limit). Port 2550 (2026-12-30): the
+// long run of yields that sleeps now and then (switch_yield_long_run_ms).
 //
 //   C:\devkitPro\msys2\clang64\bin\clang++.exe -O2 -std=c++20 -static -I sdk/include tools/tests/yield_rules_test.cpp -o out/yield_rules_test.exe -lsynchronization
 #include <windows.h>
 #include <synchapi.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <thread>
 
@@ -109,6 +111,47 @@ int main() {
       worker.join();
       Check(made == (min_age != 0), min_age ? "own close: the creator still reads the handle" : "own close, 0: the race as it was");
     }
+  }
+  {
+    // Port 2550. A made-up thread: `turn` ticks of work, then a yield; ticks of 19.2 MHz, gap 100 us, run 50 ms, one sleep a ms.
+    constexpr uint64_t kUs = 19, kMs = 19'200, kGap = 1'920;
+    struct Seen {
+      int sleeps = 0;
+      uint64_t first = 0, last = 0, closest = UINT64_MAX;
+    };
+    auto run = [&](uint64_t turn, uint64_t longer, uint64_t total, uint64_t start, uint64_t break_every = 0) {
+      Seen seen;
+      LongYieldRun state;
+      uint64_t previous = 0, now = start, breaks = 0;
+      while (now - start < total) {
+        now += turn;
+        if (break_every && (now - start) / break_every != breaks) {  // a longer piece of work: the run ends
+          breaks = (now - start) / break_every;
+          now += kGap + 1;
+        }
+        if (LongYieldRunSleeps(state, previous, now, kGap, longer, kMs)) {
+          if (!seen.sleeps++) seen.first = now - start;
+          else seen.closest = std::min(seen.closest, now - seen.last);
+          now += 100 * kUs;
+          state.Slept(now);
+          seen.last = now;
+        }
+        previous = now;
+      }
+      return seen;
+    };
+    for (uint64_t start : {uint64_t(1), uint64_t(1) << 40}) {
+      const Seen polling = run(50 * kUs, 50 * kMs, 1000 * kMs, start);
+      Check(polling.sleeps > 700 && polling.sleeps < 950, "long run: a loop of 50 us turns sleeps about once a millisecond");
+      Check(polling.first > 50 * kMs && polling.first < 52 * kMs, "long run: not before its 50 ms are over");
+      Check(polling.closest > kMs, "long run: a millisecond between a sleep's end and the next");
+      Check(run(50 * kUs, 0, 1000 * kMs, start).sleeps == 0, "long run, 0: never");
+      Check(run(120 * kUs, 50 * kMs, 1000 * kMs, start).sleeps == 0, "long run: turns longer than the gap are work, not polling");
+      Check(run(50 * kUs, 50 * kMs, 1000 * kMs, start, 33 * kMs).sleeps == 0, "long run: waits as long as a frame never sleep");
+    }
+    LongYieldRun fresh;
+    Check(!LongYieldRunSleeps(fresh, 0, uint64_t(1) << 50, kGap, kMs, kMs) && fresh.from == uint64_t(1) << 50,
+          "long run: a thread's first yield only starts one");
   }
   {
     // Port 2031: how often a taken lock is looked at, and that two threads at one lock lose nothing by it

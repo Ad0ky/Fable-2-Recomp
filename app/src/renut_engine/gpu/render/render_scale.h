@@ -111,6 +111,10 @@ struct RenderScale {
     return std::max<uint32_t>(uint32_t(Coord(int32_t(guest))), 1u);
   }
 
+  // Port 2472 (remember-me-nx, mcmxi, cd7ca0589, 2026-12-07): where a row or a column of a guest picture begins in host pixels: 0 stays 0,
+  // which Size makes 1.
+  uint32_t Offset(uint32_t guest) const { return uint32_t(Coord(int32_t(guest))); }
+
   // The scale of ratio numerator / denominator, if it is one of them.
   static bool FromRatio(uint32_t numerator, uint32_t denominator, RenderScale &out) {
     for (uint32_t c = 0; c < kCount; ++c) {

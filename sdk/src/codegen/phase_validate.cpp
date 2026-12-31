@@ -19,6 +19,7 @@
 #include <rex/logging.h>
 
 #include "codegen_logging.h"
+#include "jump_pair_shape.h"  // port 2235 (tested: tools/tests/jump_pair_shape_test.py)
 #include <rex/memory/utils.h>
 
 #include <ppc.h>
@@ -87,6 +88,48 @@ void validateConfigBoundaries(CodegenContext& ctx) {
                       declared, AuthorityName(authority), otherAddr);
     }
   }
+}
+
+// Port 2235: the entries of the functions that save (or load) a whole jump buffer. The graph gives the entry: the code before
+// the first save differs from one runtime to another.
+std::vector<uint32_t> findJumpHalf(CodegenContext& ctx, bool loads) {
+  std::vector<uint32_t> found;
+  for (const SectionView& section : ctx.binary().sections()) {
+    if (!section.executable || !section.data || section.size < 4 * detail::kJumpShapeWords)
+      continue;
+    for (uint32_t at = 0; at <= section.size - 4 * detail::kJumpShapeWords; at += 4) {
+      const uint8_t* data = section.data + at;
+      if (!detail::IsJumpShape([data](uint32_t i) { return load_and_swap<uint32_t>(data + 4 * i); }, loads))
+        continue;
+      const uint32_t address = section.baseAddress + at;
+      const FunctionNode* node = ctx.graph.getFunctionContaining(address);
+      if (!node || address - node->base() > detail::kJumpShapeEntryReach) {
+        REXCODEGEN_WARN("{} by its shape at 0x{:08X}, but no function begins just before it", loads ? "longjmp" : "setjmp", address);
+        continue;
+      }
+      found.push_back(node->base());
+    }
+  }
+  return found;
+}
+
+void findJumpPair(CodegenContext& ctx) {
+  auto& cfg = ctx.Config();
+  if (!cfg.jumpPairByShape)
+    return;
+  const auto choice = detail::ChooseJumpPair(cfg.setJmpAddress, cfg.longJmpAddress, findJumpHalf(ctx, false), findJumpHalf(ctx, true));
+  if (choice.differs)
+    REXCODEGEN_WARN("setjmp_address 0x{:08X} / longjmp_address 0x{:08X}: the function with the C runtime's shape is another one", cfg.setJmpAddress,
+                    cfg.longJmpAddress);
+  if (choice.ambiguous)
+    REXCODEGEN_WARN("more than one setjmp or longjmp by shape: name them in the config (setjmp_address, longjmp_address)");
+  if (choice.half)
+    REXCODEGEN_WARN("only one of setjmp and longjmp is known: a longjmp of this image will not come back to its setjmp (setjmp_address, "
+                    "longjmp_address)");
+  if (choice.taken)
+    REXCODEGEN_INFO("setjmp 0x{:08X} and longjmp 0x{:08X} by their shape (jump_pair_by_shape)", choice.setjmp, choice.longjmp);
+  cfg.setJmpAddress = choice.setjmp;
+  cfg.longJmpAddress = choice.longjmp;
 }
 
 VoidResult validateGraph(CodegenContext& ctx) {
@@ -210,6 +253,7 @@ namespace phases {
 
 VoidResult Validate(CodegenContext& ctx, ProgressReporter* reporter) {
   (void)reporter;
+  findJumpPair(ctx);
   return validateGraph(ctx);
 }
 

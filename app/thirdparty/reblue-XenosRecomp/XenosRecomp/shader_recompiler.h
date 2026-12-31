@@ -46,6 +46,14 @@ struct ShaderRecompiler : StringBuffer
     // "do {" opens (the jump's target) and the jumps that close one with "} while (condition);".
     std::unordered_set<uint32_t> doLabels;
     std::unordered_set<uint32_t> doWhileEnds;
+    // Port 2332 (lp2-nx, ramonDias07): ifs whose then part ends in a conditional jump past the else ("cjmp !p0, ELSE; then; cjmp p0,
+    // MERGE; ELSE: else"), each with a flag of its own number: the opening jump declares it, the exit jump sets it to its own
+    // condition, and at the else label the else part opens under "if (!leftIfN)".
+    std::unordered_map<uint32_t, uint32_t> condExitOpens, condExitJumps, condExitElses;
+    // Port 2333 (lp2-nx, ramonDias07): the fetch constants a vertex shader reads at a texel offset (noteOffsetFetch).
+    uint32_t offsetFetchSlots = 0;
+    void noteOffsetFetch(const TextureFetchInstruction& instr);
+    float offsetNudge(const TextureFetchInstruction& instr) const;  // texels, added to the fetch's offset
 #endif
     uint32_t specConstantsMask = 0;
 

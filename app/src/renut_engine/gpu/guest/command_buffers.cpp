@@ -680,6 +680,7 @@ struct HostCommandBuffer {
   // banjo-nx (2026-12-29): what few ops have, out of the ops' two lines (OpCall::up and ::other name the places).
   std::vector<OpUp> ups;
   std::vector<OpOther> others;  // the clears and resolves, in order
+  std::vector<recorded_view::Cut> cuts;  // banjo-nx (2026-12-30, range_cull.inl): the draws that are to be made in parts (recorded_view::InParts)
   std::vector<u32> runs;        // the command buffers its ops run, in order (CaptureBuffers)
   uint64_t id = 0;  // banjo-nx (2026-10-26): a number per recording (the objects are pooled), for the census
   // banjo-nx (2026-12-30, banjo_renut_exports_told): the number of the exports' memory that its slots were compared with (RecordExtents); 0:
@@ -724,6 +725,7 @@ struct HostCommandBuffer {
     sort_facts.clear();
     ups.clear();
     others.clear();
+    cuts.clear();
     runs.clear();
     export_zone = 0;
   }
@@ -824,6 +826,7 @@ struct DeviceRecording {
   recorded_shaders::Change shaders;
   u32 shader_records = 0, shader_binds = 0;
   recorded_view::Device views;  // banjo-nx (2026-12-30, banjo_renut_view_cull_recorded)
+  recorded_view::Cut cut;        // banjo-nx (2026-12-30, range_cull.inl): the last draw's, if it is to be made in parts
   recorded_objects::Tables tables;  // banjo-nx (2026-12-30, banjo_renut_objects_in_order)
 };
 
@@ -4321,11 +4324,15 @@ struct LeanPlace {
     // banjo-nx (2026-12-30, banjo_renut_view_cull_recorded / A/B 4110): outside the view for its recording. Left out, what its op changed stays
     // gathered here (the hint's fields and chunks, the groups to be uploaded) for the draw behind it, as if one op had brought both.
     constants.view = way.views ? op->call.other : recorded_view::kAsk;
-    if (constants.view > recorded_view::kDrawn) [[unlikely]] {
+    const recorded_view::Cut *cut = nullptr;
+    if (recorded_view::IsInParts(constants.view)) [[unlikely]] {  // banjo-nx (2026-12-30, range_cull.inl)
+      cut = &buffer.cuts[recorded_view::PlaceOf(constants.view)];
+      constants.view = cut->view;
+    } else if (recorded_view::IsOutside(constants.view)) [[unlikely]] {
       g_draw_resources = &resources;
       if (op->call.binding)
         ApplyBindingLocked(op->call.binding);
-      if (LeftOutAsRecordedLocked(call, constants, hint_last != g_draw_side.seq_last || (hint_fields & kFieldTargets), way))
+      if (LeftOutAsRecordedLocked(state, call, constants, hint_last != g_draw_side.seq_last || (hint_fields & kFieldTargets), way))
         continue;
     }
     // The whole hint once a draw (it was written, and emptied behind the draw).
@@ -4349,7 +4356,9 @@ struct LeanPlace {
       ApplyBindingLocked(op->call.binding);  // halo3-nx (2026-11-03)
     if (headers) [[unlikely]]
       SetReplayStackHeaders(StackHeadersOf(buffer, size_t(op - ops)));  // blur-nx (2026-11-10, port 76; its key 215)
-    if (way.direct) [[likely]]
+    if (cut) [[unlikely]]
+      DrawInPartsLocked(state, call, constants, way, *cut);
+    else if (way.direct) [[likely]]
       DrawReplayedLocked(state, call, constants, way);
     else
       DrawStateLocked(state, call, &constants);
@@ -5135,8 +5144,13 @@ void RecordDraw(u32 device_va, const DrawCall &call, u32 up_vertex_bytes, u32 up
   }
   // banjo-nx (2026-12-30, banjo_renut_view_cull_recorded / A/B 4110): whether the view sees it, by the words the replay will put together (the
   // shadow) and the constants set in this recording.
-  op->call.other = RecordedViewOf(set->views, set->shadow, GuestPtr<const u8>(device_va), call, op->vs_set, op->call.shaders[1],
-                                  buffer->shaders.now_records);
+  const u32 view = RecordedViewOf(set->views, set->shadow, GuestPtr<const u8>(device_va), call, op->vs_set, op->call.shaders[1],
+                                  buffer->shaders.now_records, set->cut);
+  op->call.other = view;
+  if (view == recorded_view::kInParts) [[unlikely]] {  // banjo-nx (2026-12-30, range_cull.inl)
+    op->call.other = recorded_view::InParts(u32(buffer->cuts.size()));
+    buffer->cuts.push_back(set->cut);
+  }
 }
 
 void RecordDeferredDraw(u32 device_va, const DrawCall &call, const u8 *scratch, u32 bytes,

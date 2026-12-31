@@ -120,6 +120,7 @@ def flow(nodes, ins, chunks, delta_of, indirect_ok):
         if not called and node.use == lds.ALL and b.startswith('b'):
             called = True
         dead_end = False
+        before = d
         if called:
             delta = None
             if node.call and node.call[1]:
@@ -127,7 +128,7 @@ def flow(nodes, ins, chunks, delta_of, indirect_ok):
             elif indirect_ok:
                 delta = 0
             if delta == 'noreturn':
-                dead_end = True
+                dead_end = not lds.conditional_tail(node)
             elif delta is None or d is None:
                 d = None
             else:
@@ -143,6 +144,8 @@ def flow(nodes, ins, chunks, delta_of, indirect_ok):
                 return None, 'd unknown at #%d (%s %s)' % (i, mn, ops)
             if len(exits) > 1:
                 return None, 'exits disagree %s at #%d (%s %s)' % (sorted(exits), i, mn, ops)
+        if called and d != before and lds.conditional_tail(node):  # port 2236: two ways, two r1's behind one instruction
+            d = None
         st = (d, chain, tuple(sorted(regs.items())))
         for s in node.succ:
             old = state[s]

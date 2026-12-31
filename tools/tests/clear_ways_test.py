@@ -44,12 +44,14 @@ def code(draw, surfaces, header, counts):
              function(surfaces, '[[gnu::noinline]] static void FindColorAliasesLocked('),
              'void ColorAliasesLocked(const HostSurface *s, std::vector<HostSurface *> &out) { if (s->depth) out.clear(); else FindColorAliasesLocked(s, out); }\n',
              function(surfaces, 'void ColorEdramWipedLocked('), function(surfaces, '[[gnu::noinline]] void ClearMeetsLocked('),
+             between(surfaces, 'namespace {\nconstexpr uint32_t kEdramClears', '// A target just built, its image undefined'),  # port 2270
+             function(draw, '[[gnu::always_inline]] inline bool EdramWipedAny('),
              function(draw, 'void NoteSiblingClear('), function(draw, 'plume::RenderRect ScaleRect('),
              'enum PassBit : unsigned {' + between(draw, '\n  kPwMade,', '[[gnu::cold, gnu::noinline]] uint64_t PassWordMake();'),
              PASS_WORD, between(counts, 'struct ClearFrom {', 'struct alignas(64) PassLine'), 'static ClearFrom g_clear_from;\n',
              between(draw, 'struct ClearD3DExtent {', '// Port 1061 (clos2-nx, 2026-12-26): draw.h SetClearStripsLocked. Fewer'),
              function(draw, '[[gnu::noinline]] void ClearWipedLocked('),
-             between(draw, 'void ClearTargets(const Targets &t, u32 flags, const plume::RenderRect &rect, const float color[4], float depth, u32 stencil);\n// The colours, then',
+             between(draw, 'void ClearTargets(const Targets &t, u32 flags, const plume::RenderRect &rect, const float color[4], float depth, u32 stencil);\nvoid EdramWipesBeforeClearLocked(',
                      '\n// dmc_devil-nx (e3cbf45e, its GPU batch items #8 / #56')]
     return PRELUDE + '\n'.join(parts) + MAIN
 
@@ -69,7 +71,10 @@ PRELUDE = r'''
 #include <vector>
 #include "renut_engine/gpu/render/clear_cover_rule.h"
 #include "renut_engine/gpu/render/depth_keep_rule.h"
+#include "renut_engine/gpu/render/edram_wipe_rule.h"
+#include "renut_engine/gpu/render/edram_word.h"
 #include "renut_engine/gpu/render/zcull_clear_rule.h"
+#include "renut_engine/gpu/render/written_channels_rule.h"  // port 2433
 using u32 = uint32_t; using i32 = int32_t; using u8 = uint8_t;
 using namespace renut::gpu;
 static std::vector<uint64_t> g_log;  // what one way did
@@ -90,6 +95,8 @@ struct RenderCommandList {
 };
 }
 #define REXCVAR_GET(n) FLAGS_##n
+#define REXCVAR_DEFINE_BOOL(name, value, ...) static bool FLAGS_##name = value; static Lifecycle life_##name = Lifecycle()  // (port 2358)
+struct Lifecycle { Lifecycle lifecycle(int) { return *this; } }; namespace rex::cvar { struct Lifecycle { static constexpr int kInitOnly = 0; }; }
 #define RGPU_INFO(...) ((void)0)
 struct RenderScale { uint32_t code = 0; bool operator==(const RenderScale &) const = default; int32_t Coord(int32_t v) const { return code ? v * 9 / 10 : v; } };
 struct ClearRect { int32_t x1 = 0, y1 = 0, x2 = 0, y2 = 0; };
@@ -101,13 +108,19 @@ struct Targets {
   HostSurface *colors[4] = {}; uint32_t color_count = 0; HostSurface *depth = nullptr; uint32_t width = 0, height = 0; RenderScale scale;
   uint32_t guest_width = 0, guest_height = 0;
 };
-void SwapTargetBeforeClearLocked(HostSurface *, const plume::RenderRect &) { std::abort(); }  // (its key is off here)
+void SwapTargetBeforeClearLocked(HostSurface *, const plume::RenderRect &, int) { std::abort(); }  // (its key is off here)
 namespace d3d { static uint32_t SurfaceWidth(u32 s) { return s & 0x3FFF; } static uint32_t SurfaceHeight(u32 s) { return s >> 16; } }
 // The switches (a run's own; the rare ones that only ClearTargetsWhole knows stay off).
-static bool k_repeat, k_overlap, k_order, k_zcull, k_restore, k_splits;
+static bool k_repeat, k_overlap, k_order, k_zcull, k_restore, k_splits, k_kept;
+bool EdramWipeKeptOn() { return k_kept; }
+static struct { bool draw_ok = false; } g_uip;
+static bool CascadeIsSourceLocked(const HostSurface *) { return false; } static void CascadeBeforeClearLocked(HostSurface *, u32, bool) {}
+bool EdramClearHeldLocked(const HostSurface *surface, float value[4], uint64_t &seq, bool built = false);
+static void DepthRestoreHeldEndLocked(HostSurface *d, bool) { d->restore_held = nullptr; }
 static bool IsDeko3DSw() { return true; }
 namespace banjo::renut_gpu {
-static bool DrawIntoSwapImageOn() { return false; }  // port 1546: with it on every clear goes the whole way (PassWordMake)
+static bool PassIntoSwapImageOn() { return false; }  // port 1546: with it on every clear goes the whole way (PassWordMake)
+static bool UiIntoSwapImageOn() { return false; }  // banjo_gpu4_ui_into_swap: swap_target_test.py's
 static int g_ab_off_plain = 0;
 static bool ResolveTraceOn() { return false; } static bool EdramClearOverlapOn() { return k_overlap; } static bool WipeOverwrittenOn() { return false; }
 }
@@ -119,8 +132,11 @@ static bool SasrtResolveSplitOn() { return false; } static bool AsuraClearBindsC
 static bool AsuraViewSync32bppOn() { return false; } static bool EdramCarryOn() { return false; } static bool AsuraShadowDirtyRectOn() { return false; } static bool AsuraClearAliases32bppOn() { return false; }
 static bool Mua2ScaledFixed16(const HostSurface *) { return false; }
 static bool FLAGS_renut_clear_split_small_depth = true;
+// banjo-nx (2026-12-30, banjo_gpu3_depth_clear_alone): on for the runs that ask what it does (Alone, below)
+alignas(16) static char g_view_left_out[16];  // port 2358
+static HostSurface *g_pgr3_pending_surface = nullptr; static uint64_t g_depth_clears_alone = 0;
 static uint64_t PingPongClearToken(const float *) { return 0; } static void NoteEdramCarryClearLocked(HostSurface *) {} static uint64_t TextureFrameLocked() { return 0; }
-static int Edram32Kind(const HostSurface *) { return -1; } static uint32_t PackEdram32(int, const float *) { return 0; } static void UnpackEdram32(int, uint32_t, float *) {} static uint32_t PackEdramDepthStencilWord(...) { return 0; }
+static int Edram32Kind(const HostSurface *) { return -1; } static uint32_t PackEdramDepthStencilWord(...) { return 0; }
 static void DepthColorAliasesLocked(const HostSurface *, std::vector<HostSurface *> &out) { out.clear(); }
 static struct { plume::RenderFramebuffer *framebuffer = nullptr; } g_bound;
 struct Stats { plume::RenderCommandList list, *command_list = &list; }; static Stats &State() { static Stats s; return s; }
@@ -148,7 +164,8 @@ static void DepthRestoreBeforeClearLocked(HostSurface *d, u32 flags, bool whole)
 static void DepthHandOverBeforeBindLocked(HostSurface *s, const plume::RenderRect *r, u32 flags) { Log(1005, Id(s), r ? r->right : -1, flags); s->handed = 0; s->generation = ++g_generation; }
 static void HandOverBeforeColorClearLocked(HostSurface *s, const plume::RenderRect &r, bool fills, bool alias) { Log(1006, Id(s), r.right, fills, alias); if (!alias || fills) { s->handed = 0; s->generation = ++g_generation; } }
 static void SasrtWarnStencilOnD32f(const HostSurface *d, bool clear, bool first) { if (first || d->format == plume::RenderFormat::D32_FLOAT) Log(1007, Id(d), clear, first); }
-static uint64_t g_binds; static uint64_t g_bind_fails;
+static struct { uint64_t bind_serial = 0; } g_pass_state; static uint64_t g_alias_clears[2];  // port 2358
+static uint64_t &g_binds = g_pass_state.bind_serial; static uint64_t g_bind_fails;
 static bool BindTargets(const Targets &t, bool depth_writes, u32 mask = 0xFFFFu, bool kept = false) {
   Log(1008, t.color_count, Id(t.colors[0]), Id(t.colors[1]), Id(t.depth), depth_writes, mask, kept);
   for (uint32_t i = 0; i < t.color_count; ++i) t.colors[i]->bound_serial = g_binds;
@@ -164,7 +181,7 @@ PASS_WORD = r'''
 static uint64_t PassWord() {
   uint64_t w = PwBit(kPwMade);
   const auto bit = [&w](PassBit b, bool v) { w |= v ? PwBit(b) : 0u; };
-  bit(kPwClearRepeat, k_repeat); bit(kPwClearRepeatZcull, k_zcull); bit(kPwClearOverlap, k_overlap); bit(kPwStencilOrder, k_order); bit(kPwDepthRestore, k_restore); bit(kPwClearSplits, k_splits);
+  bit(kPwClearRepeat, k_repeat); bit(kPwClearRepeatZcull, k_zcull); bit(kPwClearOverlap, k_overlap); bit(kPwStencilOrder, k_order); bit(kPwDepthRestore, k_restore); bit(kPwClearSplits, k_splits); bit(kPwClearKept, k_kept);
   return w;
 }
 '''
@@ -176,7 +193,7 @@ static void State(std::vector<uint64_t> &out) {
   for (const auto &p : g_surfaces) {
     const HostSurface &s = *p;
     out.insert(out.end(), {uint64_t(Id(&s)), s.generation, s.writes, s.write_seq, s.depth_kept_writes, uint64_t(s.clear_known), s.clear_generation, s.clear_writes, uint64_t(s.stencil_used),
-                           s.rect_clears, uint64_t(s.sibling_known), uint64_t(s.ms_sibling.dest_va), uint64_t(s.ms_sibling.cleared_count), uint64_t(s.edram_wiped), s.blur_wiped_seq,
+                           s.rect_clears, uint64_t(s.sibling_known), uint64_t(s.ms_sibling.dest_va), uint64_t(s.ms_sibling.cleared_count), uint64_t(s.edram_wiped), s.blur_wiped_seq, g_edram_clear_next, g_edram_clears[(g_edram_clear_next + 63) % 64].seq, g_edram_clears[(g_edram_clear_next + 63) % 64].width, g_edram_clears[(g_edram_clear_next + 63) % 64].height,
                            s.edram_wiped_generation, s.edram_wiped_writes, uint64_t(s.clear_depth_known), uint64_t(s.clear_stencil_known), Bits(s.clear_depth), uint64_t(s.clear_stencil),
                            uint64_t(s.handed), uint64_t(s.restore_held != nullptr), s.bound_serial, uint64_t(g_zcull_kept.Stands(&s, s.generation))});
     for (int i = 0; i < 4; ++i) { out.push_back(Bits(s.clear_color[i])); out.push_back(Bits(s.edram_wiped_color[i])); for (int k = 0; k < 4; ++k) out.push_back(uint64_t(s.ms_sibling.cleared[i][k])); }
@@ -189,19 +206,20 @@ static void MakeSurface(std::mt19937_64 &r, HostSurface &s) {
   s.format = s.depth ? (r() % 4 ? plume::RenderFormat::D32_FLOAT_S8_UINT : plume::RenderFormat::D32_FLOAT) : plume::RenderFormat::A;
   // TargetKey: base 0-11, pitch 12-25, guest MSAA 26-27, depth 28, host format from 32
   s.table_key = r() % 13 == 0 ? HostSurface::kNoTableKey : (r() % 3 ? 0 : 1024) | uint64_t(s.width) << 12 | uint64_t(r() % 3) << 26 | uint64_t(s.depth) << 28 | uint64_t(1 + r() % 3) << 32;
+  s.info_word = s.width | u32(s.table_key >> 26 & 3) << 16; s.color_info_word = u32(s.table_key & 0xFFF); s.format_word = 22 + r() % 2;  // port 2270
   s.texture = std::make_unique<plume::RenderTexture>(); s.generation = ++g_generation; s.clear_known = false; s.stencil_used = false; s.handed = 0;
   s.clear_depth_known = s.clear_stencil_known = false; ++g_sasrt_table_epoch;
 }
 static void MakeList() { g_list.clear(); for (auto &s : g_surfaces) if (s->texture && s->table_key != HostSurface::kNoTableKey) g_list.push_back({s->table_key, s.get()}); }
 
 using Step = std::vector<uint64_t>;
-static uint64_t g_seen[8];  // repeats, other views, wiped, many wiped, depth rows, clears the usual way, colour and depth apart without the whole way, strips that wipe
+static uint64_t g_seen[10];  // repeats, other views, wiped, many wiped, depth rows, clears the usual way, colour and depth apart without the whole way, strips that wipe, wipes taken before a clear, depth targets marked
 static bool g_strips_wiped;
 static std::vector<Step> Run(uint64_t seed, bool usual) {
   std::mt19937_64 r(seed);
-  k_repeat = r() % 4; k_overlap = r() % 4; k_order = r() % 2; k_zcull = r() % 2; k_restore = r() % 2; k_splits = r() % 8; fsr3::g_live = r() % 2; g_bind_fails = r() % 97;
+  k_repeat = r() % 4; k_overlap = r() % 4; k_order = r() % 2; k_zcull = r() % 2; k_restore = r() % 2; k_splits = r() % 8; k_kept = r() % 4; fsr3::g_live = r() % 2; g_bind_fails = r() % 97;
   g_surface_write_seq = g_blur_color_write_last = g_clear_repeats = g_clears_whole = g_zcull_clears_kept = g_generation = g_binds = 0; g_sasrt_table_epoch = 1;
-  g_zcull_kept = {}; g_clear_from = {}; g_bound.framebuffer = nullptr; g_surfaces.clear(); g_counts[0] = g_counts[1] = 0;
+  g_zcull_kept = {}; g_clear_from = {}; for (EdramClear &c : g_edram_clears) c = {}; g_edram_clear_next = 0; g_bound.framebuffer = nullptr; g_surfaces.clear(); g_counts[0] = g_counts[1] = 0;
   const int n = 3 + r() % 12;
   for (int i = 0; i < n; ++i) { g_surfaces.push_back(std::make_unique<HostSurface>()); g_surfaces[i]->guest_va = 100 + i; MakeSurface(r, *g_surfaces[i]); }
   MakeList();
@@ -250,7 +268,12 @@ static std::vector<Step> Run(uint64_t seed, bool usual) {
         return false; }();
       {
         const ClearD3DExtent extent(r() % 5 ? 0 : rect.right + 160, r() % 5 ? 0 : rect.bottom + 32);
-        if (usual) { const uint64_t whole_before = g_counts[1]; ClearTargets(t, flags, rect, colour, depth, stencil);
+        if (usual) { const uint64_t whole_before = g_counts[1];
+          std::vector<std::pair<HostSurface *, uint64_t>> marked; for (uint32_t i = 0; i < t.color_count; ++i) if (t.colors[i]->edram_wiped) marked.emplace_back(t.colors[i], t.colors[i]->writes);
+          if (t.depth && t.depth->edram_wiped) marked.emplace_back(t.depth, t.depth->writes);
+          ClearTargets(t, flags, rect, colour, depth, stencil);
+          for (const auto &[m, w] : marked) g_seen[8] += k_kept && m->writes >= w + (((m->depth ? flags & 0x30u : flags & 0xFu) != 0) ? 2 : 1);
+          for (auto &p : g_surfaces) g_seen[9] += k_kept && p->depth && p->edram_wiped;
           g_seen[7] += g_strips_wiped && g_counts[1] == whole_before;
           g_seen[6] += t.depth && t.color_count && (t.depth->scale != t.scale || t.depth->width < t.width || t.depth->height < t.height) && g_counts[1] == whole_before;
           for (uint32_t i = 0; i < t.color_count; ++i) if (flags >> i & 1) { g_seen[1] += t.colors[i]->met_others; g_seen[2] += t.colors[i]->met_wiped_count != 0; g_seen[3] += t.colors[i]->met_wiped_count == HostSurface::kMetMany; }
@@ -266,15 +289,81 @@ static std::vector<Step> Run(uint64_t seed, bool usual) {
   if (usual) { g_seen[0] += g_clear_repeats; g_seen[5] += g_counts[0]; }
   return steps;
 }
+// banjo_gpu3_depth_clear_alone: the same clear with it and without it, of a colour target that holds a resolve or two beside a depth target.
+// A clear of the depth alone must leave the colour target as it is (its resolve, its image, its writes; it is not bound) and do to the depth
+// target, and to all others, what it did; any other clear must be the same in every word.
+static int Alone() {
+  uint64_t left = 0, same = 0;
+  for (uint64_t seed = 1; seed <= 20000; ++seed) {
+    std::vector<uint64_t> log[2], state[2]; bool was[2]; uint64_t alone[2]; HostSurface *colour = nullptr; u32 flags = 0; bool pending = false; uint32_t width = 0, height = 0;
+    std::vector<uint64_t> colour_before, colour_after[2];
+    for (int on = 0; on < 2; ++on) {
+      std::mt19937_64 r(seed);
+      banjo::renut_gpu::g_ab_off_plain = on ? 0 : 4346;
+      k_repeat = r() % 2; k_overlap = false; k_order = r() % 2; k_zcull = r() % 2; k_restore = r() % 2; k_splits = r() % 4; fsr3::g_live = false; g_bind_fails = 98;
+      g_surface_write_seq = g_blur_color_write_last = g_clear_repeats = g_clears_whole = g_zcull_clears_kept = g_generation = g_binds = 0; g_sasrt_table_epoch = 1;
+      g_zcull_kept = {}; g_clear_from = {}; static plume::RenderFramebuffer fb; g_bound.framebuffer = &fb; g_surfaces.clear();
+      for (int i = 0; i < 4; ++i) { g_surfaces.push_back(std::make_unique<HostSurface>()); g_surfaces[i]->guest_va = 100 + i; MakeSurface(r, *g_surfaces[i]); g_surfaces[i]->depth = i >= 2; g_surfaces[i]->scale.code = 0;
+        g_surfaces[i]->format = i >= 2 ? plume::RenderFormat::D32_FLOAT_S8_UINT : plume::RenderFormat::A; g_surfaces[i]->table_key = HostSurface::kNoTableKey; }
+      HostSurface &c = *g_surfaces[0], &d = *g_surfaces[2]; colour = &c;
+      if (r() % 4) { d.width = c.width; d.height = c.height; d.size_word = c.size_word; }  // (else of two sizes: apart, as ever)
+      if (r() % 3 == 0) { d.clear_depth_known = d.clear_stencil_known = true; d.clear_generation = d.generation; d.clear_writes = d.writes; d.clear_depth = 0.0f; d.clear_stencil = 0; }
+      c.handed = 1 + r() % 2; d.handed = r() % 3 == 0; if (r() % 5 == 0) d.restore_held = &d;
+      static const u32 kFlags[] = {0x30, 0x10, 0x20, 0x30, 0x3F, 0x31, 0x0F}; flags = kFlags[r() % 7];
+      pending = r() % 6 == 0; g_pgr3_pending_surface = pending ? &c : nullptr;
+      Targets t; t.colors[t.color_count++] = &c; t.depth = &d; t.width = c.width; t.height = c.height; t.scale = c.scale;
+      if (r() % 6 == 0) t.colors[t.color_count++] = g_surfaces[1].get();
+      plume::RenderRect rect(0, 0, t.width, t.height); if (r() % 3 == 0) rect = plume::RenderRect(r() % 50, r() % 50, 60 + r() % t.width, 60 + r() % t.height);
+      const auto of_colour = [&] { return std::vector<uint64_t>{c.generation, c.writes, c.write_seq, uint64_t(c.handed), uint64_t(c.clear_known), c.bound_serial}; };
+      width = c.width; height = c.height; colour_before = of_colour(); g_log.clear(); const uint64_t before = g_depth_clears_alone;
+      const float colours[4] = {0.5f, 0, 0, 1}; const bool whole_way = !k_splits && (d.width < c.width || d.height < c.height); was[on] = !whole_way && !(d.width < c.width || d.height < c.height);
+      ClearTargets(t, flags, rect, colours, 0.0f, 0);
+      alone[on] = g_depth_clears_alone - before; colour_after[on] = of_colour(); log[on] = g_log; State(state[on]);
+      if (t.color_count > 1) was[on] = false;
+    }
+    const bool want = was[1] && !(flags & 0xF) && !pending;
+    if (alone[0] || alone[1] != want) { std::printf("run %llu: flags %X, %d left alone, %d wanted\n", (unsigned long long)seed, flags, int(alone[1]), int(want)); return 1; }
+    if (!want) { if (log[0] != log[1] || state[0] != state[1]) { std::printf("run %llu: another clear is not as before\n", (unsigned long long)seed); return 1; } ++same; continue; }
+    ++left;
+    if (colour_after[1] != colour_before) { std::printf("run %llu: the colour target was touched\n", (unsigned long long)seed); return 1; }
+    // The depth target's own: everything but what the colour's hand-over and the bind of it make.
+    const auto strip = [&](std::vector<uint64_t> l) {
+      std::vector<uint64_t> o;
+      for (size_t i = 0; i < l.size();) {
+        static const auto length = [](uint64_t k) { return k == 1001 ? 11 : k == 1002 ? 10 : k == 1003 ? 6 : k == 1004 ? 4 : k == 1005 ? 4 : k == 1006 ? 5 : k == 1007 ? 4 : k == 1008 ? 8 : k == 1009 ? 4 : 2; };
+        const size_t n = length(l[i]);
+        if (l[i] == 1008) { o.push_back(1008); o.push_back(l[i + 4]); o.push_back(l[i + 5]); o.push_back(l[i + 7]); }  // the bind: its depth target, whether it writes it, whether the depth is kept
+        else if (l[i] == 1009) { o.push_back(1009); o.push_back(l[i + 2]); o.push_back(l[i + 3]); }
+        else if (l[i] == 1002) { o.insert(o.end(), l.begin() + i, l.begin() + i + n); uint64_t *const rect = &o[o.size() - 3]; rect[0] = std::min<uint64_t>(rect[0], width); rect[1] = std::min<uint64_t>(rect[1], height); }  // (what of it lies in the target)
+        else if (l[i] != 1006) { o.insert(o.end(), l.begin() + i, l.begin() + i + n); if (l[i] == 1003 || l[i] == 1005) { uint64_t &right = o[o.size() - n + (l[i] == 1003 ? 3 : 2)]; right = std::min<uint64_t>(right, width); } }
+        i += n;
+      }
+      return o;
+    };
+    if (strip(log[0]) != strip(log[1])) { std::printf("run %llu: the depth is not cleared as before (flags %X)\n", (unsigned long long)seed, flags);
+      for (int on = 0; on < 2; ++on) { for (uint64_t v : strip(log[on])) std::printf(" %llu", (unsigned long long)v); std::puts(""); } return 1; }
+    const size_t head = 6, each = (state[0].size() - head) / g_surfaces.size();
+    for (size_t i = 0; i < state[0].size(); ++i) {
+      const size_t surface = i < head ? 9 : (i - head) / each, field = i < head ? 0 : (i - head) % each;
+      if (surface == 0 || (surface != 9 && field == 1)) continue;  // (the colour target's own; the images' numbers count up with the hand-overs)
+      if (surface != 9 && (field == 6 || field == 15)) continue;   // (the numbers noted of them)
+      if (state[0][i] != state[1][i]) { std::printf("run %llu: word %zu of target %zu is another\n", (unsigned long long)seed, field, surface); return 1; }
+    }
+  }
+  std::printf("%llu clears of the depth alone left the colour target beside it alone, %llu others were as before\n", (unsigned long long)left, (unsigned long long)same);
+  return left < 3000 || same < 3000;
+}
 int main() {
+  if (Alone()) return 1;
+  banjo::renut_gpu::g_ab_off_plain = 4346;  // (the two ways below: the whole one knows nothing of it)
   for (uint64_t seed = 1; seed <= 3000; ++seed) {
     const auto a = Run(seed, false), b = Run(seed, true);
     for (size_t i = 0; i < a.size(); ++i)
       if (a[i] != b[i]) { size_t k = 0; while (k < a[i].size() && k < b[i].size() && a[i][k] == b[i][k]) ++k;
         std::printf("run %llu, step %zu: the two ways differ at word %zu of %zu / %zu\n", (unsigned long long)seed, i, k, a[i].size(), b[i].size()); return 1; }
   }
-  std::printf("%llu clears by the usual way as by the whole one: %llu repeats left out, %llu with other views, %llu that wipe, %llu more than five, %llu with depth rows, %llu of colour and depth apart, %llu joined from strips that wipe\n",
-              (unsigned long long)g_seen[5], (unsigned long long)g_seen[0], (unsigned long long)g_seen[1], (unsigned long long)g_seen[2], (unsigned long long)g_seen[3], (unsigned long long)g_seen[4], (unsigned long long)g_seen[6], (unsigned long long)g_seen[7]);
+  std::printf("%llu clears by the usual way as by the whole one: %llu repeats left out, %llu with other views, %llu that wipe, %llu more than five, %llu with depth rows, %llu of colour and depth apart, %llu joined from strips that wipe, %llu behind a clear of another view, %llu depth targets marked\n",
+              (unsigned long long)g_seen[5], (unsigned long long)g_seen[0], (unsigned long long)g_seen[1], (unsigned long long)g_seen[2], (unsigned long long)g_seen[3], (unsigned long long)g_seen[4], (unsigned long long)g_seen[6], (unsigned long long)g_seen[7], (unsigned long long)g_seen[8], (unsigned long long)g_seen[9]);
   for (uint64_t s : g_seen) if (s < 100) { std::puts("a case was hardly met"); return 1; }
   return 0;
 }
@@ -305,6 +394,16 @@ MUTANTS = [  # (in ClearTargets, the usual way)
     ('(!d->stencil_used || d->format == plume::RenderFormat::D32_FLOAT)', '!d->stencil_used'),
     ('    d->depth_kept_writes += ClearKeepsDepth(flags);  // port 1179\n', ''),
     ('    DepthHandOverBeforeBindLocked(d, &rect, flags);\n', '    DepthHandOverBeforeBindLocked(d, &rect, 0);\n'),
+    # banjo_gpu3_depth_clear_alone
+    ('t.colors[0] != g_pgr3_pending_surface &&', 'true &&'),
+    ('  return !(flags & 0xF) && (flags & 0x30) && t.depth &&', '  return (flags & 0x30) && t.depth &&'),
+    ('    ++g_depth_clears_alone;\n    return ClearTargetsSplit(t, flags,', '    ++g_depth_clears_alone;\n    return ClearTargetsSplit(t, 0x30,'),
+    ('    ++g_depth_clears_alone;\n    return ClearTargetsSplit(t, flags, rect, color, depth, stencil);\n', '    ++g_depth_clears_alone;\n    return;\n'),
+    ('    ++g_depth_clears_alone;\n    return ClearTargetsSplit(t, flags, rect, color, depth, stencil);\n', '    ++g_depth_clears_alone;\n'),
+    # port 2270 (in ClearTargets alone)
+    ('    if (Pw(pw, kPwClearKept))\n      KeepEdramClearLocked(c, rect, color, true);', '    if (false)\n      KeepEdramClearLocked(c, rect, color, true);'),
+    ('    if (Pw(pw, kPwClearKept)) {', '    if (Pw(pw, kPwClearKept) && !sc) {'),
+    ('  if (EdramWipedAny(t)) [[unlikely]]\n    EdramWipesBeforeClearLocked(t, flags, rect);  // port 2270\n  const auto whole', '  const auto whole'),
 ]
 
 

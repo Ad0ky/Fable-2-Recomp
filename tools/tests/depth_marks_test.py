@@ -83,7 +83,7 @@ struct Deko3DGraphicsPipeline : RenderPipeline {
   Deko3DDepthMarks::Kind markKind = Deko3DDepthMarks::kNone; uint32_t markedNumber = 0, groupNumber[8] = {}, stateNumber = 0, setGroups = 0;
 };
 ''')
-    s = swap(s, '  uint16_t depthMark = 0; void markTargets(const Deko3DTexture *) {} void loseMarks(const Deko3DTexture *, uint64_t) {}\n  void takeMarksOut(const Deko3DTexture *) {} const Deko3DTexture *countsTaken(Deko3DMarkCounts::Plan &) const { return nullptr; } void leaveCounts(const Deko3DTexture *, const RenderRect *, uint32_t);\n', '''  uint16_t depthMark = 0; uint32_t boundState = 0, boundGroups[8] = {};
+    s = swap(s, '  uint16_t depthMark = 0; void markTargets(const Deko3DTexture *) {} void loseMarks(const Deko3DTexture *, uint64_t) {}\n  void takeMarksOut(const Deko3DTexture *) {} const Deko3DTexture *countsTaken(Deko3DMarkCounts::Plan &) const { return nullptr; } void leaveCounts(const Deko3DTexture *, const RenderRect *, uint32_t);\n', '''  uint16_t cover = 0; void bindCover() {}  // (port 2283)\n  uint16_t depthMark = 0; uint32_t boundState = 0, boundGroups[8] = {};
   void setPipelineMarked(const Deko3DGraphicsPipeline *p); void bindMark(); void markTargets(const Deko3DTexture *depth); void loseMarks(const Deko3DTexture *t, uint64_t why); void setStencilReference(uint32_t);
   void takeMarksOut(const Deko3DTexture *); const Deko3DTexture *countsTaken(Deko3DMarkCounts::Plan &) const; void leaveCounts(const Deko3DTexture *, const RenderRect *, uint32_t);
   template <class Draw> bool drawCounting(Draw &&draw, uint32_t count, uint32_t kind); void shareStencil(const Deko3DTexture *); uint32_t nextCounts = 0; uint8_t referenceSet = 0; const Deko3DTexture *condNext = nullptr;
@@ -457,7 +457,7 @@ def source(src):
         's.device->createGraphicsPipeline(desc)', 'make(desc)')))
     world = swap(world, 'struct World {\n', 'static uint32_t g_seed = 0;\nstruct World {\n')
     code += between(text, '    // Port 1978 (renut_taa_marks_shadows; Deko3DMarkCounts): the bound', '    [[gnu::noinline]] static void drawOther(')
-    return stub + 'static Deko3DDepthMarks g_depthMarks; std::atomic<uint64_t> g_deko3dMarks[8] = {}, g_deko3dMarksWhy[8] = {};\n' + code.replace('clearKinds', 'clearKindsNow()') + \
+    return stub + 'template <class T> static void restPlain(T *) {}  // port 2247\nstatic Deko3DDepthMarks g_depthMarks; std::atomic<uint64_t> g_deko3dMarks[8] = {}, g_deko3dMarksWhy[8] = {};\n' + code.replace('clearKinds', 'clearKindsNow()') + \
         marks.replace('static Deko3DDepthMarks g_depthMarks;', '').replace('std::atomic<uint64_t> g_deko3dMarks[8] = {};', '').replace('std::atomic<uint64_t> g_deko3dMarksWhy[8] = {};', '') + world + MAIN
 
 
@@ -491,7 +491,7 @@ def main():
     # The text the program has a stand-in for.
     text = src['text']
     pipeline = function(text, 'void Deko3DCommandList::setPipeline(')
-    at = [pipeline.index(s) for s in ('if (depthMark) [[unlikely]]\n            return setPipelineMarked(p);', 'graphicsPipeline = p;', 'if (sunkStencil & p->stencilEnabled)', 'if (!p->valid)',
+    at = [pipeline.index(s) for s in ('if (uint32_t(depthMark) | cover) [[unlikely]]\n            return cover ? setPipelineCovered(p) : setPipelineMarked(p);', 'graphicsPipeline = p;', 'if (sunkStencil & p->stencilEnabled)', 'if (!p->valid)',
                                       'const bool state = p->stateNumber != boundState;', 'boundState = p->stateNumber;', 'differ = words::Differ(boundGroups, p->groupNumber) & p->setGroups;')]
     check('a pipeline is bound as the stand-in does it', at == sorted(at))
     gives = function(text, 'void Deko3DGiveStateNumbers(')
@@ -507,7 +507,10 @@ def main():
     at = [slot.index(s) for s in ('ReadsStencil(cmd, surface->texture.get());', 'if (surface->stencil_slot != UINT32_MAX)', 'if (said)', 'Deko3DCreateMarkView(surface->texture.get());', 'createTextureView(')]
     check('the renderer says each time that it reads the stencil, also of a view it has (port 1979)', at == sorted(at))
     draws = read('app', 'src', 'renut_engine', 'gpu', 'render', 'draw.cpp')
-    check('and it reads it nowhere else', len(re.findall(r'SurfaceStencilSlotLocked\(', draws)) == 1 and draws.index('SurfaceStencilSlotLocked(surface)') < draws.index('cmd->drawInstanced(3, 1, 0, 0);', draws.index('SurfaceStencilSlotLocked(surface)')))
+    # (port 2631: a resolve of another target's samples asks for that target's, and draws in the same function)
+    reads = [m.start() for m in re.finditer(r'SurfaceStencilSlotLocked\(', draws)]
+    check('and it reads it nowhere else', len(reads) == 2 and draws.index('SurfaceStencilSlotLocked(surface)') in reads and draws.index('SurfaceStencilSlotLocked(under)') in reads and
+          all(draws.index('cmd->drawInstanced(3, 1, 0, 0);', at) < draws.index('\n}\n', at) for at in reads))
     play = function(read('app', 'src', 'renut_engine', 'gpu', 'banjo_renut_record.cpp'), 'void PlayBehind(', '')
     at = [play.index(s) for s in ('NextDrawBehind(cmd)', 'Deko3DMarkCounts::kSaid)', 'Deko3DNextDrawCounts(cmd, number)', 'Deko3DDepthMark(cmd, number)', 'if (image)', 'Deko3DDepthMarksBegin(cmd, image, second != nullptr)', 'Deko3DReadsStencil(cmd, second)', 'Deko3DDepthMarksEnd(')]
     check('the recorded commands are told apart', at == sorted(at))

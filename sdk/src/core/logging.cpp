@@ -172,6 +172,15 @@ REXCVAR_DEFINE_BOOL(log_file_writer, true, "Log",
                     "memory and never waits for the disk (false = spdlog's synchronous rotating file sink)")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
+#ifdef __SWITCH__
+// Port 2594 (MPayne3-nx, maafeu, 2026-12-30): a release has every log off, and then the reason of a stop (REX_FATAL's line, a
+// bad call's registers) went nowhere: its rex_crash.log had the place and not the cause.
+REXCVAR_DEFINE_BOOL(log_critical_in_crash_report, true, "Log",
+                    "Switch, with every log level off: the program's last words before it stops itself (critical lines) are kept in memory and "
+                    "written into rex_crash.log. No file is made and nothing else is logged. false: they are dropped, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+#endif
+
 REXCVAR_DEFINE_INT32(log_file_writer_buffer_kb, 4096, "Log",
                      "log_file_writer: lines waiting for the writer thread beyond this many KB are dropped "
                      "(and counted), never waited for")
@@ -523,8 +532,28 @@ spdlog::level::level_enum ResolveCategoryLevel(const std::string& name) {
 // true once the spdlog thread pool is up (see log_async).
 bool g_async_ready = false;
 
+// Port 2594 (log_critical_in_crash_report): set when every level is off. stderr is kept in memory then and goes into a crash report
+// (sdk/src/ui/switch_crash_hooks.c). Lines below critical are dropped before they are formatted, as with the level off.
+spdlog::sink_ptr g_critical_sink;
+
+#ifdef __SWITCH__
+class CriticalToStderrSink final : public spdlog::sinks::base_sink<std::mutex> {
+ protected:
+  void sink_it_(const spdlog::details::log_msg& msg) override {
+    std::fprintf(stderr, "%.*s\n", int(std::min<size_t>(msg.payload.size(), 1000)), msg.payload.data());
+  }
+  void flush_() override {}
+};
+#endif
+
 // Create a logger and register it
 std::shared_ptr<spdlog::logger> CreateCategoryLogger(const std::string& name) {
+  if (g_critical_sink) {  // port 2594; never an async one: the program stops right after the line
+    auto logger = std::make_shared<spdlog::logger>(name, g_critical_sink);
+    logger->set_level(spdlog::level::critical);
+    spdlog::register_logger(logger);
+    return logger;
+  }
   auto sinks = BuildCategorySinks(name);
   std::shared_ptr<spdlog::logger> logger;
   if (g_async_ready) {
@@ -624,7 +653,8 @@ void InitLogging(const LogConfig& config) {
     for (auto& entry : g_registry) {
       if (!entry.logger)
         continue;
-      entry.logger->set_level(ResolveCategoryLevel(entry.name));
+      const auto level = ResolveCategoryLevel(entry.name);
+      entry.logger->set_level(g_critical_sink && level == spdlog::level::off ? spdlog::level::critical : level);  // port 2594
       entry.logger->flush_on(config.flush_level);
       if (g_config.category_levels.count(entry.name))
         entry.has_explicit_level = true;
@@ -680,6 +710,9 @@ void InitLogging(const LogConfig& config) {
   // blur-nx (2026-11-18): stderr to logs/rex/rex_stderr.log only when something is logged; with every level off it
   // stays in memory and only a crash report carries it (sdk/src/ui/switch_crash_hooks.c).
   if (RexSwitchStderrToFile) RexSwitchStderrToFile(every_level_off ? 0 : 1);
+  // Port 2594: without the crash hooks stderr goes nowhere.
+  if (every_level_off && RexSwitchStderrToFile && REXCVAR_GET(log_critical_in_crash_report))
+    g_critical_sink = std::make_shared<CriticalToStderrSink>();
 #endif
   if (!resolved_path.empty()) {
     const size_t max_size = static_cast<size_t>(REXCVAR_GET(log_max_file_size_mb)) * 1024 * 1024;
@@ -783,6 +816,7 @@ void ShutdownLogging() {
   g_file_sink.reset();
   g_file_writer.reset();
   g_early_sink.reset();
+  g_critical_sink.reset();
   g_extra_sinks.clear();
   g_initialized = false;
   g_early_initialized = false;

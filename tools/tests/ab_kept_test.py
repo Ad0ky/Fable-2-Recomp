@@ -73,7 +73,7 @@ def main():
     for a, b in listed:
         if a < 100000:
             for n in range(a, b + 1):
-                if not re.search(r'(?:[!=]=\s*|AbOff\(\w+(?:\(\))?,\s*|AbTarget\w*\s*=\s*)%d\b' % n, every):
+                if not re.search(r'(?:[!=]=\s*|AbOff\(\w+(?:\(\))?,\s*|\bOff\(\s*|AbTarget\w*\s*=\s*|SwapTargetBeforeClearLocked\([^\n]*,\s*)%d\b' % n, every):
                     print('WRONG: nothing compares', n); bad += 1
     writes = re.findall(r'^.*\bg_ab_off_kept\s*=[^=].*$', every, re.M)
     if len(writes) != 3 or 'g_ab_off_kept = on ? 0 : AbNameOf(part);' not in body(read('banjo_renut_tuning.cpp'), 'void AbApply(int target, bool on)'):

@@ -108,14 +108,19 @@ u32 ConvertFiberToThread_impl(XThread* thread) {
 
   auto* info = ks->LookupFiber(fiber_addr);
   if (info) {
-    info->host_fiber->Destroy();
+    // Port 2441 (farcry3-nx, markaurel13, 2026-11-23, reworked): only the thread's own host fiber goes here. Any other is the
+    // one this code runs on (a fiber made by CreateFiber that converts back or deletes itself): its stack was freed under it,
+    // and the thread's own was forgotten. It stays until the program ends, as a console thread stays on that fiber's stack.
+    if (info->host_fiber && info->host_fiber == thread->main_fiber()) {
+      info->host_fiber->Destroy();
+      // Must null main_fiber_ AFTER Destroy() above to avoid double-free
+      // in ~XThread, which also calls main_fiber_->Destroy() if non-null.
+      thread->set_main_fiber(nullptr);
+    }
     ks->UnregisterFiber(fiber_addr);
   }
 
   kthread->fiber_ptr = 0u;
-  // Must null main_fiber_ AFTER Destroy() above to avoid double-free
-  // in ~XThread, which also calls main_fiber_->Destroy() if non-null.
-  thread->set_main_fiber(nullptr);
   mem->SystemHeapFree(fiber_addr);
 
   return 1;  // TRUE
@@ -277,7 +282,8 @@ void DeleteFiber_entry(mapped_void lpFiber) {
     if (!info->is_thread_fiber && info->guest_stack_bottom) {
       mem->LookupHeap(0x70000000)->Release(info->guest_stack_bottom);
     }
-    if (info->host_fiber) {
+    // (Port 2441: a thread's own host fiber belongs to its XThread, whose end destroyed it a second time.)
+    if (info->host_fiber && !info->is_thread_fiber) {
       info->host_fiber->Destroy();
     }
     ks->UnregisterFiber(fiber_addr);

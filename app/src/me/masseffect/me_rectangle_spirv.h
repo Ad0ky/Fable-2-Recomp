@@ -11,6 +11,8 @@ struct RectangleShader {
   std::vector<uint32_t> words;
   // Original Location, followed by the three new Locations for that input.
   std::vector<std::array<uint32_t, 4>> inputs;
+  // Port 2475: the shader has a vertex number (SV_VertexID); it gets rectangle * 3 + corner.
+  bool vertex_index = false;
 };
 
 // Portable post-VS rectangle expansion, following rexglue's rectangle geometry
@@ -25,6 +27,7 @@ inline RectangleShader ExpandRectangleShader(const std::vector<uint32_t>& s) {
   std::vector<Var> vars;
   std::map<uint32_t, uint32_t> locations, builtins, pointees, private_ptrs;
   std::map<uint32_t, uint32_t> vectors;
+  std::map<uint32_t, bool> ints32;  // 32-bit integer types
   uint32_t entry = 0, void_type = 0, int_type = 0, bool_type = 0, float_type = 0, fn_type = 0;
   size_t functions = 0, first_variable = 0;
   for (size_t i = 5; i < s.size();) {
@@ -34,6 +37,7 @@ inline RectangleShader ExpandRectangleShader(const std::vector<uint32_t>& s) {
     if (op == 19) void_type = s[i+1];
     if (op == 20) bool_type = s[i+1];
     if (op == 21 && s[i+2] == 32 && s[i+3] == 1) int_type = s[i+1];
+    if (op == 21 && s[i+2] == 32) ints32[s[i+1]] = true;
     if (op == 22 && s[i+2] == 32) float_type = s[i+1];
     if (op == 23 && s[i+2] == float_type) vectors[s[i+1]] = s[i+3];
     if (op == 32) { pointees[s[i+1]] = s[i+3]; if (s[i+2] == 6) private_ptrs[s[i+3]] = s[i+1]; }
@@ -54,7 +58,16 @@ inline RectangleShader ExpandRectangleShader(const std::vector<uint32_t>& s) {
   if (!entry || !void_type || !fn_type || !float_type || !functions) return {};
   std::vector<Var> inputs, outputs;
   uint32_t position = 0;
+  // Port 2475 (mirrorsedge-nx, etonedemid, 2026-12-18): a recompiled vertex shader that declares SV_VertexID was
+  // refused here for its built-in input, and its rectangle was not drawn. The input becomes a private variable, and the
+  // wrapper stores the guest's vertex number in it before each of the three calls. That number is rectangle * 3 +
+  // corner: right for a list without indices from vertex 0 (`vertex_index` tells the caller to see to that).
+  Var guest_index{};
   for (const auto& v : vars) {
+    if (v.storage == 1 && !guest_index.id && builtins.count(v.id) && builtins[v.id] == 42 && ints32.count(v.type)) {
+      guest_index = v;
+      continue;
+    }
     if (v.storage == 1) {
       if (builtins.count(v.id) || !locations.count(v.id) || !vectors.count(v.type)) return {};
       inputs.push_back(v);
@@ -80,7 +93,11 @@ inline RectangleShader ExpandRectangleShader(const std::vector<uint32_t>& s) {
       // Inputs converted to Private must be loaded directly, not accessed via
       // an old Input pointer type. Complex interfaces require a separate path.
       for (const auto& v : inputs) if (s[i+3] == v.id) return {};
+      if (guest_index.id && s[i+3] == guest_index.id) return {};
       if (writable.count(s[i+3])) writable[s[i+2]] = true;
+    }
+    if (op == 57 && guest_index.id) {  // a call that takes the input's address has a parameter of the old kind
+      for (uint32_t a = 4; a < n; ++a) if (s[i+a] == guest_index.id) return {};
     }
     if ((op == 62 || op == 63 || op == 64) && !writable.count(s[i+1])) return {};
     i += n;
@@ -98,6 +115,10 @@ inline RectangleShader ExpandRectangleShader(const std::vector<uint32_t>& s) {
   emit(declarations, 32, {input_int_ptr, 1, int_type});
   std::array<uint32_t, 7> ints;
   for (uint32_t k = 0; k < ints.size(); ++k) { ints[k] = id(); emit(declarations, 43, {int_type, ints[k], k}); }
+  if (guest_index.id && !private_ptrs.count(guest_index.type)) {
+    const uint32_t p = id(); private_ptrs[guest_index.type] = p;
+    emit(declarations, 32, {p, 6, guest_index.type});
+  }
   std::map<uint32_t, std::array<uint32_t, 3>> new_inputs;
   for (uint32_t k = 0; k < inputs.size(); ++k) {
     const auto& v = inputs[k];
@@ -132,7 +153,18 @@ inline RectangleShader ExpandRectangleShader(const std::vector<uint32_t>& s) {
     const uint32_t r = id(); emit(wrapper, 169, {type, r, cond, a, b}); return r;
   };
   std::map<uint32_t, std::array<uint32_t, 3>> values;
+  const uint32_t first_guest = guest_index.id
+      ? binary(132, int_type, binary(135, int_type, load(int_type, vertex_index), ints[6]), ints[3]) : 0;
   for (uint32_t c = 0; c < 3; ++c) {
+    if (guest_index.id) {
+      uint32_t number = binary(128, int_type, first_guest, ints[c]);
+      if (guest_index.type != int_type) {
+        const uint32_t value = id();
+        emit(wrapper, 124, {guest_index.type, value, number});
+        number = value;
+      }
+      emit(wrapper, 62, {guest_index.id, number});
+    }
     for (const auto& v : inputs) emit(wrapper, 62, {v.id, load(v.type, new_inputs[v.id][c])});
     emit(wrapper, 57, {void_type, id(), entry});
     for (const auto& v : outputs) values[v.id][c] = load(v.type, v.id);
@@ -184,7 +216,7 @@ inline RectangleShader ExpandRectangleShader(const std::vector<uint32_t>& s) {
     }
     if (i == first_variable) out.insert(out.end(), declarations.begin(), declarations.end());
     const size_t start = out.size();
-    if (op == 71 && new_inputs.count(s[i+1])) {
+    if (op == 71 && (new_inputs.count(s[i+1]) || (guest_index.id && s[i+1] == guest_index.id))) {
       // Input Location and interpolation decorations don't apply to Private.
     } else {
       out.insert(out.end(), s.begin()+i, s.begin()+i+n);
@@ -194,13 +226,14 @@ inline RectangleShader ExpandRectangleShader(const std::vector<uint32_t>& s) {
         out.push_back(vertex_index);
         out[start] = (uint32_t(out.size()-start) << 16) | op;
       } else if (op == 16 && s[i+1] == entry) out[start+1] = new_entry;
-      else if (op == 59 && new_inputs.count(s[i+2])) {
+      else if (op == 59 && (new_inputs.count(s[i+2]) || (guest_index.id && s[i+2] == guest_index.id))) {
         out[start+1] = private_ptrs[pointees[s[i+1]]]; out[start+3] = 6;
       }
     }
     i += n;
   }
   out.insert(out.end(), wrapper.begin(), wrapper.end()); out[3] = next;
+  result.vertex_index = guest_index.id != 0;
   return result;
 }
 

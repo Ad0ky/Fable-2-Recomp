@@ -13,6 +13,12 @@ constexpr bool DrawKeepsDepth(uint32_t depth_control) {
   return !((depth_control & 2u) && (depth_control & 4u) && ((depth_control >> 4) & 7u) != 0u);
 }
 
+// Port 2318 (DI-nx, ramonDias07, 2026-12-30): a pipeline writes depth with the Z test on and Z writes on, as on the console (and in
+// Direct3D and Vulkan). 'needs_test' false: by the write bit alone, as before.
+constexpr bool PipelineWritesDepth(uint32_t depth_control, bool needs_test) {
+  return (depth_control & 4u) && (!needs_test || (depth_control & 2u));
+}
+
 // A clear, by its flags (D3DCLEAR: 0x10 depth, 0x20 stencil, the low bits the colour targets).
 constexpr bool ClearKeepsDepth(uint32_t clear_flags) {
   return !(clear_flags & 0x10u);
@@ -26,6 +32,8 @@ constexpr uint64_t DepthStamp(uint64_t writes, uint64_t kept) {
 
 static_assert(!DrawKeepsDepth(0x16) && !DrawKeepsDepth(0x76) && DrawKeepsDepth(0x06) && DrawKeepsDepth(0x12) &&
               DrawKeepsDepth(0x14) && DrawKeepsDepth(0x01) && !DrawKeepsDepth(0x17));
+static_assert(PipelineWritesDepth(0x16, true) && !PipelineWritesDepth(0x264, true) && PipelineWritesDepth(0x264, false) &&
+              !PipelineWritesDepth(0x12, true) && !PipelineWritesDepth(0x12, false));
 static_assert(ClearKeepsDepth(0x20) && ClearKeepsDepth(0x1) && !ClearKeepsDepth(0x10) && !ClearKeepsDepth(0x3F));
 
 }  // namespace renut::gpu

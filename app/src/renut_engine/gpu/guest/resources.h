@@ -342,6 +342,12 @@ void PrefetchShaderRecordLocked(u32 shader_va, RecordKind kind);
 void PrefetchShaderRecordAt(u32 shader_va);
 void PrefetchShaderBehind(u32 shader_va);
 
+// Port 2451 (renut_adopt_shader_objects): the shader object at 'shader_va' that no call registered, taken up for the draw that asks; null: none
+// there. 'readable': whether guest memory can be read (the draws' own look). Once a frame: those whose memory holds something else are let go.
+using ShaderBytesReadable = bool (*)(const u8 *bytes, size_t size, bool memo);
+ShaderRecord *AdoptGuestShaderLocked(u32 shader_va, RecordKind kind, ShaderBytesReadable readable);
+void CheckAdoptedShadersLocked();
+
 // Drops the host side of an in-place guest shader object, if it has one.
 // Requires State().mutex.
 void ReleaseGuestShaderLocked(u32 shader_va);
@@ -354,7 +360,12 @@ void ReleaseGuestShaderLocked(u32 shader_va);
 // change is queued after that item.
 bool InPlaceShaderEntry(u32 shader_va, RecordKind kind, const ShaderCacheEntry **entry);
 void ForgetInPlaceShader(u32 shader_va);
-void NoteInPlaceShader(u32 shader_va, RecordKind kind, const ShaderCacheEntry *entry);  // RegisterGuestShader's
+void NoteInPlaceShader(u32 shader_va, u32 physical_va, RecordKind kind, const ShaderCacheEntry *entry);  // RegisterGuestShader's
+
+// Port 2322 (renut_own_shader_objects; render/own_shader_rule.h): whether the game has drawn with a shader object it laid out
+// itself, and then, at each draw's hook, the two set on the device made known if they are such objects and new or changed.
+extern std::atomic<bool> g_own_shaders_seen;
+void TakeOwnShaders(u32 device_va);
 
 // Fills a declaration's host input layout and layout hash from its elements.
 void BuildDeclarationLayout(VertexDeclarationRecord &declaration);

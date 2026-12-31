@@ -60,7 +60,7 @@ with tempfile.TemporaryDirectory() as t:
     open(t + '/crtversion.h', 'w').write('/* Visual C++ has this header, a MinGW clang does not */\n')
     for f in ('codec_list.c', 'parser_list.c', 'bsf_list.c'):
         open(t + '/libavcodec/' + f, 'w').write(read(THIRD + '/ffmpeg-overlay/' + f))
-    ids = {'mp3': 'MP3', 'mp3float': 'MP3', 'wmapro': 'WMAPRO', 'wmav2': 'WMAV2', 'xmaframes': 'XMAFRAMES', 'wmv3': 'WMV3'}
+    ids = {'mp3': 'MP3', 'mp3float': 'MP3', 'wmapro': 'WMAPRO', 'wmav2': 'WMAV2', 'xmaframes': 'XMAFRAMES', 'wmv3': 'WMV3', 'vc1': 'VC1'}
     open(t + '/d.c', 'w').write('#include "libavcodec/avcodec.h"\n' + ''.join(
         'AVCodec %s = { .name = "%s", .type = AVMEDIA_TYPE_AUDIO, .id = AV_CODEC_ID_%s };\n' % (n, n[3:-8], ids[n[3:-8]]) for n in names))
     open(t + '/m.c', 'w').write(MAIN)

@@ -11,6 +11,7 @@
 #include "renut_engine/gpu/d3d/d3d_native.h"
 #include "renut_engine/gpu/d3d/d3d_native_setters.h"
 #include "renut_engine/gpu/d3d/code_ahead.h"    // port 1720
+#include "renut_engine/gpu/d3d/format_table.h"  // port 2443
 #include "renut_engine/gpu/d3d/state_census.h"  // port 1640
 #include <rex/latched_switch.h>  // port 459
 #include "renut_engine/gpu/banjo_renut_select.h"  // port 1401: ActiveNow
@@ -1125,6 +1126,27 @@ void InvalidateConstantsAndWait(Device device) {
 // Clear and Resolve
 // ---------------------------------------------------------------------------
 
+}  // namespace renut::gpu::native
+// Port 2443 (gh3_nx, markaurel13, 2026-12-01; 2026-12-30): see format_table.h.
+REXCVAR_DEFINE_BOOL(renut_format_table_check, true, "Renut",
+                    "Renut's renderer: the game's table of texture formats (bits a texel, float depth) is used only where the 64 words at "
+                    "the port's address are one; otherwise the same table made here (a port whose address was wrong got garbage: depth "
+                    "surfaces of 22 MB, sheared targets). Off: whatever lies at the address")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
+namespace renut::gpu::d3d {
+const void *CheckedFormatTable(uint32_t address) {
+  const auto *const table = GuestPtr<const be_u16>(address);
+  if (!table || !REXCVAR_GET(renut_format_table_check) || IsFormatTable([&](uint32_t i) { return u32(u16(table[i])); }))
+    return table;
+  REXLOG_WARN("[d3d] the words at {:08X} are not D3D's table of texture formats: the one made here is used (renut_format_table_check). Find "
+              "the game's address of it for this port",
+              address);
+  return nullptr;
+}
+}  // namespace renut::gpu::d3d
+namespace renut::gpu::native {
+
 namespace {
 
 // Per D3DFORMAT (low 6 bits) its format description; 0xF00 marks a float
@@ -1269,9 +1291,8 @@ void ClearSurface(Device d, u32 flags, i32 target, i32 x1, i32 y1, i32 x2, i32 y
 void SetDepthClear(Device d, u32 parameters, float z, u32 stencil) {
   bool float_depth;
   if (parameters) {
-    const auto *table = GuestPtr<const be_u16>(kFormatTable);
     const auto *p = GuestPtr<const be_u32>(parameters);
-    float_depth = table && p && (u32(table[p[2] & 0x3F]) & 0xF00) != 0;
+    float_depth = p && (d3d::FormatEntryAt<kFormatTable>(p[2]) & 0xF00) != 0;  // (port 2443)
   } else {
     float_depth = (d.H(off::DepthInfo) & 1) != 0;
   }

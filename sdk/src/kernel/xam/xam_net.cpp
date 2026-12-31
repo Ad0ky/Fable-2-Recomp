@@ -13,7 +13,9 @@
 #pragma GCC diagnostic ignored "-Wunused-parameter"
 
 #include <atomic>
+#include <chrono>
 #include <cstring>
+#include <thread>
 
 #include <rex/kernel/xam/wsa_wait_rule.h>  // port 605
 #include <mutex>
@@ -57,6 +59,7 @@
 #endif
 
 REXCVAR_DECLARE(bool, net_offline_sockets);  // system/xsocket.cpp (port 55)
+REXCVAR_DECLARE(bool, xam_offline_answers);  // kernel/xam/xam_locale.cpp (port 2330)
 REXCVAR_DECLARE(bool, net_host_sockaddr_exact);  // system/xsocket.cpp (port 1034)
 // Port 605 (kanelynch-nx, c06723c, 2026-12-06): see NetDll_WSARecvFrom_entry and NetDll_WSAWaitForMultipleEvents_entry.
 REXCVAR_DEFINE_BOOL(net_overlapped_exact, true, "Kernel",
@@ -71,6 +74,19 @@ REXCVAR_DEFINE_BOOL(net_overlapped_exact, true, "Kernel",
 REXCVAR_DEFINE_BOOL(net_select_empty_invalid, true, "Kernel",
                     "NetDll_select with no socket in any set answers -1 with WSAEINVAL at once, as Winsock does. false: "
                     "the host's select is asked (on the Switch it sleeps for the time given, with none for ever)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// Port 2313 (DI-nx, ramonDias07, 2026-12-30): select_set.h. Dead Island's network thread calls select with three empty sets and 20 ms as
+// its pause between two rounds. Answered at once, as on the console, the loop goes round 190,000 times a second and keeps a core.
+REXCVAR_DEFINE_BOOL(net_select_empty_wait, false, "Kernel",
+                    "NetDll_select with no socket in any set sleeps the time it was given (100 ms at most) before it answers "
+                    "WSAEINVAL, for a game whose thread takes that for its pause and else spins on a core (Dead Island). Off: "
+                    "the console answers at once, and another game's thread would be late by that time. Needs "
+                    "net_select_empty_invalid");
+// Port 2440 (farcry3-nx): select_set.h.
+REXCVAR_DEFINE_BOOL(net_select_offline_sleeps, true, "Kernel",
+                    "NetDll_select with a time given and only sockets that have no descriptor of the host (offline ones) sleeps that "
+                    "time and answers 0 itself. false: the host's select is asked with no descriptor (on the Switch a call of its "
+                    "network service)")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DECLARE(bool, mw3_xgi_session_info);  // kernel/xam/apps/xgi_app.cpp (port 528)
 
@@ -230,6 +246,20 @@ u32 NetDll_XNetStartup_entry(u32 caller, ppc_ptr_t<XNetStartupParams> params) {
   }
   */
 
+  return 0;
+}
+
+// Port 2330 (LP2-nx and LP3-nx, ramonDias07, 2026-12-30): two bare stubs, whose answer was their first argument (the caller, 1: an error).
+// Lost Planet 2 and 3 start the network with XNetStartupEx: the same as XNetStartup, with the version the title asks for. The system link
+// port is 3074 and was never written. xam_offline_answers = false: the answers as before.
+u32 NetDll_XNetStartupEx_entry(u32 caller, ppc_ptr_t<XNetStartupParams> params, u32 version) {
+  static const bool on = REXCVAR_GET(xam_offline_answers);
+  return on ? NetDll_XNetStartup_entry(caller, params) : caller;
+}
+u32 NetDll_XNetGetSystemLinkPort_entry(u32 caller, mapped_u16 port) {
+  static const bool on = REXCVAR_GET(xam_offline_answers);
+  if (!on) return caller;
+  if (port) *port = 3074;
   return 0;
 }
 
@@ -1153,6 +1183,11 @@ i32 NetDll_select_entry(i32 caller, i32 nfds, ppc_ptr_t<x_fd_set> readfds,
     host_exceptfds.Store(&native_exceptfds);
   }
   if (SelectOfNothing(host_readfds.count, host_writefds.count, host_exceptfds.count) && REXCVAR_GET(net_select_empty_invalid)) {
+    if (REXCVAR_GET(net_select_empty_wait)) [[unlikely]] {  // port 2313
+      const auto time = [&](int i) { return timeout_ptr ? int32_t(timeout_ptr.as_array<int32_t>()[i]) : 0; };
+      if (const uint32_t nap = SelectOfNothingNap(bool(timeout_ptr), time(0), time(1)))
+        std::this_thread::sleep_for(std::chrono::microseconds(nap));
+    }
     XThread::SetLastError(kWsaEInval);  // port 2074; the guest's sets stay as they are
     return -1;
   }
@@ -1169,8 +1204,16 @@ i32 NetDll_select_entry(i32 caller, i32 nfds, ppc_ptr_t<x_fd_set> readfds,
   if (REXCVAR_GET(net_host_sockaddr_exact)) {
     nfds = host_exceptfds.Highest(host_writefds.Highest(host_readfds.Highest(0)));
   }
-  int ret = select(nfds, readfds ? &native_readfds : nullptr, writefds ? &native_writefds : nullptr,
-                   exceptfds ? &native_exceptfds : nullptr, timeout_in);
+  int ret = 0;
+  const int host_descriptors = host_exceptfds.Highest(host_writefds.Highest(host_readfds.Highest(0)));
+  if (const int64_t rest = SelectOnlySleeps(host_descriptors, timeout_in != nullptr, timeout_in ? timeout.tv_sec : 0,
+                                            timeout_in ? timeout.tv_usec : 0);
+      rest >= 0 && REXCVAR_GET(net_select_offline_sleeps)) {  // port 2440 (the native sets are empty: so are the guest's below)
+    if (rest) rex::thread::Sleep(std::chrono::microseconds(rest));
+  } else {
+    ret = select(nfds, readfds ? &native_readfds : nullptr, writefds ? &native_writefds : nullptr,
+                 exceptfds ? &native_exceptfds : nullptr, timeout_in);
+  }
   if (ret < 0 && REXCVAR_GET(net_host_sockaddr_exact)) {
     XThread::SetLastError(rex::net::last_error_wsa());
   }
@@ -1405,7 +1448,7 @@ REX_EXPORT_STUB(__imp__NetDll_XNetDnsReverseLookup);
 REX_EXPORT_STUB(__imp__NetDll_XNetDnsReverseRelease);
 REX_EXPORT_STUB(__imp__NetDll_XNetGetBroadcastVersionStatus);
 REX_EXPORT_STUB(__imp__NetDll_XNetGetConnectStatus);
-REX_EXPORT_STUB(__imp__NetDll_XNetGetSystemLinkPort);
+REX_EXPORT(__imp__NetDll_XNetGetSystemLinkPort, rex::kernel::xam::NetDll_XNetGetSystemLinkPort_entry)  // port 2330
 REX_EXPORT_STUB(__imp__NetDll_XNetGetXnAddrPlatform);
 REX_EXPORT_STUB(__imp__NetDll_XNetInAddrToServer);
 REX_EXPORT(__imp__NetDll_XNetQosGetListenStats, rex::kernel::xam::NetDll_XNetQosGetListenStats_entry)  // port 528
@@ -1414,7 +1457,7 @@ REX_EXPORT(__imp__NetDll_XNetRegisterKey, rex::kernel::xam::NetDll_XNetRegisterK
 REX_EXPORT_STUB(__imp__NetDll_XNetReplaceKey);
 REX_EXPORT_STUB(__imp__NetDll_XNetServerToInAddr);
 REX_EXPORT_STUB(__imp__NetDll_XNetSetOpt);
-REX_EXPORT_STUB(__imp__NetDll_XNetStartupEx);
+REX_EXPORT(__imp__NetDll_XNetStartupEx, rex::kernel::xam::NetDll_XNetStartupEx_entry)  // port 2330
 REX_EXPORT_STUB(__imp__NetDll_XNetTsAddrToInAddr);
 REX_EXPORT_STUB(__imp__NetDll_XNetUnregisterInAddr);
 REX_EXPORT(__imp__NetDll_XNetUnregisterKey, rex::kernel::xam::NetDll_XNetUnregisterKey_entry)  // port 528

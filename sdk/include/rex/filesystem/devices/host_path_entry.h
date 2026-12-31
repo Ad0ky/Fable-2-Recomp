@@ -110,6 +110,8 @@ class HostPathEntry : public Entry {
   std::unique_ptr<memory::MappedMemory> OpenMapped(memory::MappedMemory::Mode mode, size_t offset,
                                                    size_t length) override;
   void update() override;
+  // Port 2592: the size after a write or a cut in memory (the card does not have it yet).
+  void KnownSize(size_t size);
   bool SetAttributes(uint64_t attributes) override;
   // Port 548 (fnxf_xiii-2): the timestamps of an entry made from a quick listing, from the disk (once).
   void LoadTimes() override;

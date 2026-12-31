@@ -55,7 +55,20 @@ if (-not $Original) {
 }
 $env:BANJO_HLSL_OVERRIDE = $early
 $env:BANJO_DEKO3D_SPIRV_DIR = $spirv
-& $exe $dump (Join-Path $work "shader_cache_deko3d.cpp") $common
+# Port 2476 (remember-me-nx, mcmxi, 2026-12-15): the DirectX shader compiler crashes now and then on a long run
+# (0xC0000005: a negative exit code here). The next try goes on with the shaders that are not finished ($spirv is new for
+# each run of this script, so what is in it is of these inputs). RENUT_SHADER_TRIES=1: one try, as before.
+$env:BANJO_SPIRV_RESUME = "1"
+$tries = 32
+if ($env:RENUT_SHADER_TRIES -match '^[1-9][0-9]?$') { $tries = [int]$env:RENUT_SHADER_TRIES }
+for ($try = 1; $try -le $tries; $try++) {
+    & $exe $dump (Join-Path $work "shader_cache_deko3d.cpp") $common
+    if ($LASTEXITCODE -ge 0 -or $LASTEXITCODE -eq -1073741510) { break }  # (0xC000013A: Ctrl+C)
+    # A translator built with DXIL keeps nothing to go on from.
+    if (-not (Get-ChildItem $spirv -Filter "*.try" | Select-Object -First 1)) { break }
+    Write-Host ("The shader compiler crashed (0x{0:X8}), try {1} of {2}: going on." -f $LASTEXITCODE, $try, $tries)
+}
+Remove-Item Env:\BANJO_SPIRV_RESUME
 if ($LASTEXITCODE -ne 0) { throw "XenosRecomp (deko3d SPIR-V) failed" }
 Remove-Item Env:\BANJO_HLSL_OVERRIDE; Remove-Item Env:\BANJO_DEKO3D_SPIRV_DIR
 Push-Location $root

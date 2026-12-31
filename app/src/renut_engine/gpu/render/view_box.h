@@ -51,7 +51,8 @@ struct Value {
 // largest value of w + x, w - x, w + y, w - y, w, z and w - z over the box, below 0 where all of it is past.
 constexpr uint32_t kNearFar = 32 | 64;
 template <class Constant, class Boolean>
-inline uint32_t SidesPast(const position_program::Program &p, const Box &box, Constant &&constant, Boolean &&boolean, float *how_far = nullptr) {
+inline uint32_t SidesPast(const position_program::Program &p, const Box &box, Constant &&constant, Boolean &&boolean, float *how_far = nullptr,
+                          detail::Value *exported = nullptr) {  // (port 2281: 'exported' gets the register the position is exported from)
   using namespace detail;
   Value regs[Program::kRegisters];
   regs[0].lane[0] = V4{1, 0, 0, 0};
@@ -229,6 +230,8 @@ inline uint32_t SidesPast(const position_program::Program &p, const Box &box, Co
   }
 
   const Value &position = regs[p.x >> 2];
+  if (exported)
+    *exported = position;
   const V4 x = position.lane[p.x & 3], y = position.lane[p.y & 3], w = position.lane[p.w & 3];
   const V4 center = {box.center[0], box.center[1], box.center[2], 1.0f}, extent = {box.extent[0], box.extent[1], box.extent[2], 0.0f};
   const auto most = [&](V4 plane) { return Sum(plane * center + Abs(plane) * extent); };  // its largest value over the box

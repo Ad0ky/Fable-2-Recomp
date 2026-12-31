@@ -10,6 +10,7 @@ of some fifty operations on a fresh list and every pair of layouts at every stag
                                                            not zero): for a change of the code that is to change no word (port 1450)
   python tools/tests/deko3d_words_test.py --write          expected.txt again, after a change that is meant to change them"""
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -48,6 +49,18 @@ def shortOfMemory(tmp, name, enough, steps):  # port 2026: blocks of the lists' 
         sys.exit('deko3d_words_test: without the spare blocks a list gets through as well: this proves nothing')
 
 
+def decompressedWhole(tmp, name, steps):  # port 2353: a depth image is decompressed whole, whatever the draws' scissor
+    exe, cut = os.path.join(tmp, name + '.exe'), {}
+    for on in '1', '0':
+        r = subprocess.run([exe, '1', '20', str(steps)], capture_output=True, text=True, env=dict(ENV, PLUME_TEST_WHOLE=on))
+        if r.returncode:
+            sys.exit('deko3d_words_test: decompressions: %s' % (r.stderr.strip() or r.returncode))
+        cut[on] = [int(x) for x in re.search(r'decompressed whole (\d+), cut (\d+)', r.stderr).groups()]
+    print('depth images decompressed: %d whole and %d cut by the scissor; without port 2353 %d and %d' % (*cut['1'], *cut['0']))
+    if cut['1'][1] or cut['1'][0] < 100 or cut['0'][1] < 100:
+        sys.exit('deko3d_words_test: a depth image is decompressed in part, or this proves nothing')
+
+
 def words(tree, tmp, name, lists, steps, crosses, more=()):
     plume = os.path.join(tree, 'app', 'thirdparty', 'plume').replace('\\', '/')
     exe = os.path.join(tmp, name + '.exe')
@@ -84,6 +97,7 @@ with tempfile.TemporaryDirectory() as tmp:
         a, (b, n) = open(EXPECTED).read().split('\n')[:-1], words(ROOT, tmp, 'this', 60, 1500, 2)
         opaque(tmp, 'this')
         shortOfMemory(tmp, 'this', b, 1500)
+        decompressedWhole(tmp, 'this', 1500)
         print(n)
 wrong = [y for x, y in zip(a, b) if x != y]
 ok = not wrong and len(a) == len(b)

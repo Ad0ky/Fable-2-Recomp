@@ -234,8 +234,8 @@ def main():
     case = body(play, '    case kD3DrawStreams: {', '    ').replace('list->DL::', 'list->')
     source = PRE.replace('@RANGE@', ranges).replace('@STAGE@', stage).replace('@EMIT@', emit).replace('@RENDER@', render) + MAIN.replace('@CASE@', case)
     # In the program the one command stands where the draw's stood: nothing between the streams' choice and it may leave.
-    for start, end in (('draw_streams = MeshStreamsNew(declaration->layout', 'EmitFastDraw(cmd, geometry, whole, base_draw, whole_place, fw, ft, draw_streams)'),
-                       ('draw_streams = MeshStreamsNew(layout', 'EmitFastDraw(cmd, geometry, whole, base_draw, whole_place, fw, ft, draw_streams)')):
+    for start, end in (('draw_streams = MeshStreamsNew(declaration->layout', 'EmitFastDraw(cmd, geometry, whole, base_draw, whole_place, fw, ft, draw_streams, '),
+                       ('draw_streams = MeshStreamsNew(layout', 'EmitFastDraw(cmd, geometry, whole, base_draw, whole_place, fw, ft, draw_streams, ')):
         i = draw.index(start)
         between = draw[i:draw.index(end, i)]
         # (the ways that bind each stream by itself come before in the text's 'else', and leave with none chosen)

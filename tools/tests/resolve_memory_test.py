@@ -129,6 +129,7 @@ void MaskedDesc(const TextureFetch &f, u32 (&out)[6]) { std::memcpy(out, f.dword
 void UnlinkResolvePointersLocked(const HostTexture &t) { g_resolve_targets.erase_value(const_cast<HostTexture *>(&t)); }
 void BumpTextureBindings(const HostTexture &) {}
 void BumpTexturePage(u32) {}
+void NoteTextureMemoryLocked(const u32 (&)[6]) {}  // port 2557 (freed_memory_rule_test.cpp)
 void ResolvePageChangedLocked(u32) {}
 void ReleaseHostTextureLocked(u32 va, bool) {
   if (auto it = g_textures.find(va); it != g_textures.end())

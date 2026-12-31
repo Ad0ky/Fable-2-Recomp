@@ -21,6 +21,7 @@ typedef uint32_t Result;
 typedef uint32_t Handle;
 typedef uint32_t u32;
 typedef uint64_t u64;
+typedef int32_t s32;
 typedef uint8_t u8;
 struct VirtmemReservation { int x; };
 struct MemoryInfo { u64 addr, size; u32 type, attr, perm, ipc, dev, pad; };
@@ -51,13 +52,65 @@ void reset() {
 }
 }  // namespace fake
 
-static Handle envGetOwnProcessHandle() { return 7; }
+// Port 2510: how the program was started, and a kernel that does not take the pseudo-handle for a map (a console's).
+namespace fake {
+Handle loader = 7;            // the loader's process handle, 0 without one
+bool nso = false;
+u64 program = 0;
+bool refuses_pseudo = false;
+int ipc_fails = 0;            // 1: no session, 2: the request is refused, 3: no handle comes with it
+int sessions = 0, open = 0;   // made, and not closed yet
+Handle last = 0;              // the handle of the last map asked for
+bool taken(Handle h) { last = h; return h == loader || h == 9 || (h == CUR_PROCESS_HANDLE && !refuses_pseudo); }
+}  // namespace fake
+static Handle envGetOwnProcessHandle() { return fake::loader; }
+static bool envIsNso() { return fake::nso; }
+struct HipcMetadata { u32 type, num_copy_handles; };
+struct HipcRequest { Handle* copy_handles; };
+struct HipcParsedRequest { HipcMetadata meta; HipcRequest data; };
+static HipcMetadata g_message;
+static Handle g_copied[1];
+static HipcRequest FakeRequest(HipcMetadata m) { g_message = m; return {g_copied}; }
+#define hipcMakeRequestInline(base, ...) FakeRequest((HipcMetadata){__VA_ARGS__})
+static HipcParsedRequest hipcParseRequest(void*) {  // the kernel makes a real handle of the copied pseudo-handle
+  if (g_copied[0] == CUR_PROCESS_HANDLE) g_copied[0] = 9;
+  return {g_message, {g_copied}};
+}
+struct Thread { void (*run)(void*); void* arg; bool started, done; };
+static Thread* g_thread = nullptr;
+static bool g_client_open = false;
+static Result svcCreateSession(Handle* server, Handle* client, bool, u64) {
+  if (fake::ipc_fails == 1) return 0xE001;
+  ++fake::sessions, fake::open += 2, g_client_open = true;
+  *server = 20, *client = 21;
+  return 0;
+}
+static Result svcCloseHandle(Handle h) { --fake::open; if (h == 21) g_client_open = false; return 0; }
+static Result svcReplyAndReceive(int32_t*, const Handle*, int32_t n, Handle, u64 timeout) {
+  if (timeout == ~0ull) std::abort();                   // never without an end
+  return n && (g_client_open && !fake::ipc_fails) ? 0 : n && fake::ipc_fails == 3 ? 0 : 0xF601;
+}
+static Result threadCreate(Thread* t, void (*run)(void*), void* arg, void*, size_t, int, int) { *t = {run, arg}; g_thread = t; return 0; }
+static Result threadStart(Thread* t) { t->started = true; return 0; }
+static Result svcSendSyncRequest(Handle) {
+  if (fake::ipc_fails == 2) return 0xF601;
+  if (fake::ipc_fails == 3) g_message.num_copy_handles = 0;
+  g_thread->run(g_thread->arg);
+  g_thread->done = true;
+  return 0;
+}
+static Result threadWaitForExit(Thread* t) {
+  if (!t->done) { if (g_client_open) std::abort(); t->run(t->arg); }  // the session open: it would wait on
+  return 0;
+}
+static Result threadClose(Thread*) { return 0; }
 static void virtmemLock() {}
 static void virtmemUnlock() {}
 static u8* g_fake_tls = nullptr;  // port 1300: the main thread's local page while the window is looked for
 static void* armGetTls() { static thread_local int me; return g_fake_tls ? static_cast<void*>(g_fake_tls) : &me; }
-enum { InfoType_AslrRegionAddress = 12, InfoType_AslrRegionSize = 13 };
+enum { InfoType_AslrRegionAddress = 12, InfoType_AslrRegionSize = 13, InfoType_ProgramId = 18 };
 static Result svcGetInfo(u64* out, u32 type, Handle, u64) {
+  if (type == InfoType_ProgramId) { *out = fake::program; return 0; }  // port 2510
   *out = type == InfoType_AslrRegionAddress ? 0x8000000ull : 0x7FF8000000ull;  // a 39-bit address space
   return 0;
 }
@@ -99,7 +152,15 @@ static Result svcQueryMemory(MemoryInfo* mi, u32*, u64 a) {
   mi->type = fake::pages.count(a & ~0xFFFull) ? 0x10 : MemType_Unmapped;
   return 0;
 }
-static Result svcMapProcessMemory(void* dst, Handle, u64 src, u64 len) {
+static Result svcMapProcessMemory(void* dst, Handle from, u64 src, u64 len) {
+  if (!fake::taken(from)) return 0xE401;                                     // port 2510: before anything else
+  if (src >> 48) return 0xDC01;  // no address of a program (this host's own have up to 47 bits): refused before any memory is looked at
+  if (src >= 0x4000000000ull && src < g_next && !fake::pages.count(src)) {  // nothing is mapped there
+    if (from != CUR_PROCESS_HANDLE) return 0xD401;
+    std::printf("the emulator ends here: a map from a page that is not mapped\n");  // (Ryujinx, F109 of 31 December 2026)
+    std::fflush(stdout);
+    std::_Exit(3);
+  }
   ++fake::maps;
   if (fake::never) return 0xCE01;
   if (fake::short_for > 0) { --fake::short_for; return 0xCE01; }
@@ -111,7 +172,8 @@ static Result svcMapProcessMemory(void* dst, Handle, u64 src, u64 len) {
   if (fake::short_after > 0) --fake::short_after;
   return 0;
 }
-static Result svcUnmapProcessMemory(void* dst, Handle, u64, u64 len) {
+static Result svcUnmapProcessMemory(void* dst, Handle from, u64, u64 len) {
+  if (!fake::taken(from)) return 0xE401;
   ++fake::unmaps;
   if (fake::unmap_short_for > 0) { --fake::unmap_short_for; return 0xCE01; }
   const u64 d = reinterpret_cast<u64>(dst);
@@ -128,6 +190,20 @@ static void CountedFree(void* p) { fake::frees += p != nullptr; _aligned_free(p)
 static void CountedFree(void* p) { fake::frees += p != nullptr; std::free(p); }
 #endif
 #define free CountedFree
+namespace fake {
+size_t largest = 0;     // port 2431: the heap's largest free piece (0: any size), and what is left of it all
+size_t left = 0;
+int asked_for = 0;      // the pressure callback's calls; at the tenth there is memory again
+bool gives_back = false;
+}  // namespace fake
+static void* FakeMemalign(size_t a, size_t n) {
+  if (fake::largest) {
+    if (n > fake::largest || n > fake::left) return nullptr;
+    fake::left -= n;
+  }
+  return memalign(a, n);
+}
+#define memalign FakeMemalign
 
 #include "guest_memory_cut.inc"
 
@@ -162,7 +238,67 @@ static Outcome Access(u64 a, bool atomic = false, bool page_faults = false) {
   return kForEver;
 }
 
+// Port 2510: which handle the maps name, and when the views are filled, by how the program was started and what the kernel takes.
+static int Handles() {
+  constexpr size_t kView = 0x20000000;
+  struct Case {
+    const char* name;
+    Handle loader; bool nso; u64 program; bool refuses; int ipc_fails; bool key;
+    uint32_t asked;     // RexGmPseudoHandleResult
+    bool made;          // a handle of our own
+    bool eager;
+    bool works;         // the game's memory is there
+  };
+  constexpr uint32_t kNot = 0xFFFFFFFFu;
+  constexpr u64 kTitle = 0x05D6EA1333487000ull;
+  const Case cases[] = {
+      {"with a loader (every console start so far)", 7, false, kTitle, true, 0, true, kNot, false, false, true},
+      {"a forwarder: a loader's handle too", 7, true, kTitle, true, 0, true, kNot, false, false, true},
+      {"an NRO in an emulator that takes the pseudo-handle", 0, true, 0, false, 0, true, 0xDC01, false, true, true},
+      {"an NRO in an emulator that refuses it", 0, true, 0, true, 0, true, 0xE401, true, true, true},
+      {"an installed title on a console", 0, true, kTitle, true, 0, true, 0xE401, true, false, true},
+      {"an installed title in an emulator that takes it", 0, true, kTitle, false, 0, true, 0xDC01, false, true, true},
+      {"no session to be had", 0, true, kTitle, true, 1, true, 0xE401, false, true, false},
+      {"the request refused", 0, true, kTitle, true, 2, true, 0xE401, false, true, false},
+      {"no handle in the request", 0, true, kTitle, true, 3, true, 0xE401, false, true, false},
+      {"the key off", 0, true, kTitle, true, 0, false, kNot, false, true, false},
+  };
+  for (const Case& c : cases) {
+    fake::reset();
+    fake::pages.clear();
+    fake::loader = c.loader, fake::nso = c.nso, fake::program = c.program, fake::refuses_pseudo = c.refuses;
+    fake::ipc_fails = c.ipc_fails, fake::sessions = fake::open = 0;
+    g_self_handle = INVALID_HANDLE, g_self_handle_rc = g_pseudo_handle_rc = kNot, g_faults_without_loader = false;  // a new process
+    g_copied[0] = 0;
+    const int failed = g_failed;
+    RexGmSetSelfHandle(c.key);
+    u8* const base = RexGmInit(0x40000000);
+    CHECK(base && fake::pages.empty());                          // the question leaves nothing behind
+    CHECK(RexGmPseudoHandleResult() == c.asked);
+    CHECK(RexGmSelfHandleResult() == (c.made ? 0u : c.asked == 0xE401 ? RexGmSelfHandleResult() : kNot));
+    CHECK((g_self_handle == 9) == c.made && (c.made || c.asked != 0xE401 || RexGmSelfHandleResult() != 0));
+    CHECK(RexGmEagerViews() == c.eager);
+    CHECK(fake::open == 0 && fake::sessions == int(c.asked == 0xE401 && c.ipc_fails != 1));
+    RexGmAddView(base, 0, kView);
+    RexGmAddView(base + kView, 0, kView);
+    CHECK(RexGmCommit(0x400000, 0x400000, REX_GM_WRITE));
+    CHECK(fake::pages.size() == (c.eager && c.works ? 2048u : 0u));  // both views at once, or none yet
+    const u64 at = reinterpret_cast<u64>(base) + 0x400010;
+    if (c.works) {
+      CHECK(Access(at) == kThere && Access(at + kView) == kThere);
+      CHECK(fake::last == (c.loader ? c.loader : c.made ? 9u : u32(CUR_PROCESS_HANDLE)));
+    }
+    std::printf("  %s: %s\n", c.name, g_failed == failed ? "ok" : "FAILED");
+    RexGmShutdown();
+  }
+  return g_failed;
+}
+
 int main(int argc, char** argv) {
+  if (argc > 1 && std::strcmp(argv[1], "handles") == 0) {  // port 2510 (self_handle_test.py)
+    RexGmSetHealHoles(true, 0);
+    return Handles() != 0;
+  }
   const bool heal = !(argc > 1 && std::strcmp(argv[1], "old") == 0);
   constexpr size_t kView = 0x20000000;
   RexGmSetHealHoles(heal, 0);
@@ -415,6 +551,40 @@ int main(int argc, char** argv) {
     CHECK(RexGmDecommit(kFirst, kSpan));
   }
   RexGmSetProtectRuns(true);
+
+  // Port 2431: a heap in pieces, then an empty one.
+  {
+    fake::reset();
+    RexGmSetPressureCallback([] {
+      if (++fake::asked_for == 10 && fake::gives_back) fake::left = 0x1000000;
+    });
+    const auto figures = [](int which) {
+      uint64_t f[3];
+      RexGmCommitFallbacks(&f[0], &f[1], &f[2]);
+      return f[which];
+    };
+    const size_t before = RexGmCommittedBytes();
+    fake::largest = 0x100000, fake::left = 0x10000000;  // 256 MB free, no MB of them in one piece
+    CHECK(RexGmCommit(0x18010000, 0x20000, REX_GM_WRITE) && RexGmCommittedBytes() == before + 0x20000 && figures(0) == 1);
+    CHECK(Access(at(0x18010010)) == kThere && Access(at(kView + 0x1802FFF0)) == kThere);
+    CHECK(RexGmCommit(0x18000000, 0x200000, REX_GM_WRITE) && RexGmCommittedBytes() == before + 0x200000);  // the rest of it, around that
+    RexGmSetCommitFallback(false);
+    CHECK(!RexGmCommit(0x18200000, 0x10000, REX_GM_WRITE) && RexGmCommittedBytes() == before + 0x200000 && fake::asked_for == 0);
+    RexGmSetCommitFallback(true);
+    fake::left = 0x40000;  // the 64 KB around a first touch, 4 MB refused
+    CHECK(RexGmCommitTouched(0x18400000, 0x400000, 0x18512340) && RexGmShadowFor(at(0x18512340)) != nullptr);
+    CHECK(RexGmCommittedBytes() == before + 0x210000 && Access(at(0x18512340)) == kThere);
+    fake::left = 0, fake::gives_back = true;
+    CHECK(RexGmCommit(0x18200000, 0x10000, REX_GM_WRITE) && fake::asked_for == 10 && fake::sleeps == 10 && figures(1) == 1);
+    fake::left = 0, fake::gives_back = false, fake::sleeps = 0;
+    CHECK(!RexGmCommit(0x18A00000, 0x10000, REX_GM_WRITE) && fake::sleeps == 60 && figures(2) == 1);
+    CHECK(!RexGmCommit(0x18A00000, 0x10000, REX_GM_WRITE) && fake::sleeps == 61);  // soon after: no such wait again
+    fake::largest = 0;
+    CHECK(RexGmCommit(0x18A00000, 0x10000, REX_GM_WRITE));
+    CHECK(RexGmDecommit(0x18000000, 0x1000000) && RexGmCommittedBytes() == before);
+    RexGmSetPressureCallback(nullptr);
+    fake::reset();
+  }
 
   CHECK(consistent());
   CHECK(!RexGmFaultIn(at(0x3FFFF000)));  // never committed

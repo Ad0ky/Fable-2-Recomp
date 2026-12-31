@@ -136,6 +136,8 @@ def fix_named_calls(nodes, chunks, named, hooked):
         others = [name for _, name in NAMED_CALL.findall(text) if name not in named and not name.startswith('sub_')]
         if others or 'REX_CALL_INDIRECT' in text or 'REX_PROMOTED' in text or 'ppc_trap' in text:
             continue
+        if lds.TAIL_FORMS and 'switch (' in text:  # port 2236: its other cases may call more functions (leaf_dead_stores.TAIL_FORMS)
+            continue
         imp, name = calls[0]
         nodes[i].use = 0
         nodes[i].call = (named[name], bool(imp) or name not in hooked)
@@ -314,7 +316,7 @@ def analysis(gen, image, abi_indirect=False):
     work = set(addr for addr in parsed if live_out[addr] != ALL)
     while work:
         addr = work.pop()
-        if live_out[addr] == ALL:
+        if live_out.get(addr, ALL) == ALL:  # port 2553 (watchdogs-nx): ALL too for a callee without a body here (an import thunk)
             continue
         new = live_out[addr]
         for caller, out_a, out_t in sites.get(addr, ()):

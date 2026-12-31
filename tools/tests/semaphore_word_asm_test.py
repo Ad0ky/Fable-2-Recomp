@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Port 1462: the exclusive pairs of rex/thread/semaphore_word.h (SemaphoreWord::TryTake and TryGive on the Switch) run
 instruction by instruction from the header's own text and compared with the plain form, at every edge of the count, the
-maximum and the slow sections; also with the first store-exclusive failing and another thread changing the word meanwhile.
+maximum, the slow sections and the blocked threads (port 2393: then the straight way gives up and TakeBesideBlocked decides);
+also with the first store-exclusive failing and another thread changing the word meanwhile.
 
     python tools/tests/semaphore_word_asm_test.py
 """
@@ -85,8 +86,8 @@ def run(code, regs, word, between):
 
 
 def plain_take(word):
-    # (port 1677: bits 32..42 slow sections, 43 retired; 44..63 are the blocked threads', who do not keep a unit from anybody)
-    if (word & 0xFFFFFFFF) != 0 and (word >> 32) & 0xFFF == 0:
+    # (port 1677: bits 32..42 slow sections, 43 retired, 44..52 threads blocked, 53..63 their number: only the last lets a unit go)
+    if (word & 0xFFFFFFFF) != 0 and (word >> 32) & 0x1FFFFF == 0:
         return word - 1, True
     return word, False
 

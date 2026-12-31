@@ -24,6 +24,19 @@ constexpr uint64_t AutomaticForwarderTarget(uint64_t running_program_id) {
 // forwarder). An emulator starts an NRO without a loader too, with no title's id: that is none.
 constexpr bool IsInstalledTitle(bool nso, uint64_t program_id) { return nso && program_id != 0; }
 
+// Port 2510 (Transformers2ROTF-NX, mzy1996, 2026-12-30): the guest window's maps without a loader. They name the process by a handle,
+// and only a loader gives a program its own. The real kernel refuses the pseudo-handle there (0xE401); an emulator that runs an NRO
+// (Ryujinx) takes it. What the kernel answers decides whether a real handle is made (guest_memory_switch.cpp, InitSelfHandle).
+constexpr uint32_t kInvalidHandleResult = 0xE401;
+constexpr bool NeedsSelfHandle(bool loader_handle, uint32_t pseudo_handle_result) {
+  return !loader_handle && pseudo_handle_result == kInvalidHandleResult;
+}
+// Are the views filled at their first access? Only where the program gets its data aborts: with a loader, and as an installed title
+// on a kernel that is not Ryujinx's. Everywhere else the views are filled at once (EagerViews).
+constexpr bool FaultsReachTheProgram(bool loader_handle, bool installed, bool pseudo_handle_refused, bool self_handle) {
+  return loader_handle || (installed && pseudo_handle_refused && self_handle);
+}
+
 // The heap taken when no loader gives one: what is free but 2 MB, in 2 MB blocks, never less than `least`. An installed title
 // leaves what hbloader leaves an NRO: 96 MB for the console's recording of the last 30 seconds (its NACP may ask for it), and
 // 64 MB for page tables, the GPU driver's queues and the file service, which come out of the same memory. If that would go

@@ -78,6 +78,18 @@ with tempfile.TemporaryDirectory() as d:
     os.remove(os.path.join(gen, cs.HEADER))
     check('header: none kept (a tree from before port 762)', not cs.header(gen, 'other') and open(pch).read() == done)
 
+# Port 2239: the generator's own header, as its template has it, is fresh; and a comment of it that names a tool is no step's mark.
+own = open(cs.TEMPLATE, encoding='utf-8').read()
+check('the generator\'s own header is fresh code', '#pragma once' in own and not cs.touched(own), cs.TOUCHED.findall(own))
+check('it names no tool (an older codegen_stamp.py takes that for a step\'s mark)', not cs.TOUCHED.search(own), cs.TOUCHED.findall(own))
+with tempfile.TemporaryDirectory() as d:
+    named = os.path.join(d, 'pch_h.inja')
+    put(named, '#pragma once\n// the steps (tools/one.py and others)\n{{ x }}\n')
+    line = '#pragma once\n// the steps (tools/one.py and others)\n#define X 1\n'
+    check('a line of the template is no mark', not cs.touched(line, named) and cs.touched(line))
+    check('a step\'s line beside it is', cs.touched(line + '// port: the cards (tools/two.py)\n', named))
+    check('line endings: no difference', not cs.touched(line.replace('\n', '\r\n'), named))
+
 text = open(os.path.join(ROOT, 'tools', 'post_codegen.py'), encoding='utf-8').read()
 steps = set(re.findall(r"tool\('(\w+)\.py'\)", text))
 check('the real one: %d steps, each in the tools folder' % len(steps), len(steps) > 40 and all(os.path.isfile(os.path.join(ROOT, 'tools', s + '.py')) for s in steps),

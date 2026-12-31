@@ -72,6 +72,7 @@ static DkMemBlock spareBlock(uint32_t size, const char *what) {  // (it moves no
     return reinterpret_cast<DkMemBlock>(b);
 }
 DkMemBlock Deko3DDevice::makeBlock(uint32_t size, uint32_t, const char *what, bool) { if (strstr(what, "(spare)")) return spareBlock(size, what); if (refused(size, what)) return nullptr; mock::Block *b = mock::block(size, !strncmp(what, "command memory", 14)); g_blocks.push_back({b->gpu, b}); return reinterpret_cast<DkMemBlock>(b); }
+void Deko3DDevice::retire(const Deko3DImageAlloc &, DkMemBlock) {}  // (plume_deko3d_repeat.inl's check: no list here has it on)
 DkMemBlock Deko3DDevice::makeIsolatedBlock(uint32_t, uint32_t, const char *, const void **) { return nullptr; }
 void Deko3DDevice::destroyBlock(DkMemBlock) {}
 bool Deko3DDevice::findBuffer(DkGpuAddr a, DkGpuAddr &base, uint32_t &size, const uint8_t *&cpu) {
@@ -85,6 +86,10 @@ void Deko3DDevice::noteSubmission() {}
 #endif
 void Deko3DDevice::checkGuards() {}
 void Deko3DDevice::collectRetired() {}
+#if __has_include("plume_deko3d_retire_rule.h")
+void Deko3DDevice::listBegins(uint64_t &) {}  // port 2449
+void Deko3DDevice::listGoes(uint64_t) {}
+#endif
 bool Deko3DTexelStepSize(uint32_t w, uint32_t h, uint32_t c, uint32_t hs, uint32_t out[2]) { out[0] = w * 3 + c; out[1] = h * 5 + hs; return true; }
 uint32_t Deko3DRcpTableBits(uint32_t n) { return n * 2654435761u; }
 #if defined(PLUME_TEST_EXTRA)
@@ -292,6 +297,17 @@ struct World {
 };
 static uint32_t g_sampleMode = 1;  // port 1660: a run's own, none of the random numbers
 static bool g_sparesOn = true;  // port 2026
+// Port 2353 (PLUME_TEST_WHOLE: 1 with it, 0 without): of the depth images decompressed, those that the scissor in force cut. Without the
+// variable the lists are recorded without it, for expected.txt and other trees.
+static bool g_wholeOn = false;
+static uint32_t g_whole = 0, g_cut = 0;
+static void decompressed(const DkImage *image) {
+    if (!image) return;
+    const auto *t = reinterpret_cast<const Deko3DTexture *>(reinterpret_cast<const char *>(image) - offsetof(Deko3DTexture, image));
+    const uint32_t x = mock::scissorHeld[0][0], y = mock::scissorHeld[0][1];
+    ++((x & 0xFFFF) || (y & 0xFFFF) || (x >> 16) < t->desc.width || (y >> 16) < t->desc.height ? g_cut : g_whole);
+}
+template <class O> static void giveWhole(O &o) { if constexpr (requires { o.depthResolveWhole; }) o.depthResolveWhole = g_wholeOn; }
 template <class O> static void giveSpares(O &o) { if constexpr (requires { o.commandSpares; }) o.commandSpares = g_sparesOn; }
 static void options(Rng &r, uint32_t kind) {
     Deko3DOptions o; const auto b = [&] { return r() % 2 == 0; };
@@ -304,7 +320,7 @@ static void options(Rng &r, uint32_t kind) {
         o.tiledCache = r() % 6 == 0; o.tiledPasses = r() % 3 ? 0 : 1 + r() % 3; o.sunkClears = b(); o.cachedCommands = b(); o.lazyDepthResolve = b(); o.sameTargetsKept = b(); o.freshComputeConstants = b(); o.leanBarrierSkip = b(); o.vsInputMask = b(); o.vtxStateChecked = r() % 3 == 0;
         o.trackedImageInvalidate = b(); o.trackedTargetWait = b(); o.trackedReadWait = b(); o.bindlessTracked = b(); o.commandSlack = b(); o.diagBarriers = r() % 4 == 0; o.blendWordsNeeded = b(); o.srgbRegisterKept = b(); o.zcull = b(); o.discardClears = b(); o.userClipEnable = int(r() % 4) - 1;
     }
-    giveSpares(o); g_deko3dOptions = o; giveMode(g_sampleMode); giveOwn();
+    giveSpares(o); giveWhole(o); g_deko3dOptions = o; giveMode(g_sampleMode); giveOwn();
 }
 #if !defined(PLUME_SET_ABLATE)
 #define PLUME_SET_ABLATE(v) (g_deko3dAblate = (v))
@@ -551,9 +567,11 @@ int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "cross")) { for (int s = atoi(argv[2]); s <= atoi(argv[3]); s++) cross(uint32_t(s)); fprintf(stderr, "%llu commands, %llu cache calls\n", (unsigned long long)mock::calls, (unsigned long long)g_cacheCalls); return 0; }
     const char *shortOf = getenv("PLUME_TEST_SHORT");  // port 2026: 1 with the spare blocks, 0 without
     g_short = shortOf; g_sparesOn = !shortOf || *shortOf != '0';
+    if (const char *whole = getenv("PLUME_TEST_WHOLE")) { g_wholeOn = *whole != '0'; mock::atDecompress = decompressed; }
     const uint32_t first = argc > 1 ? uint32_t(atoi(argv[1])) : 1, last = argc > 2 ? uint32_t(atoi(argv[2])) : 200, steps = argc > 3 ? uint32_t(atoi(argv[3])) : 3000;
     mock::text = argc > 4;
     for (uint32_t s = first; s <= last; s++) { const uint64_t h = run(s, steps); printf("%s%u %016llx %016llx\n", mock::text ? "\n" : "", s, (unsigned long long)h, (unsigned long long)(g_own ? 0 : mock::memory)); }
+    if (mock::atDecompress) fprintf(stderr, "decompressed whole %u, cut %u, ", g_whole, g_cut);
     if (g_short) fprintf(stderr, "not made: %u whole blocks, %u small ones, %u cached, %u of the draws' data; ", g_refused[0], g_refused[1], g_refused[2], g_refused[3]);
     if (g_short && !(g_refused[0] && g_refused[1] && g_refused[2] && g_refused[3] && g_noMemory)) return 2;
     fprintf(stderr, "%llu commands (%llu written without a call)\n", (unsigned long long)mock::calls, (unsigned long long)mock::own);

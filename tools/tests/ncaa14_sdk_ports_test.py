@@ -47,6 +47,8 @@ def port_893():
     f = 'sdk/src/core/fiber_posix.cpp'
     t = read(f)
     check(defined_once('fiber_guard_no_context', [f]), '893: fiber_guard_no_context defined once')
+    s = read('sdk/src/core/fiber_switch.cpp')  # port 2439: the Switch's file (run: fiber_owner_test.py)
+    check(defined_once('fiber_guard_no_context', ['sdk/src/core/fiber_switch.cpp']) and s.count('REXCVAR_GET(fiber_guard_no_context)') == 2, '2439: the same on the Switch')
     check('!from && target && REXCVAR_GET(fiber_guard_no_context)' in t, '893: SwitchTo refuses with no current fiber')
     check('if (tls_current_ == this)' in t and 'else if (is_thread_fiber_)' in t, '893: Destroy clears only its own pointer; the old form behind the key')
 

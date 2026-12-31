@@ -1,4 +1,4 @@
-// Ports 629 and 2022: app/src/renut_engine/gpu/d3d/gpu_constants_rule.h, the registers a D3DDevice_Gpu...ShaderConstantF4 call
+// Ports 629, 2022 and 2478: app/src/renut_engine/gpu/d3d/gpu_constants_rule.h, the registers a D3DDevice_Gpu...ShaderConstantF4 call
 // names and their groups, against a loop over the registers (every start and count).
 //
 // Build: clang++ -std=c++20 -O2 -static -I app/src tools/tests/gpu_constants_rule_test.cpp -o gcr && ./gcr (exit 0: all pass)
@@ -16,6 +16,10 @@ int main() {
     for (uint32_t start = 0; start < 260; ++start)
       for (uint32_t count = 0; count < 260; ++count) {
         const bool in = type < 2 && count > 0 && start + count <= 256;
+        uint32_t fit = 0;  // port 2478
+        for (uint32_t r = start; r < start + count; ++r)
+          fit += r < 256;
+        bad += GpuConstantsThatFit(start, count) != fit;
         bad += GpuConstantsInRange(type, start, count) != in;
         if (!in)
           continue;
@@ -26,6 +30,7 @@ int main() {
         ++calls;
       }
   bad += GpuConstantsInRange(0, 255, 0xFFFFFFFFu) || GpuConstantsInRange(1, 0xFFFFFFFFu, 2) || GpuConstantsInRange(0, 0, 257);
+  bad += GpuConstantsThatFit(255, 0xFFFFFFFFu) != 1 || GpuConstantsThatFit(0xFFFFFFFFu, 2) || GpuConstantsThatFit(0, 257) != 256;
   std::printf("%ld calls, %d wrong\n", calls, bad);
   return bad ? 1 : 0;
 }

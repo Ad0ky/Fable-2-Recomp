@@ -69,7 +69,7 @@ def pack(data):
 def container(vertex, rng):
     """What find_shader_headers takes for a shader container of XDK 2.0.11xxx."""
     phys = bytes(rng.randrange(256) for _ in range(96))
-    virt = bytearray(0x60)
+    virt = bytearray(0x70)  # (room for a vertex shader's input list, port 2401: none in it)
     struct.pack_into('>III', virt, 0, 0x102A1100 | vertex, len(virt), len(phys))
     struct.pack_into('>III', virt, 0x10, 0x30, 0x30, 0x40)
     struct.pack_into('>II', virt, 0x40, 0, len(phys))

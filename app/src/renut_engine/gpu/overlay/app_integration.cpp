@@ -37,7 +37,7 @@ void RecordSdkMenus(rex::ui::ImGuiDrawer *drawer) {
   const uint64_t recorded = OverlayDrawer::FramesRecorded();
   rex::ui::AppUIDrawContext ctx(width, height);
   drawer->Draw(ctx);
-  if (OverlayDrawer::FramesRecorded() == recorded)
+  if (OverlayDrawer::FramesRecorded() == recorded && !drawer->KeptLastFrame())  // port 2331: the last one holds
     OverlayDrawer::ClearLatest();
 }
 

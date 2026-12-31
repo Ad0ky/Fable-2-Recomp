@@ -845,6 +845,18 @@ void NoteRelease(uint64_t at, bool anchored) {
   r.anchor = anchored ? at - std::min(at, g_phase.load(std::memory_order_relaxed)) : 0;
 }
 
+// Port 2366 (after hydro-thunder-nx, falk, which notes the image at the queue for its cadence hold).
+REXCVAR_DEFINE_BOOL(banjo_display_sync_note_at_queue, true, "Banjo/Enhancements",
+                    "A frame that the command stage presents is noted for the display thread by the stage, after the present, with "
+                    "its own fence. false: by the drawing thread before the stage gets there, as before: the frame then has the "
+                    "fence of the one before it and counts as shown a refresh too soon, so banjo_display_phase_auto and the "
+                    "[display] line go by the wrong refresh")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+bool NotesAtTheQueue() {
+  static const bool on = REXCVAR_GET(banjo_display_sync_note_at_queue);
+  return on;
+}
+
 void NotePresented(uint64_t swap) {
   if (!g_running.load(std::memory_order_acquire)) {
     // Port 196: without the display thread (it starts with the frame limiter; Katamari uncapped, the PC) the FPS

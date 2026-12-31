@@ -326,6 +326,20 @@ REXCVAR_DEFINE_BOOL(asura_vd_interrupt_fallback, false, "Kernel",
                     "vblank from a host thread (asura-nx). false: the call is ignored, as before. Read when called")
     .lifecycle(::rex::cvar::Lifecycle::kInitOnly);
 
+// Port 2390 (familyguy-nx, 16bryxn, 2026-12-25; rex/system/display_registers.h, LineAt).
+REXCVAR_DEFINE_BOOL(gpu_display_line_moves, true, "Kernel",
+                    "The display's line counter (0x7FC86530, what Direct3D's GetRasterStatus reads) sweeps the picture "
+                    "and the vertical blank with the display's refresh, from the last blank the game was given. false: "
+                    "it stands in the blank as before, and a game that waits for the blank's end waits for ever")
+    .lifecycle(::rex::cvar::Lifecycle::kInitOnly);
+
+int32_t VdDisplayLine(const X_VIDEO_MODE& video_mode) {
+  static const bool moves = REXCVAR_GET(gpu_display_line_moves);
+  return moves ? rex::system::display_registers::LineNow(double(float(video_mode.refresh_rate)), video_mode.display_height)
+               : -1;
+}
+void VdNoteBlank() { rex::system::display_registers::NoteBlank(); }
+
 static std::atomic<uint32_t> g_vblank_callback{0};
 static std::atomic<uint32_t> g_vblank_user_data{0};
 static std::atomic<bool> g_vblank_running{false};
@@ -367,6 +381,7 @@ void VdSetGraphicsInterruptCallback_entry(u32 callback, mapped_void user_data) {
               uint32_t cb = g_vblank_callback.load(std::memory_order_acquire);
               uint32_t ud = g_vblank_user_data.load(std::memory_order_acquire);
               if (cb) {
+                VdNoteBlank();  // port 2390: the display's line counter begins its blank here
                 uint64_t args[] = {0, ud};
                 ks->function_dispatcher()->ExecuteInterrupt(thread->thread_state(), cb, args, 2);
               }

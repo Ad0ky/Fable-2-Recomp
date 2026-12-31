@@ -17,6 +17,7 @@
 #include <rex/logging.h>
 #include <rex/hook.h>
 #include <rex/types.h>
+#include <rex/system/function_dispatcher.h>  // port 2395: LogGuestStop
 #include <rex/system/kernel_state.h>
 #include <rex/system/xexception.h>
 #include <rex/system/xthread.h>
@@ -132,6 +133,11 @@ void HandleCppException(ppc_ptr_t<X_EXCEPTION_RECORD> record) {
   auto catchable_types = REX_KERNEL_MEMORY()->TranslateVirtual<x_s__CatchableTypeArray*>(
       throw_info->catchable_type_array_ptr);
 
+  // Port 2395 (familyguy-nx, 16bryxn, 2026-12-25): the game's own stops said nothing in the log (a PC run ended in
+  // rex::debug::Break and nothing told which of the three it was, or where from).
+  runtime::LogGuestStop(fmt::format("a C++ exception nobody catches: object {:08X}, throw info {:08X}", uint32_t(thrown_ptr),
+                                    uint32_t(throw_info_ptr))
+                            .c_str());
   rex::debug::Break();
 }
 
@@ -149,6 +155,9 @@ void RtlRaiseException_entry(ppc_ptr_t<X_EXCEPTION_RECORD> record) {
 
   // TODO(benvanik): unwinding.
   // This is going to suck.
+  runtime::LogGuestStop(fmt::format("RtlRaiseException, code {:08X}, flags {:08X}, address {:08X}", uint32_t(record->code),
+                                    uint32_t(record->exception_flags), uint32_t(record->exception_address))
+                            .c_str());  // port 2395
   rex::debug::Break();
 }
 
@@ -156,6 +165,9 @@ void KeBugCheckEx_entry(u32 code, u32 param1, u32 param2, u32 param3, u32 param4
   REXKRNL_DEBUG("*** STOP: 0x{:08X} (0x{:08X}, 0x{:08X}, 0x{:08X}, 0x{:08X})", code, param1, param2,
                 param3, param4);
   fflush(stdout);
+  runtime::LogGuestStop(fmt::format("KeBugCheckEx 0x{:08X} (0x{:08X}, 0x{:08X}, 0x{:08X}, 0x{:08X})", uint32_t(code), uint32_t(param1),
+                                    uint32_t(param2), uint32_t(param3), uint32_t(param4))
+                            .c_str());  // port 2395
   rex::debug::Break();
   assert_always();
 }

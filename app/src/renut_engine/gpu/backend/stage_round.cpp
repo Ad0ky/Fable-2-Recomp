@@ -58,6 +58,24 @@ REXCVAR_DEFINE_BOOL(renut_stage_empty_lines, true, "Renut",
                     "memory first (needs renut_stage_own_words and CPU-cached command memory). The same commands. In-run A/B 1164")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
+// Port 2471.
+REXCVAR_DEFINE_BOOL(renut_stage_texel_memo, true, "Renut",
+                    "deko3d renderer: the size a shader's texel step is made from, at a texture drawn at a scaled size (ssasr_gpu_texel_step_rcp), is "
+                    "kept by the command list, not worked out again at each change of the textures. The same sizes. In-run A/B 2471")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
+// banjo-nx (2026-12-30, g7).
+REXCVAR_DEFINE_BOOL(banjo_gpu7_plain_draws, true, "Banjo/Enhancements",
+                    "deko3d renderer: an indexed draw of one instance is written as the six registers it sets instead of by deko3d's program, which runs "
+                    "24 instructions on the GPU's front end for each, 39 with a base vertex, and changes a constant buffer twice between draws then. The "
+                    "same draws with the same state (tools/tests/plain_draws_test.py). Needs renut_stage_own_words and renut_deko3d_uam_dfdy_exact. In-run "
+                    "A/B 4450")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+namespace banjo::renut_gpu {  // where banjo_renut_tuning.cpp defines it
+REXCVAR_DECLARE(bool, renut_deko3d_uam_dfdy_exact);
+static bool UamDfdyExact() { return REXCVAR_GET(renut_deko3d_uam_dfdy_exact); }
+}  // namespace banjo::renut_gpu
+
 namespace renut::gpu::stage_round {
 
 #if defined(PLUME_DEKO3D)
@@ -83,8 +101,13 @@ void ApplyMarks() {
   ApplyMarks();
   static const bool empty_lines = REXCVAR_GET(renut_stage_empty_lines);
   o.emptyLines = empty_lines && !Off(1164);
+  static const bool texel_memo = REXCVAR_GET(renut_stage_texel_memo);
+  o.texelStepMemo = texel_memo && !(banjo::renut_gpu::g_ab_off.load(std::memory_order_relaxed) == 2471);  // (in ab_kept.h's list)
   static const int32_t settled_draws = REXCVAR_GET(renut_stage_settled_draws);
   o.settledDraws = uint8_t(Off(1163) ? 0 : settled_draws < 0 || settled_draws > 2 ? 1 : settled_draws);
+  // (uam's old dFdy reads the base vertex out of the constants that a plain draw leaves alone)
+  static const bool plain_draws = REXCVAR_GET(banjo_gpu7_plain_draws) && ::banjo::renut_gpu::UamDfdyExact();
+  o.plainDraws = plain_draws && !Off(4450);
 }
 
 [[gnu::cold]] std::string Report() {
@@ -92,10 +115,14 @@ void ApplyMarks() {
   const auto &stats = plume::GetDeko3DStats();
   return fmt::format("; textures sampled (renut_stage_sample_list {}, A/B 1160): {} handles, {} of them put on the list, {} questions of the "
                      "barriers, {} times full; pipelines bound by deko3d's calls (renut_stage_state_words, A/B 1162): {} of {}; "
-                     "draws not prepared again (renut_stage_settled_draws, A/B 1163): {} of {}, {} found different",
+                     "draws not prepared again (renut_stage_settled_draws, A/B 1163): {} of {}, {} found different; "
+                     "draws without deko3d's program (banjo_gpu7_plain_draws, A/B 4450): {}, {} of them with another base vertex than the one before; "
+                     "by the program all the same: {} of more instances, {} with the base instance not known",
                      marks.mode, marks.asked, marks.noted, marks.questions, marks.full, stats.pipelineBindsByCalls.load(std::memory_order_relaxed),
                      stats.pipelineBinds.load(std::memory_order_relaxed), stats.settledDraws.load(std::memory_order_relaxed),
-                     stats.draws.load(std::memory_order_relaxed), stats.settledWrong.load(std::memory_order_relaxed));
+                     stats.draws.load(std::memory_order_relaxed), stats.settledWrong.load(std::memory_order_relaxed),
+                     stats.plainDraws.load(std::memory_order_relaxed), stats.plainBases.load(std::memory_order_relaxed),
+                     stats.plainInstanced.load(std::memory_order_relaxed), stats.plainUnknown.load(std::memory_order_relaxed));
 }
 #else
 void Apply() {}

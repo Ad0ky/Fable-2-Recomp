@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Port 1139: what XenosRecomp writes for single ALU instructions, against the Xenos' rule: a vector kill compares all four
 components whatever it writes, and DST takes whole operands and gives its written lanes. Port 1140: a dot product's lanes in
-one order (RENUT_RECOMP_DOT_ORDER=1), the same pairs, and as written without it. Builds the translator's own source with
+one order (RENUT_RECOMP_DOT_ORDER=1), the same pairs, and as written without it. Port 2394: every number an opcode field can
+hold gives a line with a value in it, the undefined ones too. Builds the translator's own source with
 clang (tools/tests/xenos_recomp_build.py; skipped without it).
   python tools/tests/xenos_recomp_alu_test.py
 """
@@ -79,7 +80,33 @@ static void Dot(const char* name, AluVectorOpcode op, const char* a, const char*
         std::putchar(c == '\n' ? '|' : c);
     std::printf("\n");
 }
+// Port 2394: one instruction with these numbers for its opcodes, whatever they are
+static void Number(const char* name, uint32_t vector, uint32_t scalar, bool saturate) {
+    ShaderRecompiler r;
+    r.isPixelShader = true;
+    AluInstruction i{};
+    i.vectorOpcode = AluVectorOpcode(vector);
+    i.vectorWriteMask = scalar == 50 ? 5 : 0;
+    i.vectorDest = 5;
+    i.scalarOpcode = AluScalarOpcode(scalar);
+    i.scalarWriteMask = 2;
+    i.scalarDest = 6;
+    i.vectorSaturate = i.scalarSaturate = saturate;
+    i.src1Select = i.src2Select = i.src3Select = 1;
+    i.src1Register = 1;
+    i.src2Register = 2;
+    i.src3Register = 3;
+    r.recompile(i);
+    std::printf("%s %u %u: ", name, name[0] == 'v' ? vector : scalar, uint32_t(saturate));
+    for (char c : r.out)
+        std::putchar(c == '\n' ? '|' : c);
+    std::printf("\n");
+}
 int main() {
+    for (uint32_t saturate = 0; saturate < 2; saturate++) {
+        for (uint32_t n = 0; n < 64; n++) Number("scalar", 0, n, saturate != 0);
+        for (uint32_t n = 0; n < 32; n++) Number("vector", n, 50, saturate != 0);
+    }
     Dot("dot row", AluVectorOpcode::Dp4, "wzxy", "yxwz", true, nullptr, false);
     Dot("dot row3", AluVectorOpcode::Dp3, "yzww", "zyxx", true, nullptr, false);
     Dot("dot sum", AluVectorOpcode::Dp4, "wzxy", "xxxx", true, nullptr, false);
@@ -150,6 +177,21 @@ with tempfile.TemporaryDirectory(prefix='xenos_recomp_alu_') as tmp:
         check(lanes_of(on['dot ' + name]) == (a, b), f'{name} as written: {on["dot " + name]}')
         check(lanes_of(ordered['dot ' + name]) == (oa, ob), f'{name} ordered: {ordered["dot " + name]}')
         check(sorted(zip(a, b)) == sorted(zip(oa, ob)), f'{name}: the same pairs')
+
+    # port 2394
+    for sat in (0, 1):
+        for n in range(64):
+            text = on[f'scalar {n} {sat}']
+            check(re.search(r'(= ;|saturate\(\)|\(\))', text) is None, f'scalar opcode {n}: a value: {text}')
+            if n == 41 or n > 50:
+                check(text == ('ps = saturate(ps);' if sat else 'ps = ps;') + '|r6.y = ps;|', f'scalar opcode {n} keeps ps: {text}')
+            else:
+                check('ps = ps;' not in text and 'saturate(ps)' not in text and (n == 50 or 'ps = ' in text), f'scalar opcode {n}: {text}')
+        for n in range(32):
+            text = on[f'vector {n} {sat}']
+            check(re.search(r'(= ;|saturate\(\)|= \w*\(\))', text) is None and 'r5.xz = ' in text, f'vector opcode {n}: a value: {text}')
+            check((n > 29) == ('r5.xz = saturate(0.0);' in text or 'r5.xz = 0.0;' in text), f'vector opcode {n}: {text}')
+            check(('a0 = ' in text) == (n == 29), f'vector opcode {n}: only MaxA writes a0: {text}')
 
 print('xenos_recomp_alu_test:', 'FAIL' if failures else 'ok', f'({failures} failures)' if failures else '')
 sys.exit(1 if failures else 0)

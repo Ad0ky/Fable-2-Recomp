@@ -223,7 +223,8 @@ void Cases() {
     std::atomic<bool> other{false};
     std::thread t([&] { other = e.Wait(milliseconds(2000)) == R::kSuccess; });
     while (e.blocked() == 0) std::this_thread::yield();
-    Check(SignalAndWait(e, e, milliseconds(20), milliseconds(0), [] {}) == R::kTimeout, "  with a thread blocked on it: that thread has the signal");
+    // (300 ms for that thread to run in: with 20 a loaded PC gave it no turn, and this wait, whose event has no strict grants, took its release)
+    Check(SignalAndWait(e, e, milliseconds(300), milliseconds(0), [] {}) == R::kTimeout, "  with a thread blocked on it: that thread has the signal");
     t.join();
     Check(other, "  and is released");
     CheckIdle(e, "  event");
@@ -243,6 +244,14 @@ void Cases() {
 
 std::atomic<bool> g_stop{false};
 std::atomic<uint64_t> g_rounds{0};
+std::atomic<int> g_out{0};
+// The end of a ping-pong's thread (2026-12-31): it sets the event until the other one is out too. With one side doing so for a while the other could be
+// left waiting for good: stopped behind its last value and before its look at g_stop, while this one had begun a round more (seen twice on a loaded PC).
+template <typename E>
+void LeaveTogether(E& ev) {
+  g_out.fetch_add(1);
+  while (g_out.load() < 2) ev.Set(), std::this_thread::sleep_for(milliseconds(1));
+}
 
 // A value under a lock with one auto-reset event both threads wait on: each sets it and then waits on it itself, so a
 // release can be taken by the thread that made it (its own 100 ms re-check, shortened here so that it happens at once).
@@ -273,10 +282,11 @@ std::vector<std::thread> PingPong() {
   std::vector<std::thread> threads;
   threads.emplace_back([] {
     while (!g_stop.load()) cv.WaitValue(1), cv.SetValue(0);
+    LeaveTogether(cv.ev);
   });
   threads.emplace_back([] {
     while (!g_stop.load()) cv.SetValue(1), cv.WaitValue(0), g_rounds.fetch_add(1);
-    for (int i = 0; i < 300; ++i) cv.ev.Set(), std::this_thread::sleep_for(milliseconds(1));
+    LeaveTogether(cv.ev);
   });
   return threads;
 }
@@ -308,10 +318,14 @@ std::vector<std::thread> HandOver() {
 void RunPattern(const char* name, std::vector<std::thread> (*start)(), int secs) {
   g_stop = false;
   g_rounds = 0;
+  g_out = 0;
   auto threads = start();
   uint64_t last = 0;
-  for (int s = 0; s < secs; ++s) {
-    std::this_thread::sleep_for(std::chrono::seconds(1));
+  for (int s = 0; s <= secs; ++s) {
+    if (s < secs)
+      std::this_thread::sleep_for(std::chrono::seconds(1));
+    else  // up to the stop: a release lost since the last look would be made good by LeaveTogether, and not be seen
+      for (int ms = 0; ms < 1000 && g_rounds.load() == last; ++ms) std::this_thread::sleep_for(milliseconds(1));
     const uint64_t now = g_rounds.load();
     if (now == last) {
       std::printf("%s %s: no round for 1 s after %llu rounds (a lost release)\n", g_exact ? "FAIL" : "old ", name,

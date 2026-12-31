@@ -103,6 +103,39 @@ template <class T> inline T MinNm(T a, T b) {
   }
   return a < b ? a : b;
 }
+// Port 2242: the estimates and the steps behind them, by the Arm manual (FPRecipEstimate, FPRSqrtEstimate, FPRecipStepFused, FPRSqrtStepFused, FPMulX), for
+// singles. The flush mode is the PC's own (MXCSR's FTZ and DAZ): a denormal operand is then a zero here too.
+inline float Bits(uint32_t u) { return std::bit_cast<float>(u); }
+inline uint32_t Bits(float f) { return std::bit_cast<uint32_t>(f); }
+inline bool ZeroInf(double a, double b) { return (a == 0 && std::isinf(b)) || (b == 0 && std::isinf(a)); }
+template <class T> inline T MulX(T a, T b) { return ZeroInf(a, b) ? (std::signbit(a) != std::signbit(b) ? T(-2) : T(2)) : a * b; }
+template <class T> inline T Recps(T a, T b) { return ZeroInf(a, b) ? T(2) : std::fma(Neg(a), b, T(2)); }
+template <class T> inline T Rsqrts(T a, T b) { return ZeroInf(a, b) ? T(1.5) : std::fma(Neg(a), b, T(3)) * T(0.5); }
+// (by the bits: behind `x == 0` the compiler takes the bits for a zero's, and in the flush mode they can be a denormal's)
+inline bool IsZero(uint32_t u, const char* what) {
+  if ((u << 1) >= 0x01000000u) return false;
+  if ((u << 1) && !(_mm_getcsr() & 0x40)) Trap(what);
+  return true;
+}
+inline float RecpE(float x) {
+  if (x != x) return x + x;
+  const uint32_t u = Bits(x), sign = u & 0x80000000u, e = u >> 23 & 255;
+  if (IsZero(u, "frecpe of a denormal: only the flush mode is known here")) return Bits(sign | 0x7F800000u);
+  if (e >= 253) return Bits(sign);  // an infinity, and from 2^126 on the flush mode's zero
+  const uint32_t a = (256 | (u >> 15 & 255)) * 2 + 1, r = ((1u << 19) / a + 1) / 2;
+  return Bits(sign | (253 - e) << 23 | (r & 255) << 15);
+}
+inline float RsqrtE(float x) {
+  if (x != x) return x + x;
+  const uint32_t u = Bits(x), e = u >> 23 & 255;
+  if (IsZero(u, "frsqrte of a denormal: only the flush mode is known here")) return Bits((u & 0x80000000u) | 0x7F800000u);
+  if (u >> 31) return Bits(0x7FC00000u);
+  if (e == 255) return 0;
+  uint32_t a = e & 1 ? 128 | (u >> 16 & 127) : 256 | (u >> 15 & 255), b = 512;
+  a = a < 256 ? a * 2 + 1 : ((a >> 1 << 1) + 1) * 2;
+  while (uint64_t(a) * (b + 1) * (b + 1) < 1u << 28) ++b;
+  return Bits((380 - e) / 2 << 23 | ((b + 1) / 2 & 255) << 15);
+}
 template <class T> inline T Sat(__int128 v) {
   const __int128 lo = std::numeric_limits<T>::min(), hi = std::numeric_limits<T>::max();
   return T(v < lo ? lo : v > hi ? hi : v);

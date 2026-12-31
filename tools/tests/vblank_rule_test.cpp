@@ -29,6 +29,10 @@ int main() {
   CHECK(PeriodNs(-1.0) == 16666666);
   CHECK(PeriodNs(100000.0) == 16666666);
 
+  // Port 2280: the swaps shown, as Katamari's handler (sub_824E8750: +0x40A0) and Lords of Shadow 2's (2.0.21256: +0x4250) count them.
+  CHECK(ShownOffset(0x4098) == 0x40A0 && ShownOffset(0x4248) == 0x4250 && ShownOffset(0x4098) - 0x4088 == 0x18);
+  CHECK(Usable({0x4088, 0x408C, 0x4098}, 0x40A4) && !Usable({0x4088, 0x408C, 0x4098}, 0x40A0));
+
   // On time: the grid never drifts, whatever the wake-up's lateness.
   constexpr int64_t p = 1000;
   int64_t due = p;

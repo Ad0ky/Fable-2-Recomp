@@ -1,7 +1,8 @@
 // Port 1180 (mf2_nx): the shader translator's own source (app/thirdparty/reblue-XenosRecomp) on random control flow. Each
 // program is run twice on the same predicate values: as the Xenos runs it, and as the translated text runs. The list of the
 // instructions that ran must be the same, whichever way the translator took (regions, the reorder, the state machine), and
-// Mafia II's shape (a predicated jump over an if's else blocks, out of the region) must come out as regions.
+// Mafia II's shape (a predicated jump over an if's else blocks, out of the region) must come out as regions. Port 2332 (lp2-nx): so
+// must Lost Planet 2's (an if whose then part, which writes p0, ends in a conditional jump past its else).
 //   X=app/thirdparty/reblue-XenosRecomp
 //   clang++ -std=gnu++20 -O1 -DRENUT_RECOMP -DFMT_HEADER_ONLY -D_CRT_SECURE_NO_WARNINGS -fms-extensions -w -I$X/XenosRecomp \
 //     -I$X/thirdparty/fmt/include -I$X/thirdparty/xxHash -I$X/thirdparty/zstd/lib -I$X/thirdparty/smol-v/source \
@@ -10,6 +11,7 @@
 #include "shader_recompiler.cpp"
 
 #include <cstdio>
+#include <map>
 #include <random>
 
 static int fails = 0;
@@ -109,6 +111,7 @@ static void RunXenos(const std::vector<Op> &ops, Run &r) {
 struct Text {
   std::vector<std::string> lines;
   uint32_t pc = 0, skip = 0;
+  std::map<std::string, bool> left;  // port 2332's flags
   int steps = 0;
   bool bad = false;
   enum class Out { kNext, kContinue, kBreak, kReturn };
@@ -144,9 +147,15 @@ struct Text {
         bad = true;
         break;
       }
-      const bool with_p = s == "if (p0)", with_not = s == "if (!p0)", with_skip = Is(s, "if (skipTo <= ");
-      if (with_p || with_not || with_skip) {
-        const bool yes = with_skip ? skip <= uint32_t(std::stoul(s.substr(14))) : r.p0 == with_p;
+      const bool with_p = s == "if (p0)", with_not = s == "if (!p0)", with_skip = Is(s, "if (skipTo <= "), with_left = Is(s, "if (!leftIf");
+      if (with_p || with_not || with_skip || with_left) {
+        if (with_left && !left.count(s.substr(5, s.size() - 6))) {
+          std::printf("a flag that was not declared: %s\n", s.c_str());
+          bad = true;
+          break;
+        }
+        const bool yes = with_left ? !left[s.substr(5, s.size() - 6)]
+                         : with_skip ? skip <= uint32_t(std::stoul(s.substr(14))) : r.p0 == with_p;
         const size_t end = Close(i + 1);
         bool other = end + 1 < hi && lines[end + 1] == "else";
         const size_t end2 = other ? Close(end + 2) : end;
@@ -193,6 +202,10 @@ struct Text {
           return Out::kBreak;
         if (Is(s, "pc = "))
           pc = uint32_t(std::stoul(s.substr(5)));
+        else if (Is(s, "bool leftIf") && s.find(" = false;") != std::string::npos)
+          left[s.substr(5, s.find(' ', 5) - 5)] = false;
+        else if (Is(s, "leftIf") && (s.find(" = p0;") != std::string::npos || s.find(" = !p0;") != std::string::npos))
+          left[s.substr(0, s.find(' '))] = r.p0 == (s.find('!') == std::string::npos);
         else if (Is(s, "skipTo = "))
           skip = uint32_t(std::stoul(s.substr(9)));
         else if (Is(s, "uint pc") || Is(s, "uint skipTo") || Is(s, "case ") || Is(s, "ps = ") || Is(s, "alphaTest(") ||
@@ -246,7 +259,8 @@ int main(int argc, char **argv) {
                                 {Op::kJump, 1, false, 6}, {Op::kExecPred, 0}, {Op::kExecPred, 0}, {Op::kEnd}};
   const std::string text = Translate(ssao);
   CHECK(Same(ssao, text));
-  CHECK((WayOf(text) == Way::kRegions) == on);
+  const char *w = std::getenv("RENUT_RECOMP_COND_EXITS");
+  CHECK((WayOf(text) == Way::kRegions) == (on || !(w && w[0] == '0')));  // (port 2332 has its shape too)
   // Not a jump that changes nothing: a block that ends the shader, one that runs with the jump's own predicate, one that
   // always runs. Right either way.
   std::vector<Op> other = ssao;
@@ -255,8 +269,29 @@ int main(int argc, char **argv) {
   other[5].kind = Op::kExec;
   CHECK(Same(other, Translate(other)));
 
+  // Port 2332. Lost Planet 2's depth of field: "cjmp !p0, 4; ..; p0 = ..; cjmp p0, 5; 4: ..; 5: .."; the same as the last part of a
+  // region (its exit goes on where the region does), with an if inside its then part, and twice in a row.
+  v = std::getenv("RENUT_RECOMP_COND_EXITS");
+  const bool exits = !(v && v[0] == '0');
+  const Op set{Op::kExec, 0, false, 0, true}, run{}, end{Op::kEnd};
+  const auto jump = [](int cond, uint32_t target) { return Op{Op::kJump, cond, false, target}; };
+  const std::vector<std::vector<Op>> shapes = {
+      {set, jump(0, 4), set, jump(1, 5), run, run, end},
+      {set, jump(1, 5), set, jump(0, 5), run, run, end},
+      {set, jump(0, 6), set, jump(1, 4), set, jump(1, 8), run, set, run, end},
+      {set, jump(0, 4), set, jump(1, 5), set, jump(1, 8), set, jump(0, 9), run, run, end}};
+  for (size_t k = 0; k < shapes.size(); ++k) {
+    const std::string s = Translate(shapes[k]);
+    CHECK(Same(shapes[k], s));
+    CHECK(k == 1 || (WayOf(s) == Way::kRegions) == exits);
+    CHECK(k == 1 || (s.find("leftIf") != std::string::npos) == exits);
+  }
+  // A jump in the then part to the merge itself has passed the exit's condition by: right either way.
+  const std::vector<Op> past = {set, jump(0, 7), set, jump(1, 8), run, set, jump(0, 8), run, run, end};
+  CHECK(Same(past, Translate(past)));
+
   std::mt19937 rng(1180);
-  int ways[3] = {}, wrong = 0;
+  int ways[3] = {}, wrong = 0, flagged = 0;
   for (int n = 0; n < 6000; ++n) {
     std::vector<Op> ops(4 + rng() % 12);
     for (uint32_t i = 0; i + 1 < ops.size(); ++i) {
@@ -275,9 +310,17 @@ int main(int argc, char **argv) {
       for (uint32_t k = j + 1; k < t; ++k)
         ops[k] = {Op::kExecPred, ops[j].cond ^ 1, false, 0, rng() % 4 == 0};
     }
+    // Every third has an if left by a conditional jump past its else (port 2332).
+    if (n % 3 == 1 && ops.size() > 7) {
+      const uint32_t i = 1 + rng() % (ops.size() - 6), t = i + 3 + rng() % (ops.size() - i - 5), m = t + 1 + rng() % (ops.size() - t - 1);
+      ops[i] = {Op::kJump, int(rng() & 1), false, t};
+      ops[t - 1] = {Op::kJump, int(rng() & 1), false, m};
+      ops[t - 2] = {Op::kExec, 0, false, 0, true};
+    }
     ops.back() = {Op::kEnd};
     const std::string s = Translate(ops);
     ++ways[int(WayOf(s))];
+    flagged += s.find("leftIf") != std::string::npos;
     if (!Same(ops, s) && ++wrong <= 3) {
       std::printf("program %d differs:\n", n);
       for (uint32_t i = 0; i < ops.size(); ++i)
@@ -287,6 +330,8 @@ int main(int argc, char **argv) {
     }
   }
   CHECK(wrong == 0);
+  CHECK(exits ? flagged > 100 : flagged == 0);
+  std::printf("RENUT_RECOMP_COND_EXITS %s: %d programs with such an if\n", exits ? "on" : "off", flagged);
   std::printf("RENUT_RECOMP_NOOP_JUMPS %s: 6000 programs, %d as regions, %d reordered, %d as state machines, %d wrong\n",
               on ? "on" : "off", ways[0], ways[1], ways[2], wrong);
   std::puts(fails ? "FAILED" : "all passed");

@@ -20,6 +20,7 @@
 #include <rex/filesystem.h>
 #include <rex/filesystem/no_throw.h>  // port 2071
 #include <rex/filesystem/rename_rule.h>  // port 1574
+#include <rex/filesystem/write_behind.h>  // port 2592
 #include <rex/logging/sink.h>
 #include <rex/logging.h>
 #include <rex/ui/overlay/achievement_toast.h>
@@ -738,6 +739,7 @@ void ReXApp::OnClosing(ui::UIEvent& e) {
       REXLOG_WARN("App shutdown still running after 3 s: exiting without it.");  // the thread is left (never joined)
     }
   }
+  rex::filesystem::FinishWriteBehind(std::chrono::seconds(2));  // port 2592: the utility partition's last writes
   // Hard-exit rather than run subsystem teardown, which can deadlock on a host
   // lock still held by a straggler TerminateTitle left running. Flush (not
   // ShutdownLogging, which frees loggers a straggler may still use); the OS

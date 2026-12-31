@@ -16,6 +16,7 @@ set(REXKERNEL_SOURCES
     xam/xam_net.cpp
     xam/xam_notify.cpp
     xam/xam_nui.cpp
+    xam/kinect_pad.cpp  # port 2252 (sonic-free-riders-nx, 2026-12-30): a Kinect title's skeletons from controllers
     xam/xam_party.cpp
     xam/xam_task.cpp
     xam/xam_ui.cpp

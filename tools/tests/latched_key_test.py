@@ -64,7 +64,7 @@ class Latched(unittest.TestCase):
     def test_counters(self):  # port 1444: a body that is called before the counts are latched asks itself
         names = re.findall(r'\nRENUT_COUNTED\((\w+),', read('banjo_renut_tuning.h'))
         text = read('banjo_renut_tuning.cpp')
-        self.assertEqual(len(names), 26)  # (port 1613: CountTextureCardsClean)
+        self.assertEqual(len(names), 27)  # (port 1613: CountTextureCardsClean; CountBoolSpec)
         for n in names:
             self.assertRegex(text, r'\nvoid %sNow\([^\n]*\) \{\s*if \(!Latch\(\)\.counts\)\s*return;' % n)
 

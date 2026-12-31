@@ -1,10 +1,12 @@
 /**
  * @file    gpu/render/pipeline.cpp
  */
+#include "renut_engine/gpu/render/depth_keep_rule.h"  // port 2318 (tested: tools/tests/depth_keep_rule_test.cpp)
 #include "renut_engine/gpu/render/early_z_rule.h"  // port 1253 (tested: tools/tests/early_z_rule_test.cpp)
 #include "renut_engine/gpu/render/pipeline.h"
 #include "renut_engine/gpu/render/spec_word7_rule.h"  // port 2005 (tested: tools/tests/spec_word7_rule_test.py)
 #include "renut_engine/gpu/render/ps_state_probe.h"  // port 1317 (tested: tools/tests/ps_state_probe_test.cpp)
+#include "renut_engine/gpu/render/stencil_face_rule.h"  // port 2234 (tested: tools/tests/stencil_face_rule_test.py)
 #include "renut_engine/gpu/ultimate.h"  // port 44: PlainFetchesOn (sasrt_gpu_plain_fetches)
 #include "renut_interpolators.h"  // port 1148: RENUT_LOCATION_FOG0, _POINTCOORD (XenosRecomp's, as the geometry shaders)
 
@@ -111,6 +113,7 @@ extern "C" char *fake_heap_end;  // banjo-nx (2026-10-28): libnx: the end of the
 #include "renut_engine/gpu/render/blend_rule.h"  // port 1426 (tested: tools/tests/blend_rule_test.cpp)
 #include "renut_engine/gpu/render/export_words.h"  // port 1144
 #include "renut_engine/gpu/render/format.h"
+#include "renut_engine/gpu/render/line_log.h"  // port 2404
 #include "renut_engine/gpu/log.h"
 #include "renut_engine/gpu/guest/resources.h"
 #include "renut_engine/gpu/render/shader_library.h"
@@ -330,6 +333,18 @@ uint32_t OutputTrimMask(const PipelineKey &key) {
   return trim;
 }
 
+// Port 2234 (fh2-recompiled, 2026-12-30; render/stencil_face_rule.h).
+REXCVAR_DEFINE_BOOL(renut_stencil_faces, true, "Renut",
+                    "With a two-sided stencil test, rectangles, points and lines take the front face's test and operations, as the "
+                    "Xenos has no back face for them (Forza Horizon 2's cockpit: the world behind the windows was grey), and where "
+                    "the front faces are culled the back faces' own reference and masks are used. false: the back face's test by "
+                    "which way the corners run, and the front's reference always, as before. Read at start")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+bool StencilFacesOn() {
+  static const bool on = REXCVAR_GET(renut_stencil_faces);
+  return on;
+}
+
 namespace {
 
 #if !defined(PLUME_DEKO3D)
@@ -410,6 +425,14 @@ inline bool VertexShaderWritesNoClip(const PipelineKey &key) {
 
 // Any thread: reads only what device creation set up.
 #if defined(PLUME_DEKO3D)
+// banjo-nx (2026-12-30): point_sprite_few_gs.hlsl's interpolators (tools/tests/point_few_gs_test.py counts them again), and whether it does for
+// a point sprite's pixel shader (the locations its text reads, in any variant) and vertex shader (which must write them and the size).
+constexpr uint32_t kPointFewReads = 1u << 0 | 1u << 1 | 1u << 16;
+constexpr bool PointFewFits(uint32_t ps_reads, uint32_t vs_writes) {
+  constexpr uint32_t size = 1u << (RENUT_LOCATION_POINTCOORD + 1);
+  return !(ps_reads & ~(kPointFewReads | 1u << RENUT_LOCATION_POINTCOORD)) && (vs_writes & (kPointFewReads | size)) == (kPointFewReads | size);
+}
+
 // pgr3-nx (2026-12-15): a vertex's elements read as raw 16-byte attributes where that is fewer fetches. Maxwell fetches two
 // vertex attributes a clock whatever their size (measured on the Switch: 1 or 2 1.28 clocks a vertex, 4 2.34, 8 4.54), and
 // PGR3's world has 7 or 8 elements in 28 bytes. The vertex shader takes each element out of the words itself
@@ -443,6 +466,8 @@ uint32_t RawVertexFormat(plume::RenderFormat format, uint32_t &words) {  // the 
   case F::B8G8R8A8_UNORM: return 19;
   case F::R10G10B10A2_UNORM_VERTEX: return 20;
   case F::R10G10B10A2_SNORM_VERTEX: return 21;
+  case F::R10G10B10A2_SSCALED_VERTEX: return 22;  // port 2316
+  case F::R10G10B10A2_USCALED_VERTEX: return 23;
   default: return 0;
   }
 }
@@ -501,13 +526,19 @@ spec_word7::Marks SpecWord7Marks() {
   return marks;
 }
 
+REXCVAR_DEFINE_BOOL(renut_depth_write_needs_test, true, "Renut",
+                    "A draw with its depth test off writes no depth, whatever its write bit says, as on the console (port 2318, from DI-nx: "
+                    "Dead Island's full-screen passes have the bit). deko3d was told it writes, and took it for one that does. false: as "
+                    "before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
 std::unique_ptr<plume::RenderPipeline> Build(const PipelineKey &key, const PipelineInputs &inputs) {
   // banjo-nx (a test, banjo_renut_diag_build_delay_ms): console-slow compiles on the PC.
   if (const int delay = banjo::renut_gpu::DiagBuildDelayMs())
     std::this_thread::sleep_for(std::chrono::milliseconds(delay));
   banjo::renut_gpu::NotePipelineBuilt();  // banjo-nx (banjo_renut_cache_save_quiet)
   auto &s = State();
-  const HostVertexLayout &layout = *inputs.layout;
+  const HostVertexLayout &layout = inputs.layout->Whole();  // (port 2447)
 
   plume::RenderGraphicsPipelineDesc desc;
   desc.pipelineLayout = s.draw_layout.get();
@@ -556,6 +587,16 @@ std::unique_ptr<plume::RenderPipeline> Build(const PipelineKey &key, const Pipel
     else if (s.point_sprite_lean_noclip_gs)
       desc.geometryShader = s.point_sprite_lean_noclip_gs.get();
   }
+  // banjo-nx (2026-12-30, banjo_gpu1_point_gs): the same for the particles' pixel shaders. The key holds the choice: it has both shaders, and
+  // every pipeline, one built ahead of its first draw too, is made here. A shader that reads or writes anything else keeps the usual one, and
+  // so does a multisampled pass.
+  else if (key.point_sprite && !point_native && key.samples <= 1 && s.point_sprite_few_gs && PointFewFits(plume::Deko3DShaderInputMask(desc.pixelShader),
+                                                                    plume::Deko3DShaderOutputMask(desc.vertexShader))) {
+    if (desc.geometryShader == s.point_sprite_gs.get())
+      desc.geometryShader = s.point_sprite_few_gs.get();
+    else if (desc.geometryShader == s.point_sprite_noclip_gs.get() && s.point_sprite_few_noclip_gs)
+      desc.geometryShader = s.point_sprite_few_noclip_gs.get();
+  }
 #endif
   desc.primitiveTopology = key.topology;
 
@@ -576,19 +617,24 @@ std::unique_ptr<plume::RenderPipeline> Build(const PipelineKey &key, const Pipel
   desc.dynamicDepthBiasEnabled = banjo::renut_gpu::DepthBiasOn() && s.device->getCapabilities().dynamicDepthBias;
 
   // RB_DEPTHCONTROL.
-  const u32 dc = key.depth_control;
+  const u32 dc = DepthControlForFaces(key.depth_control, key.mode_control);  // port 2234: no back face for a rectangle, point or line
+  const u32 stencil_ref_mask = StencilFacesOn() ? StencilRefMaskForFaces(key.stencil_ref_mask, key.stencil_ref_mask_bf, dc, key.mode_control)
+                                                : key.stencil_ref_mask;
+  static const bool needs_test = REXCVAR_GET(renut_depth_write_needs_test);
   if (key.depth_format != plume::RenderFormat::UNKNOWN) {
     desc.depthEnabled = dc & 2;
-    desc.depthWriteEnabled = dc & 4;
+    desc.depthWriteEnabled = PipelineWritesDepth(dc, needs_test);  // port 2318
+    desc.pixelShaderDepth =
+        key.pixel_shader && (static_cast<const ShaderCacheEntry *>(key.pixel_shader)->shaderFlags & kShaderFlagPixelDepth);  // port 2279
     // banjo-nx (2026-10-18): a test that always passes and writes nothing has no effect; off, the GPU does not read the
     // depth target for it (full-screen passes over a bound depth target).
     if (desc.depthEnabled && !desc.depthWriteEnabled && ((dc >> 4) & 7) == 7)
       desc.depthEnabled = false;
     desc.depthFunction = ConvertCompareFunction((dc >> 4) & 7);
     desc.stencilEnabled = dc & 1;
-    desc.stencilReference = key.stencil_ref_mask & 0xFF;
-    desc.stencilReadMask = (key.stencil_ref_mask >> 8) & 0xFF;
-    desc.stencilWriteMask = (key.stencil_ref_mask >> 16) & 0xFF;
+    desc.stencilReference = stencil_ref_mask & 0xFF;
+    desc.stencilReadMask = (stencil_ref_mask >> 8) & 0xFF;
+    desc.stencilWriteMask = (stencil_ref_mask >> 16) & 0xFF;
     desc.stencilFrontFace.compareFunction = ConvertCompareFunction((dc >> 8) & 7);
     desc.stencilFrontFace.failOp = ConvertStencilOp((dc >> 11) & 7);
     desc.stencilFrontFace.passOp = ConvertStencilOp((dc >> 14) & 7);
@@ -638,7 +684,7 @@ std::unique_ptr<plume::RenderPipeline> Build(const PipelineKey &key, const Pipel
     if (const int bits = PsStateProbeBits(probe, hash); bits >= 0) {
       RGPU_INFO("[psstate] PS {:016X}: depth test {} write {} func {}, stencil {} ref/masks {:08X}, colour mask {:X}, {} targets; "
                 "without {} (renut_diag_ps_state)", hash, desc.depthEnabled, desc.depthWriteEnabled, (dc >> 4) & 7,
-                desc.stencilEnabled, key.stencil_ref_mask, key.color_mask, key.color_count, bits);
+                desc.stencilEnabled, stencil_ref_mask, key.color_mask, key.color_count, bits);
       if (bits & (kProbeDepthWrites | kProbeDepthTest))
         desc.depthWriteEnabled = false;
       if (bits & kProbeDepthTest)
@@ -955,8 +1001,7 @@ std::unique_ptr<plume::RenderPipeline> Build(const PipelineKey &key, const Pipel
   desc.specConstants = spec_count ? spec : nullptr;
   desc.specConstantsCount = spec_count;
   if (REXCVAR_GET(banjo_deko3d_variant_log)) {
-    static std::mutex log_mutex;
-    static std::unordered_set<std::string> logged;
+    static banjo::renut_gpu::LineLog log;  // port 2404
     static std::ofstream log_file(banjo::renut_gpu::NextToExecutable("deko3d_variants.txt"), std::ios::app);
     const auto *vs_entry = static_cast<const ShaderCacheEntry *>(key.vertex_shader);
     const auto *ps_entry = static_cast<const ShaderCacheEntry *>(key.pixel_shader);
@@ -966,12 +1011,17 @@ std::unique_ptr<plume::RenderPipeline> Build(const PipelineKey &key, const Pipel
     // The state the blend skip and the output trim are decided from (tools/deko3d_variant_cache.py skips these).
     line += fmt::format(" | targets {} format0 {} blend0 {:08X} mask {:04X} depth {:08X} a2c {} gs {}", key.color_count,
                         int(key.color_formats[0]), key.blend_control[0], key.color_mask, key.depth_control,
-                        key.alpha_to_coverage, key.point_sprite | key.rectangle_list);  // banjo-nx (2026-10-20): gs
-    std::lock_guard<std::mutex> lock(log_mutex);
-    if (log_file && logged.insert(line).second) {
-      log_file << line << '\n';
+                        key.alpha_to_coverage, key.point_sprite ? 2u : key.rectangle_list);  // banjo-nx (2026-10-20): gs
+    static constexpr auto kWrite = [](const std::vector<std::string> &lines) {
+      if (!log_file)
+        return;
+      for (const std::string &l : lines)
+        log_file << l << '\n';
       log_file.flush();
-    }
+    };
+    log.Add(std::move(line), kWrite, [] {
+      return banjo::renut_gpu::StartLongLivedThread([] { log.Loop(kWrite, [] { return true; }); }, 32 * 1024, /*optional=*/true);
+    });
   }
 
   plume::RenderInputSlot slots[kMaxVertexStreams + 1];
@@ -1008,6 +1058,9 @@ std::unique_ptr<plume::RenderPipeline> Build(const PipelineKey &key, const Pipel
     const auto *vs = static_cast<const ShaderCacheEntry *>(key.vertex_shader);
     const auto *ps = static_cast<const ShaderCacheEntry *>(key.pixel_shader);
     pipeline->setName(fmt::format("vs_{:016x} ps_{:016x}", vs ? vs->hash : 0, ps ? ps->hash : 0));
+#if defined(PLUME_DEKO3D)
+    plume::Deko3DTakesCover(pipeline.get());  // port 2283: a draw of the game's
+#endif
     return pipeline;
   }
   return nullptr;
@@ -1107,7 +1160,8 @@ PipelineKey StoredKey(const PipelineKey &key) {
   return stored;
 }
 
-std::vector<char> EncodeRecord(const PipelineKey &key, const HostVertexLayout &layout) {
+std::vector<char> EncodeRecord(const PipelineKey &key, const HostVertexLayout &draws) {
+  const HostVertexLayout &layout = draws.Whole();  // (port 2447: with the streams a shader does not read)
   ByteWriter w;
   w.Put(StoredKey(key));
   for (u32 s = 0; s < kMaxVertexStreams; ++s) {
@@ -1420,28 +1474,38 @@ void PipelineListWriterMain() { g_list.WriterLoop(); }
 
 namespace {
 
+// A list file's bytes. Port 395 (Gears-NX): one read, not a request to the card for every kilobyte. false: it cannot be opened.
+bool ReadListFile(const std::filesystem::path &path, std::vector<char> &bytes) {
+  bytes.clear();
+  std::ifstream in(path, std::ios::binary);
+  if (!in)
+    return false;
+  in.seekg(0, std::ios::end);
+  const std::streamoff length = in.tellg();
+  in.seekg(0, std::ios::beg);
+  if (length > 0) {
+    bytes.resize(size_t(length));
+    if (!in.read(bytes.data(), std::streamsize(bytes.size())))
+      bytes.resize(size_t(std::max<std::streamsize>(in.gcount(), 0)));  // (a short read: what came, as before)
+  }
+  return true;
+}
+
 // The records of the list file; empty (and the file started over) when it
 // is missing or from another version.
 std::vector<std::unique_ptr<Job>> LoadList() {
   std::vector<std::unique_ptr<Job>> jobs;
   const std::filesystem::path path = banjo::renut_gpu::NextToExecutable(REXCVAR_GET(renut_pipeline_list));
-  std::ifstream in(path, std::ios::binary);
-  if (!in)
-    return jobs;
   std::vector<char> bytes;
   if (REXCVAR_GET(renut_pipeline_list_read_whole)) {  // port 395 (Gears-NX): one read
-    in.seekg(0, std::ios::end);
-    const std::streamoff length = in.tellg();
-    in.seekg(0, std::ios::beg);
-    if (length > 0) {
-      bytes.resize(size_t(length));
-      if (!in.read(bytes.data(), std::streamsize(bytes.size())))
-        bytes.resize(size_t(std::max<std::streamsize>(in.gcount(), 0)));  // (a short read: what came, as before)
-    }
+    if (!ReadListFile(path, bytes))
+      return jobs;
   } else {
+    std::ifstream in(path, std::ios::binary);
+    if (!in)
+      return jobs;
     bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
   }
-  in.close();
   ListHeader header{};
   if (bytes.size() >= sizeof(header))
     std::memcpy(&header, bytes.data(), sizeof(header));
@@ -1539,29 +1603,33 @@ void AddReleaseList(std::vector<std::unique_ptr<Job>> &jobs) {
     return;
   std::filesystem::path path = banjo::renut_gpu::NextToExecutable(REXCVAR_GET(renut_pipeline_list));
   path.replace_filename(path.stem().string() + "_release" + path.extension().string());
-  std::ifstream in(path, std::ios::binary);
-  if (!in)
+  std::vector<char> bytes;  // port 2364: whole, as the recorded one (it was read a record at a time, in requests of a kilobyte)
+  if (!ReadListFile(path, bytes))
     return;
   ListHeader header{};
-  if (!in.read(reinterpret_cast<char *>(&header), sizeof(header)) || std::memcmp(header.magic, kListMagic, 4) != 0 ||
+  if (bytes.size() >= sizeof(header))
+    std::memcpy(&header, bytes.data(), sizeof(header));
+  if (bytes.size() < sizeof(header) || std::memcmp(header.magic, kListMagic, 4) != 0 ||
       header.version != kListVersion || header.key_size != sizeof(PipelineKey) || header.streams != kMaxVertexStreams) {
     RGPU_WARN("Pipeline list {} (the release's): not a version {} list, not used", path.string(), kListVersion);
     return;
   }
   // A record is the key, sixteen streams and at most 64 elements with their names (DecodeRecord): far below this.
   constexpr u32 kMaxRecord = 64 * 1024;
-  std::vector<char> record;
   size_t records = 0, added = 0, unread = 0;
-  u32 size = 0;
-  while (in.read(reinterpret_cast<char *>(&size), sizeof(size))) {
+  for (size_t at = sizeof(header); bytes.size() - at >= sizeof(u32);) {
+    u32 size;
+    std::memcpy(&size, bytes.data() + at, sizeof(size));
+    at += sizeof(size);
     if (size < sizeof(PipelineKey) || size > kMaxRecord)
       break;  // not a record: the rest cannot be found
-    record.resize(size);
-    if (!in.read(record.data(), std::streamsize(size)))
+    if (bytes.size() - at < size)
       break;  // cut short
+    const char *const record = bytes.data() + at;
+    at += size;
     ++records;
     auto job = std::make_unique<Job>();
-    if (!DecodeRecord(record.data(), record.size(), *job)) {
+    if (!DecodeRecord(record, size, *job)) {
       ++unread;  // a shader this build lacks
       continue;
     }
@@ -1817,7 +1885,10 @@ bool Specialised(const PipelineKey &key) {
   if (key.sasrt_words[kDepthTestWord] & kLateDepthTestBit)  // port 1253: built aside, the draws take the usual pipeline until then
     return true;
   const uint32_t kept7 = AsuraGenericKeptWord7();  // asura-nx: 0 with the key off
-  for (uint32_t i = 0; i < 20; ++i) {  // sasrt-nx (2026-11-08, the third round)
+  // Port 2324 (LP3-nx's review of 2 December, D3): every word. The loop still ended at the twenty there were before ssasr-nx's (20-35), so
+  // a draw with values in those alone (a depth-only one: constant 1377) had its pipeline compiled on the render thread instead of
+  // taking the generic one, which clears them all, while a worker builds it.
+  for (uint32_t i = 0; i < std::size(key.sasrt_words); ++i) {  // sasrt-nx (2026-11-08, the third round)
     // asura-nx: the clamps a generic fallback keeps are not a specialisation.
     const uint32_t w = (i == 7) ? (key.sasrt_words[7] & ~kept7) : key.sasrt_words[i];
     if (w)
@@ -2195,10 +2266,14 @@ static plume::RenderPipeline *GetPipelineSlow(const PipelineKey &key, const Pipe
 }
 
 void StartPipelinePrebuild() {
+  const auto t0 = std::chrono::steady_clock::now();
   std::vector<std::unique_ptr<Job>> jobs = LoadList();
   AddReleaseList(jobs);  // port 1138
   if (jobs.empty())
     return;
+  // Port 2364: what the start waits for here (re_tasm-nx: a 16 MB list took 4.2 s in the emulator and 20 s or more on its console).
+  RGPU_INFO("Pipeline lists: {} pipelines to build ahead, read in {:.0f} ms", jobs.size(),
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
   std::lock_guard lock(g_prebuild.mutex);
   g_prebuild.jobs = std::move(jobs);
   for (const auto &job : g_prebuild.jobs) {

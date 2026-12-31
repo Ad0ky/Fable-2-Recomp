@@ -20,6 +20,7 @@ HEAD = r'''
 #include <vector>
 #include "edram_stencil_rule.h"
 #include "depth_keep_rule.h"
+#include "written_channels_rule.h"
 using u32 = uint32_t; using u8 = uint8_t;
 using namespace renut::gpu;
 namespace d3d { constexpr u32 kMaxRenderTargets = 4; }
@@ -37,6 +38,7 @@ struct HostSurface {
   uint8_t es_slot = 0;
   const HostSurface *synced_view = nullptr;
   u32 color_info_word = 0, guest_va = 0;
+  WrittenChannels written;  // port 2433
 };
 struct Targets { HostSurface *colors[4] = {}; u32 color_count = 0; HostSurface *depth = nullptr; };
 #define REXCVAR_GET(x) false
@@ -48,6 +50,7 @@ static uint64_t g_surface_write_seq = 0, g_blur_color_write_last = 0;
 static const HostSurface *g_ui_depth_diag = nullptr;
 static struct { const HostSurface *src = nullptr; } g_cdiag;
 static uint64_t slow_ = 0;
+static bool RestoreChannelsOn() { return true; }  // port 2433
 static void Note(uint64_t what, const HostSurface *s, uint64_t more) { log_.push_back(what << 56 | uint64_t(s->guest_va) << 40 | (more & 0xFFFFFFFFFFull)); }
 static void UiDepthDiagNoteDraw(HostSurface *d) { Note(1, d, 0); }
 static void CascadeDiagDraw(u32 dc, u32 srm) { log_.push_back(uint64_t(dc) << 32 | srm); }
@@ -55,7 +58,11 @@ static void RrNoteDraw(HostSurface *c, bool, bool) { ++c->rr_notes; Note(2, c, c
 static void NoteDepthDirtyRect(HostSurface *d, const plume::RenderRect &r) { Note(3, d, r.left); }
 static void SsasrAliasedColorWinsLocked(const Targets &t, u32 n, u32 mask) {
   Note(4, t.depth, mask ^ n);
-  if (t.color_count && n && (mask & 0xF)) t.colors[0]->write_seq = ++g_surface_write_seq;
+  if (t.color_count && n && (mask & 0xF)) {
+    const uint64_t was = t.colors[0]->write_seq;
+    t.colors[0]->write_seq = ++g_surface_write_seq;
+    t.colors[0]->written.Renumbered(was, g_surface_write_seq);
+  }
 }
 static void SasrtWarnStencilOnD32f(const HostSurface *d, bool, bool first) {
   if (first || d->format == plume::RenderFormat::D32_FLOAT) Note(5, d, first);
@@ -78,7 +85,7 @@ int main() {
   static Set A, B;
   Make(A), Make(B);
   std::mt19937 rng(7);
-  uint64_t stands = 0, draws = 0;
+  uint64_t stands = 0, draws = 0, parts = 0;
   Targets ta, tb;
   PipelineKey key;
   for (int n = 0; n < 2000000; ++n) {
@@ -142,6 +149,12 @@ int main() {
         std::printf("draw %d: target %d differs\n", n, i);
         return 1;
       }
+      parts += a.written.partial_seq != 0;
+      if (a.written.partial_seq != b.written.partial_seq || a.written.whole_seq != b.written.whole_seq ||
+          std::memcmp(a.written.channel_seq, b.written.channel_seq, sizeof(a.written.channel_seq))) {
+        std::printf("draw %d: target %d: other channels written (port 2433)\n", n, i);
+        return 1;
+      }
       if (a.depth && Due(before::g_es_colour, before::g_es_slot, a) != Due(after::g_es_colour, after::g_es_slot, b)) {
         std::printf("draw %d: depth target %d: another answer whether its stencil is the colour's\n", n, i);
         return 1;
@@ -153,7 +166,7 @@ int main() {
     }
   }
   std::printf("%.1f %% of %llu draws noted nothing\n", 100.0 * double(stands) / double(draws), (unsigned long long)draws);
-  return stands * 3 < draws;
+  return stands * 3 < draws || parts == 0;  // (parts: targets with some channels written were compared)
 }
 '''
 
@@ -173,7 +186,8 @@ def main():
     slow = slow.replace('{', '{ ++slow_;', 1)
     clear = piece(src, 'void EdramStencilNoteClearLocked(const Targets &t, u32 flags) {')
     entries = src[src.index('EsColour *g_es_last_entry = nullptr;'):src.index('void EsNoteStencil(HostSurface *d)')]  # EsEntryOf, EsNoteColour
-    common = [WORLD_HEAD, piece(src, 'struct KeyHot {', '\n};\n'), piece(es, 'struct EsLast {', '\n};\n'),
+    common = [WORLD_HEAD, piece(src, 'static void NotePartialWritesLocked('), piece(src, 'constexpr bool WritesPartOfATarget('),
+              piece(src, 'struct KeyHot {', '\n};\n'), piece(es, 'struct EsLast {', '\n};\n'),
               'static EsLast g_es_last;\nstatic bool EsOn() { return true; }\n',
               src[src.index('struct EsColour {'):src.index('uint64_t g_es_done = 0')],
               'static u32 EsBase(const HostSurface *s) { return s->color_info_word & 0xFFFu; }\n', entries, piece(src, 'void EsNoteStencil(HostSurface *d) {'), slow, clear]

@@ -6,7 +6,7 @@ back, stvx v0 to the object):
   - the frame store before the reload still becomes raw (nothing writes v0 before it);
   - RENUT_RAW_MACRO_WRITES=0 gives the old rule (the store after the reload raw: the bug);
   - a macro that names another register (REX_STACK_FWD4(l_v1, ...)) and l_v0 inside l_v01 do not end the pair;
-  - a line already /*raw*/ is left alone (the reason copies made with the old rule need making afresh).
+  - a line already /*raw*/ is left alone (the reason copies made with the old rule need making afresh; port 2436 does).
   python tools/tests/raw_macro_writes_test.py
 """
 import importlib
@@ -27,6 +27,7 @@ def check(cond, what):
 
 
 def load(flag):
+    os.environ['RENUT_RAW_ANY_MENTION'] = '0'  # (the list's rule; port 2436 asks the other way round: raw_any_mention_test.py)
     if flag is None:
         os.environ.pop('RENUT_RAW_MACRO_WRITES', None)
     else:

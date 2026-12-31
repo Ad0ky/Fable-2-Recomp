@@ -660,6 +660,11 @@ std::string KernelState::ResolveModulePath(const std::string_view name) {
   return entry ? entry->absolute_path() : std::string(name);
 }
 
+static bool SameNameModules() {  // port 547's key
+  static std::atomic<int8_t> same_name_slot{0};  // port 1178
+  return ::rex::LatchedFlag(same_name_slot, [] { return bool(REXCVAR_GET(kernel_module_same_name)); });
+}
+
 object_ref<XModule> KernelState::FindLoadedModule(const std::string_view name, const std::string_view path,
                                                   bool user_only) {
   if (name.empty()) {
@@ -687,6 +692,16 @@ object_ref<XModule> KernelState::FindLoadedModule(const std::string_view name, c
     for (auto user_module : user_modules_) {
       if (user_module->Matches(path)) {
         return retain_object(user_module.get());
+      }
+    }
+    // Port 2233 (fh2-recompiled, Gabrick75, 7a07d9c30; 2026-12-30): then by its file name, as LoadUserModule does since port 547. A
+    // DLL asked for with another folder in its path was "not loaded" to XexGetModuleHandle, and a second XexLoadImage of it went the
+    // long way, which keeps a reference that no XexUnloadImage gives back.
+    if (SameNameModules()) {
+      for (auto user_module : user_modules_) {
+        if (!user_module->is_executable() && rex::system::SameModuleFile(user_module->path(), path)) {
+          return retain_object(user_module.get());
+        }
       }
     }
   }
@@ -876,10 +891,7 @@ object_ref<UserModule> KernelState::LoadUserModule(const std::string_view raw_na
     // path (FF XIII-2 loads its zone DLLs as "%s\z%04d.xex" from more than one place) is the same module, as the
     // console's loader finds it by its file name; loading it again failed (its address range taken by the first) and
     // the zone ran without its code. Never the executable.
-    static std::atomic<int8_t> same_name_slot{0};  // port 1178
-    const bool same_name =
-        ::rex::LatchedFlag(same_name_slot, [] { return bool(REXCVAR_GET(kernel_module_same_name)); });
-    if (same_name) {
+    if (SameNameModules()) {
       for (auto& existing_module : user_modules_) {
         if (!existing_module->is_executable() && rex::system::SameModuleFile(existing_module->path(), path)) {
           REXSYS_INFO("LoadUserModule: '{}' is the loaded '{}' (kernel_module_same_name)", path,

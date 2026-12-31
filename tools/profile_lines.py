@@ -50,6 +50,9 @@ import struct
 import subprocess
 import sys
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'sdk', 'switch_pack'))
+from pack_nro import plain_file  # noqa: E402
+
 _KIT = os.path.join(os.environ.get('DEVKITPRO', 'C:/devkitPro'), 'devkitA64', 'bin', 'aarch64-none-elf-addr2line')
 ADDR2LINE = next((p for p in (_KIT + '.exe', _KIT, 'C:/devkitPro/devkitA64/bin/aarch64-none-elf-addr2line.exe')
                   if os.path.isfile(p)), 'aarch64-none-elf-addr2line')
@@ -281,7 +284,7 @@ def read_map(path, files=False):
 
 def read_nro(path):
     """the code of an NRO: address 0 of the linker map is its first byte"""
-    d = open(path, 'rb').read()
+    d = plain_file(path)  # port 2257: a packed NRO is read as the program in it
     if d[16:20] != b'NRO0':
         sys.exit('%s: not an NRO' % path)
     at, size = struct.unpack_from('<II', d, 0x20)

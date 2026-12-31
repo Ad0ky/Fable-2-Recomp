@@ -90,6 +90,9 @@ The everyday build (`app/out/switch`, every shader built in, no LTO):
 tools\build_switch.bat
 ```
 
+`renut.nro` is packed (port 2257, [switch-packed-nro.md](switch-packed-nro.md)): about 0.4 of the size of `renut_unpacked.nro` beside it, which is the
+one for an emulator. `-DREXGLUE_NRO_PACK=OFF` makes the plain one alone.
+
 The Switch build runs all guest float code in the host's flush mode (CG-13, CMake `BLUR_FPCR_ONE_MODE`, ON on the
 Switch since port 133, OFF on the PC): no `msr fpcr` between the game's VMX and scalar code. Not exact for scalar
 denormals: check each game with `tools/cg13_census.ps1` on the PC build (section 6, off-by-default.md section 2). A
@@ -236,7 +239,9 @@ then its `test/release_node.mjs` (its README). `wasm/renut_hlsl` must be rebuilt
 - **Ryujinx:** `tools/run_ryujinx.ps1 -Seconds N -Name X -Toml <file> -Build <folder under app/out>`, with a data folder
   of its own. One run at a time, when no other Ryujinx runs and nothing is compiling (a starved run says nothing);
   `-MinCommitGB` sets the free memory it waits for. It copies the toml over the emulator SD's: put it back after.
-  Frame rates and load times in the emulator are not measurements.
+  Frame rates and load times in the emulator are not measurements. Ryujinx as it is released does not know Maxwell's PRMT, which
+  the shaders use for their byte swaps, and skips it: wrong colours and missing characters there, right on the console. The
+  script says so after the run (port 2253): give the emulator's test toml `banjo_deko3d_uam_prmt = false`, never the port's own.
 - **Guard on the Switch side:** `tools/build_switch_guard.bat`, then a Ryujinx run with `banjo_cpu_verify` and the
   `banjo_hot_guard_*` keys. The guard cannot see a wrong "dead register" claim (its skip set comes from the same
   analysis): a run with `banjo_hot_poison_dead = true` and the guard off fills those registers with garbage after each

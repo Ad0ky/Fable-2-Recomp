@@ -12,7 +12,7 @@ import handover_share_test as h
 
 CALLED = ('static bool ResolveCopyFormatExact(', 'bool ResolveCopyPossible(', 'HostSurface *SampleGridSourceLocked(', 'bool SampleGridResolveWantedLocked(',
           'bool ColourLeavesLocked(', '[[gnu::noinline]] void UnhandQuietLocked(', '[[gnu::noinline]] bool HeldBackLocked(',
-          '[[gnu::always_inline]] inline void LeaveInTargetLocked(', 'bool HandOverResolveLocked(',
+          '[[gnu::always_inline]] inline void LeaveInTargetLocked(', '[[gnu::noinline]] void EndHeldForDrawnLocked(', 'bool HandOverResolveLocked(',
           '[[gnu::noinline]] static void ResolveTrimCheckLocked(', '[[gnu::noinline]] static bool ResolveFitLocked(',
           '[[gnu::always_inline]] static inline uint64_t ResolveSignature(', '[[gnu::always_inline]] inline bool NothingToCarryLocked(', '[[gnu::always_inline]] inline bool LeaveUsualLocked(')
 
@@ -37,7 +37,11 @@ def code(draw, header, cache, rule):
         'static uint64_t PassWord() { using namespace banjo::renut_gpu; return PwBit(kPwMade) | uint64_t(g_sw.min_texels) << 32 | (g_sw.test_lose ? PwBit(kPwLeaveTestLose) : 0u) | (g_sw.by_writes ? PwBit(kPwViewSyncWrites) : 0u) | ((%s) ? PwBit(kPwLeaveUsual) : 0u); }' % word,
         h.between(draw, 'struct HandedRef {', '[[gnu::always_inline]] inline void CountHanded('), fixed, LATER,
         'namespace detail {\n' + detail + '\n}\n', h.between(h.read('sample_grid_rule.h'), 'constexpr bool SampleGridIsNewer(', '}  // namespace renut::gpu'), *[h.function(draw, f) for f in CALLED[:6]], MATERIALISE, *[h.function(draw, f) for f in CALLED[6:]],
-        h.between(draw, 'struct ResolveCall {', '// The resolve of a depth target.'), part, MAIN])
+        h.between(draw, 'struct ResolveCall {', '// The resolve of a depth target.'),
+        # Port 2320: what a resolve writes whole is not drawn out before a carry (the carry is a stand-in here: LATER).
+        h.between(h.read('overwritten_resolve_rule.h'), 'struct ResolveCover {', '}  // namespace renut::gpu'),
+        'namespace banjo::renut_gpu { static std::atomic<int> g_ab_off{0}; }\nstatic const bool FLAGS_renut_overwritten_resolve_dropped = true;\nstatic HostTexture *g_overwritten_by_resolve = nullptr;',
+        h.function(draw, '[[gnu::noinline]] static HostTexture *OverwrittenByResolveLocked('), part, MAIN])
 
 
 PRELUDE = r'''
@@ -114,10 +118,12 @@ static bool LogLimited(u32 &, u32) { return false; }
 enum PassCount { kPassLeavesUsual }; static void CountPass(PassCount) { ++g_count_leaves; }
 static bool S4CaptureActive() { return false; } static void S4CaptureNote(const char *) {} static void S4CaptureResolveSourceLocked(HostSurface *, HostTexture *) {}
 static HostSurface *FusedEncodeSourceLocked(HostSurface *, HostTexture *, u32, u32) { return nullptr; } static void SyncColorViewLocked(HostSurface *s) { if (s->view && (g_sw.by_writes ? s->view_seq > s->write_seq : s->view_bound > s->bound_serial)) ++g_seen.synced, ++s->writes; }
+static struct { bool active = false; const void *ui = nullptr; } g_uip;
+static void UiDepthCompleteLocked() {}
 static struct { HostTexture *from = nullptr; bool read_ok = false; } g_pgr3_pending; static HostSurface *g_pgr3_pending_surface; static void Pgr3PendingFillLocked(const plume::RenderRect *) {}
 static plume::RenderRect ScaleRect(plume::RenderRect r, RenderScale) { return r; }
 static int SasrtOrderEvery() { return 0; } static struct { bool on = false; } g_sasrt_order; static void SasrtOrderToken(const std::string &) {}
-static bool Mua2ScaledFixed16(const HostSurface *) { return false; } static bool S4ep2ResolveClamp7e3On() { return false; } static bool S4ep2Is7e3Surface(const HostSurface *) { return false; }
+static bool Mua2ScaledFixed16(const HostSurface *) { return false; } static bool S4ep2ResolveClamp7e3On() { return false; } static bool S4ep2Is7e3Surface(const HostSurface *) { return false; } static bool TdResolve7e3RangeOn() { return false; } static float TdResolveAfter(const HostSurface *, const HostTexture *, int32_t) { return 0.0f; }
 static struct { plume::RenderFramebuffer *framebuffer = nullptr; } g_bound;
 static struct Stats { plume::RenderCommandList *command_list = nullptr; bool resolve_copy_ps = true; } g_state; static Stats &State() { return g_state; }
 namespace banjo::renut_gpu {

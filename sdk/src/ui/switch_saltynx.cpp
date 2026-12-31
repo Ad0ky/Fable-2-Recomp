@@ -150,7 +150,6 @@ uint8_t g_last_fps = 0;
 float g_last_average = 0.0f;
 uint16_t g_last_width = 0;
 uint16_t g_last_height = 0;
-uint64_t g_last_frames = 0;
 
 /*
  * Tick of the first attempt. The profiler thread calls Start() right at startup (it does not wait
@@ -312,7 +311,8 @@ void SeedBlock(BlockFps* block) {
   block->api = kApiVulkan;
   block->fps = g_last_fps;
   block->fps_average = g_last_average;
-  block->frame_number = g_last_frames;
+  // Port 2368 (mf2_nx 0.3.0): frame_number is Beat's alone. Written here too, from the profiler's own count, it jumped to another
+  // number once a second and back at the next present, and the overlay missed that frame.
   if (g_last_width && g_last_height) {
     // `calls` cannot be 0xFFFF: that is the mark the overlay uses to ask whether we know the resolution.
     const uint16_t how_many = g_last_fps ? uint16_t(g_last_fps) : uint16_t(1);
@@ -863,7 +863,7 @@ void Slide(uint64_t now) {
 
 void SetSliding(bool on) { g_sliding.store(on, std::memory_order_relaxed); }
 
-void Update(double fps_second, double fps_average, uint32_t width, uint32_t height, uint64_t frames) {
+void Update(double fps_second, double fps_average, uint32_t width, uint32_t height) {
   CheckConfigOnce();
   // Remembered before publishing. If the block appears later (overlay opened afterwards, or SaltyNX
   // slow to hand out the memory), it is seeded with these values the moment it exists.
@@ -874,7 +874,6 @@ void Update(double fps_second, double fps_average, uint32_t width, uint32_t heig
     g_last_width = uint16_t(width);
     g_last_height = uint16_t(height);
   }
-  g_last_frames = frames;
 
   /*
    * The block may be missing (SaltyNX was not handing out memory yet, or the allocation did not fit)

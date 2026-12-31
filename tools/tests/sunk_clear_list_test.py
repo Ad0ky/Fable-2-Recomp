@@ -133,6 +133,7 @@ struct Deko3DCommandList : RenderCommandList {
   void takeMarksOut(const Deko3DTexture *) {} const Deko3DTexture *countsTaken(Deko3DMarkCounts::Plan &) const { return nullptr; } void leaveCounts(const Deko3DTexture *, const RenderRect *, uint32_t);  // (port 1978)
   void loseMarks(const Deko3DTexture *, uint64_t) {} void sendSunkClear(const Deko3DTexture *);  // (port 1976: depth_marks_test.py)
   void flushBarriers() {} void emitBarrier(DkBarrier, uint32_t) {} void restoreScissors() { dkCmdBufSetScissors(cmd, 0, &kept, 1); }
+  void decompressWhole(const Deko3DTexture *) { dkCmdBufResolveDepthValues(cmd); }  // (port 2353: deko3d_words_test.py)
   static bool lazyResolvable(const Deko3DTexture *) { return false; }
   bool holdClear(const Deko3DTexture *t, const DkImageView &view, uint32_t planes, const uint32_t (&value)[4], const RenderRect *rects, uint32_t rectsCount);
   static void addStat(std::atomic<uint64_t> &c, uint64_t n) { c += n; }
@@ -141,6 +142,7 @@ struct Deko3DCommandList : RenderCommandList {
     const DkImageView *c[8]; const uint32_t n = framebuffer ? framebuffer->colorCount : 0; for (uint32_t i = 0; i < n; i++) c[i] = &framebuffer->colors[i];
     dkCmdBufBindRenderTargets(cmd, c, n, framebuffer && framebuffer->hasDepth ? &framebuffer->depth : nullptr); if (framebuffer) boundTargetsSerial = framebuffer->serial;
   }
+  bool repeatAny = false; void repeatWritten(const Deko3DTexture *) {}  // (repeat_copies_test.py's)
   void sendSunkBound(uint32_t); void sendSunkAlone(const Deko3DTexture *t, uint32_t); void sendSunkFor(const Deko3DTexture *t, uint32_t);
   void clearColor(uint32_t, RenderColor, const RenderRect *, uint32_t);
   void clearDepthStencil(bool, bool, float, uint32_t, const RenderRect *, uint32_t);

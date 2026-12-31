@@ -71,7 +71,7 @@ def around(draw, textures, textures_h, shader, resources):
         return 'a copy that stands is made again in place'
     # The declaration's number says all that its elements do.
     build = part(shader, 'void BuildDeclarationLayout(', '\n}\n')
-    if 'declaration.elements_id = DeclarationElementsId(declaration.elements);' not in build:
+    if 'declaration.elements_id = DeclarationElementsId(declaration.elements, declaration.layout_hash, declaration.layout.copy_hash);' not in build:
         return 'a declaration has no number'
     if 'XXH3_64bits(elements.data(), elements.size() * sizeof(GuestVertexElement))' not in shader:
         return 'a declaration\'s number is not of all its elements'
@@ -94,7 +94,7 @@ def around(draw, textures, textures_h, shader, resources):
 BROKEN = [('draw', '    ++g_mesh_gen;  // banjo-nx (2026-10-27): mesh objects may name it\n  g_range_gen += std::exchange(c.named, false);\n  NoteDrop(&c);\n  g_stream_cache_bytes -= c.bytes;\n  g_copy_pool.Free(c.copy);\n  c.copy = {};\n  c.bytes = 0;\n}\n\n// renut-ultimate',
            '    ;\n  g_range_gen += std::exchange(c.named, false);\n  NoteDrop(&c);\n  g_stream_cache_bytes -= c.bytes;\n  g_copy_pool.Free(c.copy);\n  c.copy = {};\n  c.bytes = 0;\n}\n\n// renut-ultimate'),
           ('draw', '++g_mesh_gen;  // banjo-nx (2026-10-27): entries may be erased next', ';  //'),
-          ('shader', '  declaration.elements_id = DeclarationElementsId(declaration.elements);\n', ''),
+          ('shader', '  declaration.elements_id = DeclarationElementsId(declaration.elements, declaration.layout_hash, declaration.layout.copy_hash);\n', ''),
           ('textures', 't.dimension != TextureDimension::Tex2D || t.stacked || t.depth != 1', 't.stacked || t.depth != 1'),
           ('textures', '  t.alpha_known = false;  // port 1732 (another image; its Upload reads it)\n', ''),
           ('draw', 'if (AlphaKeptOn() && ps.hash && ', 'if (AlphaKeptOn() && ')]

@@ -186,6 +186,7 @@ template <class... A> static bool GeometryObjectsQuick(const A &...);  // (port 
 // GetStreamSource and StreamShapeOf: the declaration's stride, else the device's, else the shader's; the vertices where the buffer object says (bit 8 of
 // its address here: a page further on).
 static u32 StrideOf(const ShaderRecord &vs, const u32 *strides, u32 byte, u32 stream) { return strides[stream] ? strides[stream] : byte ? byte : vs.bound_strides[stream]; }
+static bool StripCutElsewhere(const GuestDevice &, const DrawCall &) { return false; }  // (port 2444: index_rules_test.cpp)
 static StreamSource GetStreamSource(const GuestDevice &device, const DrawCall &, const ShaderRecord &vs, const u32 *strides, u32 stream) {
   const u32 at = d3d::kFirstVertexFetchIndex + d3d::StreamFetchIndex(stream), w0 = device.VertexFetchWord(at, 0), w1 = device.VertexFetchWord(at, 1);
   const u32 stride = StrideOf(vs, strides, device.U8(d3d::kDeviceOffsetStreamStrides + stream), stream);

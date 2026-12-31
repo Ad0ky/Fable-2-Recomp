@@ -509,7 +509,11 @@ The work, in order
       - Materials, skies or effects with stale or zero constants, and the game calls the XDK's
         D3DDevice_GpuLoadShaderConstantF4Pointer (find it in the code: a LOAD_ALU_CONSTANT packet, 0xC0022F00, built
         from a constant buffer): one line in the hook list, RENUT_GPU_LOAD_SHADER_CONSTANTS_HOOK(sub_<address>);
-        (port 629).
+        (port 629). The form without a buffer, D3DDevice_GpuLoadShaderConstantF4(device, pixel, start, data, count), which games
+        use for bones (characters drawn as spikes): RENUT_GPU_LOAD_SHADER_CONSTANTS_ADDRESS_HOOK(sub_<address>); (port 2478).
+      - The world black or missing while menus and effects draw, in a game that records command buffers: its own function
+        D3DDevice_QueryBufferSpace(device, used, free) may answer that no room is left in the pool the game keeps for
+        packets, which Renut does not write: one line, RENUT_QUERY_BUFFER_SPACE_HOOK(sub_<address>); (port 2479).
       - An achievement with ID 0 in the title data: listed and unlocked now (port 632).
    q. The checks of ports 639-656 (2026-12-09; pgr4-nx's second render-thread round, PGR4). Write each line's numbers
       and verdict in the table.

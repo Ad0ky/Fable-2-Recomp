@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Read a frame capture (captures/frame_<n>_<s>s/, render/draw.cpp "full frame captures", s4ep2_frame_capture).
 S4ep2-XBLA-nx's tools/s4_capture_read.py (github.com/FurryLilManChild/S4ep2-XBLA-nx, GPL-3.0, 0.5.1, its bbf7eb58);
-the base's plume formats added to its table. Needs numpy and zstandard (pip).
+the base's plume formats added to its table. Needs numpy, and Python 3.14 (compression.zstd) or zstandard (pip).
 
   frame_capture_read.py images <capture folder> [--out DIR] [--only N,N,...]
       every img_*.bin.zst to PNG (values clamped to 0..1, and a second PNG scaled by the image's own maximum for float
@@ -19,10 +19,24 @@ import struct
 import sys
 
 import numpy as np
-import zstandard
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import capture_unpack  # noqa: E402
+
+
+def unzstd(data):
+    """Port 2405 (lego-lord-of-the-rings-nx, 2026-12-17): the first frame of 'data', as far as it goes (a run that stopped while it wrote
+    leaves half a one). The tool asked for the zstandard module and did not start without it."""
+    try:
+        from compression import zstd
+        return zstd.ZstdDecompressor().decompress(data)
+    except ImportError:
+        pass
+    try:
+        import zstandard
+    except ImportError:
+        sys.exit('frame_capture_read: needs Python 3.14 (compression.zstd) or the zstandard module')
+    return zstandard.ZstdDecompressor().decompressobj().decompress(data)
 
 # plume::RenderFormat (plume_render_interface_types.h order).
 FORMATS = """UNKNOWN R32G32B32A32_TYPELESS R32G32B32A32_FLOAT R32G32B32A32_UINT R32G32B32A32_SINT R32G32B32_TYPELESS
@@ -38,7 +52,7 @@ D24_UNORM_S8_UINT R10G10B10A2_UNORM R11G11B10_FLOAT R5G6B5_UNORM R5G5B5A1_UNORM 
 
 
 def read_image(path):
-    raw = zstandard.ZstdDecompressor().decompressobj().decompress(open(path, 'rb').read())
+    raw = unzstd(open(path, 'rb').read())
     end = raw.index(b'\n')
     head = raw[:end].decode().split()
     fields = dict(zip(head[1::2], head[2::2]))
@@ -171,7 +185,7 @@ def cmd_images(args):
     only = set(int(x) for x in args.only.split(',')) if args.only else None
     scan = os.path.join(args.folder, 'scanout.rgba.zst')
     if os.path.exists(scan):
-        raw = zstandard.ZstdDecompressor().decompressobj().decompress(open(scan, 'rb').read())
+        raw = unzstd(open(scan, 'rb').read())
         end = raw.index(b'\n')
         f = raw[:end].decode().split()
         w, h, stride = int(f[2]), int(f[4]), int(f[6])
@@ -214,7 +228,9 @@ def cmd_pixel(args):
 
 
 def cmd_draw(args):
-    raw = zstandard.ZstdDecompressor().decompressobj().decompress(open(os.path.join(args.folder, 'draws.bin.zst'), 'rb').read())
+    # (banjo_gpu5_capture_images = false: in parts, the last of them draws.bin.zst)
+    raw = b''.join(unzstd(open(os.path.join(args.folder, f), 'rb').read())
+                   for f in sorted(os.listdir(args.folder)) if re.fullmatch(r'draws(_\d+)?\.bin\.zst', f))
     off = 0
     head = struct.Struct('<4sIIIIIQQ')
     while off < len(raw):

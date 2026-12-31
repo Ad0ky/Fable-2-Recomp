@@ -105,11 +105,24 @@ struct HostVertexLayout {
   // layout: kZeroStreamSlot, or on deko3d (vertex buffers 0-15 only) the highest stream the layout leaves free. The
   // draws bind the zero stream there, the pipeline names it for the elements that read it (ZeroSlotOf).
   u32 zero_slot = kZeroStreamSlot;
+  // Port 2352: what the converted copies of its streams are kept by (ConvertedCopyHash, below), beside what every draw from them reads.
+  uint64_t copy_hash = 0;
+  // Port 2447 (render/read_streams.h): the streams a shader reads nothing of, taken out of used_mask and of their 'used'; and the layout
+  // with them, of which the pipeline is made (null: this is the whole one).
+  u32 left_out = 0;
+  const HostVertexLayout *whole = nullptr;
+  const HostVertexLayout &Whole() const { return whole ? *whole : *this; }
   HostVertexStream streams[kMaxVertexStreams];
   std::vector<plume::RenderInputElement> input_elements;  // semantic names are static strings
 };
 
 HostVertexLayout BuildHostVertexLayout(const GuestVertexElement *elements, u32 count);
+
+// Port 2352 (re_tasm-nx, daitama; its stream_hash): a number for the layout 'layout_hash' identifies (VertexDeclarationRecord) and for
+// how its vertices are made from the game's: where each element lies there and how its words are read. layout_hash says neither: two
+// declarations that read a buffer at different places into the same host elements (a mesh with two sets of texture coordinates, one of
+// them drawn at a time) had one converted copy between them, and the second drew with the first one's.
+uint64_t ConvertedCopyHash(const HostVertexLayout &layout, uint64_t layout_hash);
 
 // D3DDECLTYPE bits for a vertex fetch of 'format' (GPUVERTEXFORMAT) reading its
 // components in order (the shader applies its own swizzle), or kDeclTypeUnused

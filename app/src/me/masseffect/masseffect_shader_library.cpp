@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -10,6 +11,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 /*
  * xxHash reads with memcpy (XXH_FORCE_MEMORY_ACCESS 0). With the method it picks for GCC (1) it reads
  * through 64- and 32-bit pointers without may_alias, and GCC may hoist that read above the write of the
@@ -210,12 +212,20 @@ const std::vector<uint32_t>& Shader::Spirv() const {
   if (ready.v.load(std::memory_order_acquire)) return spirv_lazy;  // the prefetch published it meanwhile
   std::vector<uint8_t> temporal;
   std::vector<uint32_t> data;
-  if (const char* error = ReadEntry(file->principal, *this, temporal, data)) {
-    std::fprintf(stderr, "[masseffect] shader library %s: entry %016llX: %s\n", file->path.string().c_str(),
-                 static_cast<unsigned long long>(fingerprint), error);
+  // Port 2475 (mirrorsedge-nx, etonedemid, 30 November 2026): one start of 218 there died here, 4 s in, on a read from
+  // the SD card that failed while another thread's failed too. It is tried again three times before giving up.
+  const char* error = nullptr;
+  for (int attempt = 0; attempt < 4; ++attempt) {
+    if (attempt) {
+      std::clearerr(file->principal);
+      std::this_thread::sleep_for(std::chrono::milliseconds(50 * attempt));
+    }
+    if (!(error = ReadEntry(file->principal, *this, temporal, data))) break;
+    std::fprintf(stderr, "[masseffect] shader library %s: entry %016llX: %s (attempt %d)\n",
+                 file->path.string().c_str(), static_cast<unsigned long long>(fingerprint), error, attempt + 1);
     std::fflush(stderr);
-    std::abort();
   }
+  if (error) std::abort();
   Publish(*file, *this, std::move(data));
   return spirv_lazy;
 }

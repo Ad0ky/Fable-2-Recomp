@@ -91,8 +91,11 @@ bool Deko3DDepthResolveOn();  // sasrt_deko3d_depth_resolve (sasrt-nx)
 bool Deko3DDepthResolveLazyOn();  // ultimate_deko3d_depth_resolve_lazy (renut-ultimate, 2026-11-08)
 RENUT_ULT_SWITCH(Deko3DSunkClearsOn)  // renut_deko3d_sunk_clears (port 1289)
 bool Deko3DCoveredClearsOn();  // renut_covered_clears (port 1545; asked once)
-bool DrawIntoSwapImageOn();  // renut_draw_into_swap_image (port 1546; asked once)
+bool PassIntoSwapImageOn();  // renut_draw_into_swap_image (port 1546; asked once)
+bool UiIntoSwapImageOn();    // banjo_gpu4_ui_into_swap (banjo-nx, 2026-12-30; asked once)
+bool DrawIntoSwapImageOn();  // either: the swap chain's images may be drawn into by a pass of the game's
 bool Deko3DSunkStencilOn();  // renut_deko3d_sunk_stencil (port 1530; asked once)
+bool Deko3DOwnDepthZcullOn();  // renut_zcull_own_depth (port 2279; asked once)
 RENUT_ULT_SWITCH(Deko3DCopyWaitOn)  // sasrt_deko3d_copy_wait (sasrt-nx)
 bool Deko3DClearNewOn();  // sasrt_renut_deko3d_clear_new (sasrt-nx)
 bool Deko3DVolumeAsArrayOn();  // sasrt_renut_deko3d_volume_as_array (sasrt-nx; pacman-nx's banjo_renut_volume_stacked)
@@ -117,6 +120,10 @@ RENUT_SWITCH_HOT(IlomiloClipDisableOn, ::banjo::renut_gpu::kDsIlomiloClipDisable
 RENUT_ULT_SWITCH_OFF(IlomiloRectDepthClampOn)  // ilomilo_renut_rect_depth_clamp (ilomilo-nx): rectangle lists clamp depth
 bool IlomiloGsNoClipOn();  // ilomilo_renut_gs_no_clip (ilomilo-nx): the geometry shaders without the clip distance
 bool PointLeanGsOn();  // renut_point_lean_gs (port 1148, gracemeria-nx): point sprites with the fog and the point coordinate alone
+bool PointFewGsOn();   // banjo_gpu1_point_gs: point sprites with TEXCOORD0, TEXCOORD1, COLOR0 and the point coordinate alone
+bool PointFewVsOn();   // banjo_gpu1_point_vs: ... and their vertex shaders writing no more than that
+bool PointStripOn();   // banjo_gpu1_point_strip: point sprites as strips of four corners, an instance a point, without a geometry shader
+bool DepthResolveShortOn();  // banjo_gpu1_depth_resolve_short: the scene depth's resolve by a shader made for its format
 RENUT_ULT_SWITCH(TextureSignsOn)     // sasrt_renut_texture_signs (sasrt-nx)
 bool TextureExpAdjustOn(); // sasrt_renut_texture_exp_adjust (sasrt-nx)
 bool TextureIntFormatOn(); // sasrt_renut_texture_int_format (sasrt-nx)

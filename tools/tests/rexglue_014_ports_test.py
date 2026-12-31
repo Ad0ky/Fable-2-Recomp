@@ -31,7 +31,7 @@ def body(text, signature):
 # ---- 724: physical heap
 mem = read('sdk/src/system/xmemory.cpp')
 check(re.search(r'REXCVAR_DEFINE_BOOL\(memory_physical_one_lock, true, "Memory"', mem), '724: the key, on')
-for sig, parent_op in (('bool PhysicalHeap::Release(', 'parent_heap_->Release('),
+for sig, parent_op in (('bool PhysicalHeap::ReleaseRegion(', 'parent_heap_->Release('),
                        ('bool PhysicalHeap::Decommit(', 'parent_heap_->Decommit('),
                        ('bool PhysicalHeap::Protect(', 'parent_heap_->Protect(')):
     fn = body(mem, sig)

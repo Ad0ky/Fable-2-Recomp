@@ -28,6 +28,18 @@ import crilayla  # port 1321
 SHADER_MAGIC = re.compile(rb"\x10\x2a[\x0e\x10\x11]", re.S)
 
 
+def inputs_fit(data, o, info, virt):
+    """Port 2401 (familyguy-nx, 16bryxn, 2026-12-25): whether a vertex shader's input list lies inside its container and names usages
+    there are (0 to 13). Its game's archives held one container with a good header and filler for a body: 12,938,949 inputs, and
+    XenosRecomp, which looks its usage names up by the field, crashed on it."""
+    if o + info + 0x24 > len(data):
+        return False
+    before, count = struct.unpack_from(">II", data, o + info + 0x18)
+    if before > 64 or count > 64 or info + 0x24 + 4 * (before + count) > virt:
+        return False
+    return all((e >> 12 & 15) < 14 for e in struct.unpack_from(">%dI" % count, data, o + info + 0x24 + 4 * before))
+
+
 def find_shader_headers(data, aligned=True):
     """aligned=False for data files that pack containers at any byte (Beautiful Katamari's models)."""
     hdrs = []
@@ -51,6 +63,8 @@ def find_shader_headers(data, aligned=True):
             continue
         poff, psize = struct.unpack_from(">II", data, o + so)
         if poff + psize != phys:
+            continue
+        if data[o + 3] & 1 and not inputs_fit(data, o, so, virt):  # port 2401
             continue
         hdrs.append(o)
     return hdrs

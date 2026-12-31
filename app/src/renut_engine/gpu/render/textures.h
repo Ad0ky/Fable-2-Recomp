@@ -29,6 +29,7 @@
 #include "renut_engine/gpu/d3d/d3d.h"
 #include "renut_engine/gpu/render/draw_epochs.h"  // port 1600: g_texture_frame, g_texture_epoch, g_layout_epoch, g_depth_epoch
 #include "renut_engine/gpu/render/format.h"
+#include "renut_engine/gpu/render/padded_resolve_rule.h"  // port 2438 (tested: tools/tests/padded_resolve_test.py)
 #include "renut_engine/gpu/render/pass_state.h"  // port 1628
 #include "renut_engine/gpu/render/render_scale.h"
 #include "renut_engine/gpu/render/resolve_alias_rule.h"  // port 1320
@@ -36,6 +37,7 @@
 #include "renut_engine/gpu/render/texture_epoch_filter.h"  // port 1613 (tested: tools/tests/texture_epoch_filter_test.cpp)
 #include "renut_engine/gpu/render/texture_layout.h"
 #include "renut_engine/gpu/render/texture_pages_rule.h"  // tabletennis-nx (tested: tools/tests/texture_pages_rule_test.cpp)
+#include "renut_engine/gpu/render/unmade_texture_rule.h"  // port 2442 (tested: tools/tests/unmade_texture_test.py)
 #include "renut_engine/gpu/render/unhashed_upload_rule.h"  // port 1734 (tested: tools/tests/unhashed_upload_test.py)
 
 namespace renut::gpu {
@@ -120,6 +122,9 @@ struct HostTexture : plume::Recycled<HostTexture> {
   // into 'texture' for good, and: the last one drawn out may still be left out (the command list knows whether it is).
   bool cond_copy_seeded = false;
   bool cond_copy_open = false;
+  // Port 2438: this texture (not a resolve's own) was copied from a colour resolve at its address: its image has that target's format,
+  // so guest bytes are never uploaded into it: without the resolve it is made again.
+  bool of_color_resolve = false;
   // banjo-nx (2026-10-19, banjo_renut_depth_words_lazy): a depth resolve destination writes its words (the 8_8_8_8
   // view of its memory) only once something has read them, or in its first resolves (words_probe counts them);
   // words_current: the words are the last resolve's. The last resolve's source (its surface by generation, the writes
@@ -134,6 +139,7 @@ struct HostTexture : plume::Recycled<HostTexture> {
   // asura-nx (asura_shadow_dirty_rect): the guest-pixel region (depth_resolved_x1 .., below) the last float-only ResolveDepth from
   // a tracked clear=1.0 depth target modified.
   bool depth_resolved_clean = false;
+  bool copied_twice = false;  // banjo-nx (2026-12-30, with copied_frame, below)
   // (the fourth line)
   uint64_t last_source_generation = 0;
   uint64_t last_source_writes = 0;
@@ -143,6 +149,9 @@ struct HostTexture : plume::Recycled<HostTexture> {
   // Port 1535 (renut_copy_shared_image): one more than the frame in which a draw last copied it over a whole target (0: none): the
   // resolves of a multisampled target into it go into an image the target of that copy can take.
   uint64_t exchange_frame = 0;
+  // banjo-nx (2026-12-30, banjo_gpu2_repeat_resolves; render/draw.cpp, RepeatCopyLocked): the frame in which a resolve left in its target's image
+  // was last drawn out into 'texture' (its low 32 bits), and whether a frame has ever had two of them: only then the next ones are looked at.
+  uint32_t copied_frame = UINT32_MAX;
 
   // blur-nx (2026-11-17, audit #4, blur_renut_texture_pool): how Create made 'texture' (a render target only), and the
   // image it made, so Retire gives back to the pool only that image under that description.
@@ -264,6 +273,10 @@ struct HostTexture : plume::Recycled<HostTexture> {
   // destination, and whether a stacked 2D array texture aliases its tiled slices (textures.cpp
   // StackedResolveSource); the stacked texture's per-layer views and framebuffers for the copy draw.
   uint64_t color_resolve_seq = 0;
+  static uint64_t NextColorResolve() {  // (port 2438: one count for all, on the render thread; never 0)
+    static uint64_t last = 0;
+    return ++last;
+  }
   std::vector<std::unique_ptr<plume::RenderTextureView>> stacked_layer_views;
   std::vector<std::unique_ptr<plume::RenderFramebuffer>> stacked_layer_framebuffers;
   // Port 1320 (renut_reinterpreted_resolves): the guest texels its colour resolves wrote, and the store cards' interval after the
@@ -271,6 +284,10 @@ struct HostTexture : plume::Recycled<HostTexture> {
   ResolvedArea resolved_area;
   uint64_t resolve_interval = UINT64_MAX;
   ResolveRest rest;  // port 2024 (render/resolve_memory_rule.h)
+  // Port 2275 (render/dead_resolve_rule.h): its place in the list of the destinations, and the store cards' interval from which a write
+  // is newer than the last look at which its header stood (UINT64_MAX: not looked at yet).
+  uint32_t dead_at = UINT32_MAX;
+  uint64_t dead_interval = UINT64_MAX;
   int32_t depth_resolved_x1 = 0, depth_resolved_y1 = 0, depth_resolved_x2 = 0, depth_resolved_y2 = 0;
   // A texture over a depth resolve's memory: the resolve its words were
   // copied from last.
@@ -375,13 +392,6 @@ inline void RecheckUnlockedRelaxedLocked() {
 void NoteTextureLockRange(u32 resource, u32 guest_address, u32 size, bool read_only = false);
 void NoteTextureUnlockRange(u32 resource);
 
-// fable2-nx (2026-11-14, the logo blinking): a CPU lock of a texture's memory (LockResource), by physical range. A tiled
-// texture whose guest extent a lock overlapped since its last check is hashed whole (ContentHash) instead of by
-// SampleHash's ends and eight probes, which missed the video decoder's new frames (most of the bright frames' texels
-// are the same white): the older frame was drawn again. Any thread.
-void NoteTextureLockRange(u32 resource, u32 guest_address, u32 size);
-void NoteTextureUnlockRange(u32 resource);  // the same range again at its unlock
-
 // fable2-nx (2026-11-14, the logo blinking): textures the game's CPU locks read-only (LockResource, flag 0x10). Fable 2
 // resolves its 280x180 32_FLOAT scene luminance into two of them in turn and reads them back on the CPU for the
 // exposure; Renut wrote no resolve back to guest memory but sasrt-nx's 1x1 one, so the CPU read stale memory and the
@@ -464,6 +474,8 @@ inline void BumpTextureVa(u32 va) {
 // bytes with the filter.)
 void BumpTextureBindings(u32 page, u32 va);
 inline void BumpTextureBindings(const HostTexture &t) { BumpTextureBindings(t.base_page, t.guest_va); }
+// Port 2556: every texture is bound again (something all bindings hold changed: the least anisotropy, in their samplers).
+void BumpAllTextureBindings();
 inline uint64_t TextureBindingEpoch(u32 page, u32 va) {
   return uint64_t(g_texture_page_epochs[TextureEpochBucket(page)]) << 32 | g_texture_va_epochs[TextureEpochBucket(va)];
 }
@@ -602,16 +614,14 @@ uint32_t CubeTwinSlotLocked(uint32_t index_word, const TextureFetch &fetch);
 // Port 506 (dmc_upload_ring_reclaim): UploadRing::AddChunk's callback when a chunk could not be made (render/textures.cpp).
 void ReclaimUploadMemoryLocked();
 
-// The game freed the guest memory at physical address 'physical' ('size'
-// bytes): the host textures whose data was there go. N&B's level textures are
-// headers it sets up itself (XGSetTextureHeader, sub_822E8660 and the
-// streaming's sub_822DAB48) over data in its section pools; D3D never destroys
-// them, and the game drops them by destroying the pool at a section change
-// (game/level_pools.cpp).
 // blur-nx (2026-11-17, the Renut audit's #4 and #5): why resolve destinations are made, and the texture pool; the
 // 10 s line (banjo_renut_tuning.cpp), atomics only.
 std::string ResolveRemakeReport();
-void ReleaseHostTexturesInMemoryLocked(u32 physical, u32 size);
+
+// Port 2557 (watchdogs-nx, BanhMi93P, 2026-12-30; render/freed_memory_rule.h): the game's frees of physical memory listened to (Video's
+// start; renut_release_with_memory), and the host textures whose data was there let go. A texture whose header a game sets up itself
+// (XGSetTextureHeader over its own memory: N&B's section pools, most games' levels) is never destroyed through Direct3D.
+void ListenForFreedMemory();
 
 // pgr4-nx (2026-12-09, the inlining pass): the already-there test inline, the transition out of line.
 void TransitionTextureSlowLocked(HostTexture *texture, plume::RenderTextureLayout layout);

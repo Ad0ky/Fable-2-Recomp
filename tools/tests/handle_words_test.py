@@ -43,7 +43,7 @@ def main():
     assert writes == 5, 'entry.object is written in %d places, 5 were known (AddHandle, RemoveHandleLocked, PurgeAllObjects, ' \
                         'RestoreHandle and the comment in Restore)' % writes
     threading = open(os.path.join(ROOT, 'sdk/src/core/threading_posix.cpp'), encoding='utf-8').read()
-    assert 'word_.Retire();' in threading and 'LastingWords<SemaphoreWord>::Make(count, maximum, true)' in threading
+    assert 'word_.Retire();' in threading and 'LastingWords<SemaphoreWord>::Make(count, maximum, true, hand_over)' in threading
 
     code = open(os.path.join(ROOT, 'tools/tests/handle_words_test_main.h'), encoding='utf-8').read()
     code = code.replace('//@PARTS@', '\n'.join(parts))

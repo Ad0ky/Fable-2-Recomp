@@ -39,6 +39,7 @@
 #include "vc1.h"
 #include "vc1data.h"
 #include "libavutil/avassert.h"
+#include "libavutil/imgutils.h"
 
 
 #if CONFIG_WMV3IMAGE_DECODER || CONFIG_VC1IMAGE_DECODER
@@ -628,6 +629,9 @@ static int vc1_decode_frame(AVCodecContext *avctx, void *data,
     VC1Context *v = avctx->priv_data;
     MpegEncContext *s = &v->s;
     AVFrame *pict = data;
+#if RENUT_VC1_SKIP_SWAPS
+    AVFrame *older = NULL;  /* port 2278: the reference before the last, for a skipped P picture */
+#endif
     uint8_t *buf2 = NULL;
     const uint8_t *buf_start = buf, *buf_start_second_field = NULL;
     int mb_height, n_slices1=-1;
@@ -876,6 +880,15 @@ static int vc1_decode_frame(AVCodecContext *avctx, void *data,
         else
             s->next_p_frame_damaged = 0;
     }
+
+#if RENUT_VC1_SKIP_SWAPS
+    /* Port 2278 (devilmc-nx, jetstrike94, 2026-12-30): for a skipped P picture Microsoft's decoder (the Xbox 360's WMV9 library) swaps its
+     * two reference pictures and copies nothing, so the "new" reference is the older one; FFmpeg repeats the newer. B pictures after
+     * it show it, and so do the next pictures (the peer: Devil May Cry 4's adv_for.wmv, 78 of 6,164 pictures differed, none since). */
+    if (v->p_frame_skipped && VC1_ADVANCED(v) && s->pict_type == AV_PICTURE_TYPE_P && s->last_picture_ptr && s->next_picture_ptr &&
+        s->last_picture_ptr->f->data[0])
+        older = av_frame_clone(s->last_picture_ptr->f);  /* (no memory: as FFmpeg) */
+#endif
 
     if ((ret = ff_mpv_frame_start(s, avctx)) < 0) {
         goto err;
@@ -1128,6 +1141,14 @@ static int vc1_decode_frame(AVCodecContext *avctx, void *data,
             ff_er_frame_end(&s->er);
     }
 
+#if RENUT_VC1_SKIP_SWAPS
+    if (older) {
+        AVFrame *f = s->current_picture_ptr->f;
+        if (f->format == older->format && f->width == older->width && f->height == older->height)
+            av_image_copy(f->data, f->linesize, (const uint8_t **)older->data, older->linesize, f->format, f->width, f->height);
+    }
+#endif
+
     ff_mpv_frame_end(s);
 
     if (VC1_CODEC_IS(avctx, AV_CODEC_ID_WMV3IMAGE) || VC1_CODEC_IS(avctx, AV_CODEC_ID_VC1IMAGE)) {
@@ -1163,6 +1184,9 @@ image:
     }
 
 end:
+#if RENUT_VC1_SKIP_SWAPS
+    av_frame_free(&older);
+#endif
     av_free(buf2);
     for (i = 0; i < n_slices; i++)
         av_free(slices[i].buf);
@@ -1170,6 +1194,9 @@ end:
     return buf_size;
 
 err:
+#if RENUT_VC1_SKIP_SWAPS
+    av_frame_free(&older);
+#endif
     av_free(buf2);
     for (i = 0; i < n_slices; i++)
         av_free(slices[i].buf);

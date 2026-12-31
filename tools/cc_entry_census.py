@@ -9,23 +9,19 @@ generated code: both counted here as writes).
 """
 import collections
 import os
-import re
 import sys
 
 sys.dont_write_bytecode = True
 TOOLS = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(TOOLS)
 sys.path.insert(0, TOOLS)
+import cc_forms  # noqa: E402
 import dead_ctx_defs as dcd  # noqa: E402
 import leaf_dead_stores as lds  # noqa: E402
 import reg_liveness as rl  # noqa: E402
 
 GEN = sys.argv[sys.argv.index('--gen') + 1] if '--gen' in sys.argv else os.path.join(ROOT, 'app', 'generated')
 IMAGE = sys.argv[sys.argv.index('--image') + 1] if '--image' in sys.argv else os.path.join(ROOT, 'out', 'renut_image.bin')
-# Forms that write the whole destination without reading it (whatever reg_liveness's conservative defuse says).
-FULL_WRITE = re.compile(r'^(lvlx|lvlx128|lvrx|lvrx128|vupkd3d128|vspltis[bhw]|vspltis[bhw]128)$')
-SELF = re.compile(r'^(vxor|vxor128|vsubuwm|vsububm|vsubuhm|vandc|vandc128)$')  # of a register with itself
-
 rl._ns['MID_ASM_HOOKS'] = lds.load_mid_asm_hooks(GEN)
 named = dcd.named_functions(GEN)
 bodies = dcd.all_functions(GEN, named)
@@ -44,18 +40,9 @@ for addr, (path, lines) in bodies.items():
         continue
     du = []
     for c in comments:
-        mn = c.group(1).rstrip('.')
-        ops = [o.strip() for o in c.group(2).split(',')]
-        try:
-            d, u = rl.defuse(c.group(1), c.group(2))
-        except Exception:
-            d, u = 0, rl.regs(c.group(2))
+        d, u = cc_forms.def_use(rl, c.group(1), c.group(2))  # port 2521
         if u == rl.ALL or (u & ALLV) == ALLV:
             u = rl.regs(c.group(2))
-        if (FULL_WRITE.match(mn) or (SELF.match(mn) and len(ops) == 3 and ops[1] == ops[2])) and ops:
-            dv = rl.regs(ops[0]) & ALLV
-            u &= ~dv
-            d |= dv
         du.append((d & ALLV, u & ALLV))
     n = len(nodes)
     live = [0] * n

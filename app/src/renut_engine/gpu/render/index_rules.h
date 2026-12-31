@@ -59,6 +59,18 @@ constexpr uint32_t FanRestartOf(bool reset_on, uint32_t reset_index, bool is32) 
   return low <= 0xFFFFu ? low : low == kIndex24 ? 0xFFFFu : kNoFanRestart;
 }
 
+// Port 2444 (gh3_nx, markaurel13, 2026-12-01; Guitar Hero III): the index that cuts an indexed strip, where the game set another than the
+// format's all ones (D3DRS_PRIMITIVERESETINDEX with the reset on), or kNoFanRestart: all ones cuts it, as before. An index of 0 is no
+// game's: a device whose word nobody has written.
+constexpr uint32_t StripRestartOf(bool reset_on, uint32_t reset_index, bool is32) {
+  const uint32_t at = FanRestartOf(reset_on, reset_index, is32);
+  return at == 0 || at == (is32 ? 0xFFFFFFFFu : 0xFFFFu) ? kNoFanRestart : at;
+}
+// Whether a strip whose largest index is 'highest' can hold its cut. 'own': the game's own one, which a vertex's index can be above.
+constexpr bool StripMayHoldCut(bool own, uint32_t highest, uint32_t cut) {
+  return own ? highest >= cut : highest == cut;
+}
+
 // Port 1096 (smwos-nx): whether index lists that come with their draws are looked up by their content. Worth it only where
 // lists come again: over kWindow frames, under one draw in eight found stops the lookups for kRest frames (a game that
 // writes new indices for every draw pays the hash and a map entry for nothing), then they are tried again.

@@ -39,6 +39,7 @@ namespace renut::gpu {
 // 'data' (physical memory, through any of its views) was written since interval 'proven' (CardsInterval at the time),
 // reading and clearing its cards as the vertex copies' proof does; and the current interval (one per kick).
 bool GuestRangeCardsClean(const u8 *data, size_t bytes, uint64_t proven);
+bool GuestRangeReadable(const u8 *data, size_t bytes);  // port 2474: committed and readable; any thread
 // Port 2024: whether every page of it was written since then (the same reading of its cards).
 bool GuestRangeRewritten(const u8 *data, size_t bytes, uint64_t proven);
 uint64_t CardsInterval();
@@ -93,9 +94,16 @@ void SasrtNoteKickStreams(const u8 *device_bytes);
 bool SasrtKickNotesOn();
 // Port 1175 (mf2_nx; draw.cpp): whether vertex shaders are to keep their position's program (ShaderRecord::position).
 bool CoverProofWanted();
+// banjo-nx (2026-12-30, banjo_gpu3_cover_bare): that program; kept by the shader's hash for one without a constant table.
+struct PositionProgram;
+std::shared_ptr<const PositionProgram> CoverProgramOf(uint64_t hash, const uint8_t *container);
+void AlphaTexelNoteVertex(uint64_t hash, const uint8_t *container);  // banjo-nx (2026-12-30, banjo_gpu4_alpha_from_texel): a vertex shader is made
 bool ViewCullWanted();  // port 2166: whether they are to keep ShaderRecord::view_program
+bool BoneCountWanted();  // banjo-nx (2026-12-30): also one that says why there is none
+bool RowProgramWanted(bool copies);  // ... of a mesh's copies, or of vertices on bones (position_program.h's Copies and Skin)
 bool CoverProofTakes();  // renut_handover_cover_proof itself, on a renderer with the hand-over
 bool RestoreExchangeWanted();  // port 1181 (mf2_nx): ShaderRecord::texcoord0 and copies_fetch too
+void FlatShownLocked(u32 front_buffer);  // port 2281: the frame is over, the game shows this texture (render/flat_frame.h)
 bool CopyScanWanted();         // port 1533: those fields are to be read (the exchange, or its census)
 bool UnseenPassesWanted();     // port 1538: ShaderRecord::unseen too
 bool UnreadTexturesWanted();   // port 1549: ShaderRecord::unseen and unread_ask
@@ -304,10 +312,12 @@ ReplayWay ReplayWayLocked();
 bool DrawReplayedLocked(const u8 *device_state, const DrawCall &call, const ReplayConstants &replay, const ReplayWay &way);
 // banjo-nx (2026-12-30, banjo_renut_view_cull_recorded / A/B 4110; view_cull.inl): the word of a draw being recorded, by its recording thread
 // ('words': the device as its last op saw it, 'device': its constants, 'vs_set': the groups of them set in this recording, 'shader' and
-// 'generation': the vertex shader's record as the op names it); and whether a replayed draw with a word greater than kDrawn is left out.
+// 'generation': the vertex shader's record as the op names it); and whether a replayed draw whose word says outside is left out.
+// banjo-nx (2026-12-30, range_cull.inl): or recorded_view::kInParts, with 'cut': such a draw is replayed by DrawInPartsLocked, its word being cut.view.
 u32 RecordedViewOf(recorded_view::Device &views, const u8 *words, const u8 *device, const DrawCall &call, uint64_t vs_set, u32 shader,
-                   u32 generation);
-bool LeftOutAsRecordedLocked(const DrawCall &call, const ReplayConstants &replay, bool first, const ReplayWay &way);
+                   u32 generation, recorded_view::Cut &cut);
+bool DrawInPartsLocked(const u8 *device_state, const DrawCall &call, const ReplayConstants &replay, const ReplayWay &way, const recorded_view::Cut &cut);
+bool LeftOutAsRecordedLocked(const u8 *device_state, const DrawCall &call, const ReplayConstants &replay, bool first, const ReplayWay &way);
 void AskMeshObject(const u8 *device_state, const DrawCall &call);  // port 1831: a hint for the draw about to be made
 
 // banjo-nx (2026-11-23, the Nutty Acres GPU work, banjo_renut_tile_twin_merge; render/draw.cpp): set by
@@ -559,6 +569,8 @@ bool TextureHeaderNow(u32 texture_va, TextureFetch &fetch);
 // describes) lies where a texture of another format is being made from guest memory: its content is copied back there, and its
 // later resolves are. Records a copy: a caller inside a draw has not begun the draw's framebuffer yet.
 void ReadBackReinterpretedLocked(HostTexture &dest, const TextureFetch &fetch, u32 level);
+// Port 2438: a resolve left in its target's image is drawn into the destination's own (the same place in a draw).
+void DrawLeftResolveLocked(HostTexture &dest);
 // renut-ultimate (2026-11-13, sasrt-nx's resolve project R1, sasrt_gpu_diag_depth_words): the 10 s line's text (empty
 // with the key off); it starts the counts again.
 std::string DepthWordsCensusReport();
@@ -668,6 +680,8 @@ bool FrontBufferWrittenLocked(u32 texture_va);
 bool EarlySwapImageLocked(uint32_t width, uint32_t height, uint32_t &index);
 bool SwapTargetPresentLocked(PresentImage *image, uint32_t index, bool taken, bool plain, bool game);
 void SwapImagesGoLocked();
+// banjo-nx (2026-12-30, banjo_gpu4_ui_into_swap): the game's Swap, before its picture is looked up: the frame's UI target is written no more.
+void UiTargetAtSwapLocked();
 
 // A vertex declaration record at 'declaration_va' is being destroyed.
 void ForgetVertexDeclarationLocked(u32 declaration_va);
@@ -689,6 +703,8 @@ std::string FastCensusReport();  // banjo-nx (2026-10-26, banjo_renut_diag_fast_
 // kept state dropped (a shader or vertex declaration record destroyed).
 std::string FastDrawReport();
 std::string TextureAnswersReport();  // banjo-nx (2026-10-27): FillTextures' answers by kind
+std::string RepeatResolvesReport();  // banjo-nx (2026-12-30): banjo_gpu2_repeat_resolves
+std::string WaterPatchesReport();  // banjo-nx (2026-12-30): banjo_gpu2_water_patches
 std::string CheckAheadReport();  // pgr4-nx (2026-12-08, A/B 513; render/textures.cpp)
 // Port 1562, second part (2026-12-27): the static state every draw reads and writes that is too large for hot_data.txt's blocks
 // (above 256 bytes): 'add' with each piece's place and size (backend/cold_start.cpp asks for their lines after a long wait).
@@ -725,6 +741,7 @@ inline uint64_t RenderTicks() {
 #endif
 }
 void InvalidateFastDrawLocked(bool keep_pipelines = false);  // port 1103
+bool GuestBytesThere(const void *p, size_t len);  // port 2322: whether guest memory can be read there. Any thread
 void ForgetBoundGraphicsStateLocked();  // asura-nx (textures.cpp CopyStackedResolve)
 // banjo-nx (2026-10-28, per-draw night): a shader or vertex declaration record about to go (or a vertex shader's bound
 // declaration about to be replaced): the fast path's state only when it holds that record, and the stream memo (it names

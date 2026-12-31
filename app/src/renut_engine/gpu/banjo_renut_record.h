@@ -220,12 +220,14 @@ void BlitScaled(const plume::RenderTexture *dst, const plume::RenderTexture *src
 void ResolveLayer(const plume::RenderTexture *dst, uint32_t layer, const plume::RenderTexture *src);  // pgr4-nx
 void DispatchRaw(const plume::RenderPipeline *pipeline, const plume::Deko3DRawBinds &binds, uint32_t x, uint32_t y, uint32_t z);
 void SetSampleMask(uint32_t mask);
+void CoverIs(uint32_t mode, bool clear);
 void SetNextPrimitive(uint32_t primitive);
 // fable2-nx (2026-12-30, the sync's stage_routing check): plume::Deko3DSetTessLevel in the list's order, as a
 // kD3NextPrimitive word with its top bit set (the Op enum is full: kOpCount <= 64). 'level' a whole number.
 void SetTessLevel(uint32_t level);
 void CondDrawNext(const plume::RenderTexture *image);  // port 1174
 void CondDrawOverwritten(const plume::RenderTexture *image);
+void RepeatCopyNext(const plume::RenderTexture *from, const plume::RenderTexture *to);  // banjo-nx (2026-12-30)
 void BufferWait(uint32_t invalidate, bool countsAsBufferWait);
 uint64_t BufferWaits();
 void ReportCounter(const plume::RenderQueryPool *pool, uint32_t index, uint32_t counter);
@@ -619,6 +621,12 @@ inline void SetSampleMask(plume::RenderCommandList *cmd, uint32_t mask) {
   else
     plume::Deko3DSetSampleMask(cmd, mask);
 }
+inline void CoverIs(plume::RenderCommandList *cmd, uint32_t mode, bool clear) {  // port 2283 (plume::Deko3DCoverIs)
+  if (cmd == g_emit.proxy)
+    detail::CoverIs(mode, clear);
+  else
+    plume::Deko3DCoverIs(cmd, mode, clear);
+}
 inline void SetNextPrimitive(plume::RenderCommandList *cmd, uint32_t primitive) {
   if (cmd == g_emit.proxy)
     detail::SetNextPrimitive(primitive);
@@ -646,6 +654,13 @@ inline void CondDrawOverwritten(plume::RenderCommandList *cmd, const plume::Rend
     detail::CondDrawOverwritten(image);
   else
     plume::Deko3DCondDrawOverwritten(cmd, image);
+}
+// banjo-nx (2026-12-30, banjo_gpu2_repeat_resolves): plume::Deko3DRepeatCopyNext, in the list's own order.
+inline void RepeatCopyNext(plume::RenderCommandList *cmd, const plume::RenderTexture *from, const plume::RenderTexture *to) {
+  if (cmd == g_emit.proxy)
+    detail::RepeatCopyNext(from, to);
+  else
+    plume::Deko3DRepeatCopyNext(cmd, from, to);
 }
 inline void BufferWait(plume::RenderCommandList *cmd, uint32_t invalidate, bool countsAsBufferWait) {
   if (cmd == g_emit.proxy)

@@ -15,6 +15,7 @@ failures = 0
 
 def load(env):
     os.environ['SSASR_NATIVE_VEC_VIEWS'] = env
+    os.environ['RENUT_RAW_ANY_MENTION'] = '0'  # (port 2436 asks the other way round: raw_any_mention_test.py)
     spec = importlib.util.spec_from_file_location('ssasr_native_gen_' + env, os.path.join(ROOT, 'tools/ssasr_native_gen.py'))
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)

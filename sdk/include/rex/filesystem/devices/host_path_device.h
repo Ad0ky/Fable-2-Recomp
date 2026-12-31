@@ -76,6 +76,10 @@ class HostPathDevice : public Device {
   // utility partition) holds no re-encoded files (NAME.opcm ... NAME.lz4b): a name not in the tree is asked for once,
   // as it is, not under the eight names. Not for every writable device (a DLC folder is one, and an installer packs it).
   void AskPlainNamesOnly() { plain_names_ = true; }
+  // Port 2592 (rex/filesystem/write_behind.h; cache_write_behind_mb): the device's files are written in memory and a thread takes them to
+  // the card. Only for one whose files may be lost when the console is switched off (the utility partition), never for saves.
+  void WritesFromMemory() { write_behind_ = !read_only_; }
+  bool write_behind() const { return write_behind_; }
   // Port 1950 (rex/filesystem/mods.h): the player's mods, whose files Initialize puts in front of this device's once its tree is whole.
   // Call before it; `mods` lives until it returns. `update`: this is the title update's folder (files are only replaced there).
   void UseMods(mods::ModSet* mods, bool update) { mods_ = mods, mods_update_ = update; }
@@ -106,6 +110,7 @@ class HostPathDevice : public Device {
   bool allow_share_delete_;
   std::filesystem::path index_override_;  // port 542
   bool plain_names_ = false;              // port 1271
+  bool write_behind_ = false;             // port 2592
   bool mods_update_ = false;              // port 1950
   mods::ModSet* mods_ = nullptr;          // port 1950: null again after Initialize
 };

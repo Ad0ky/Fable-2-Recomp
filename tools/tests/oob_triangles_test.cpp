@@ -69,6 +69,8 @@ int main() {
     std::vector<uint32_t> none;
     Check(Run(none, 0, 100, &v) == 0 && v == oob::Verdict::kWhole, "no triangle: whole (nothing)");
   }
+  // Port 2473: an index is a vertex's number only where the shader has no fetch of its own.
+  static_assert(oob::IndexIsVertex(false, 0) && !oob::IndexIsVertex(true, 0) && !oob::IndexIsVertex(false, 1u << 31));
   std::printf(g_fail ? "%d failed\n" : "all passed\n", g_fail);
   return g_fail ? 1 : 0;
 }

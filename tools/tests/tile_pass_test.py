@@ -76,7 +76,7 @@ with tempfile.TemporaryDirectory() as tmp:
 # The list's text: work that is not a draw comes after flushBarriers() or an emitBarrier() of its own function, both of which end the tiles.
 text = open(os.path.join(PLUME, 'plume_deko3d_commands.cpp'), encoding='utf-8').read()
 WORK = re.compile(r'\bdkCmdBuf(?:DispatchCompute|Copy\w+|BlitImage|ResolveImage|ResolveDepthValues|Clear(?:Color\w*|DepthStencil)|BindRenderTargets|'
-                  r'FinishList|ReportCounter)\(|\b(?:bindTargets|bindTargetsAgain)\((?!const|\) \{)')
+                  r'FinishList|ReportCounter)\(|\b(?:bindTargets|bindTargetsAgain|decompressWhole)\((?!const|\) \{)')
 ENDS = re.compile(r'\b(?:flushBarriers|emitBarrier|beforeBufferCopy|endTiles|clearScissor|startCopy)\(')
 parts = re.split(r'\n    (?=(?:\[\[[^\n]*?\]\] )?[A-Za-z][^;{}]*\)[^;{}]*\{\n)', text)
 late = []
@@ -88,8 +88,9 @@ for part in parts:
             continue
         late.append((name, m.group(0)))
 # the diagnostics' own reports around a draw (deko3d flushes the tiles after a report itself), and plume's self tests on buffers of their own
-# (bindTargets, bindTargetsFirst and bindTargetsAgain: looked for where bindTargets is called)
-KNOWN = {'bindTargets', 'bindTargetsAgain', 'bindTargetsFirst', 'censusReport', 'checkedBegin', 'drawIndexedOther', 'readbackSelfTest',
+# (bindTargets, bindTargetsFirst, bindTargetsAgain and port 2353's decompressWhole: looked for where they are called)
+KNOWN = {'bindTargets', 'bindTargetsAgain', 'bindTargetsFirst', 'decompressWhole', 'censusReport', 'checkedBegin', 'drawOwnChecked', 'drawIndexedOther',
+         'readbackSelfTest',
          'Deko3DProveOwnWords',
          'crumb'}  # fable2-nx: the GPU breadcrumbs' report behind a draw (fable2_gpu_crumbs, a diagnostic; off by default)
 left = [(n, w) for n, w in late if n.split('::')[-1].lstrip('*&') not in KNOWN]  # fable2-nx: (a function that returns a pointer: '*crumb')
@@ -99,7 +100,7 @@ fb = header[header.index('        void flushBarriers() {'):]
 check('flushBarriers ends them, the draws\' form does not', 'tilePass.on' in fb[:fb.index('}')] and
       'flushTilesAndPending();' in fb[:fb.index('}')] and
       re.search(r'::flushTilesAndPending\(\) \{\n\s*if \(tilePass\.on\)\n\s*endTiles\(\);\n\s*flushBarriersRaw\(\);', text) and
-      'endTiles' not in fb[fb.index('void flushBarriersForDraw() {'):].split('\n        }')[0] and text.count('flushBarriersForDraw();') == 2)
+      'endTiles' not in fb[fb.index('void flushBarriersForDraw() {'):].split('\n        }')[0] and text.count('flushBarriersForDraw();') == 3)  # (the third: port 2248's points)
 eb = text[text.index('::emitBarrier(DkBarrier mode'):][:200]
 check('and so does a barrier in front of a draw', 'endTiles();' in eb)
 print('tile_pass_test: %s' % ('WRONG: ' + ', '.join(bad) if bad else 'all ok'))

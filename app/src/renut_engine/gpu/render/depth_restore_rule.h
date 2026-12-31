@@ -67,6 +67,14 @@ constexpr uint32_t RestoreSelectCode(uint32_t kind, bool by_depth, uint32_t zero
   return by_depth ? kind | 16u | (zero & 0xFFu) << 5 | (other & 0xFFu) << 13 : kind;
 }
 
+// Port 2398 (lego-lord-of-the-rings-nx, g-brrzzn, 2026-12-17; renut_restore_skip_own_resolve): the colour over a depth target's EDRAM is
+// taken for that target's own depth, drawn back from its resolve, when that resolve was the last of any depth target ('newest') and
+// nothing has written the target since ('resolved_seq': its write order then, 0 for none; 'write_seq': now). It holds that depth
+// already, exact; the words drawn back came through a texture and a colour target. (A guess: the colour may be anything.)
+constexpr bool OwnResolveOverIt(bool on, bool newest, uint64_t resolved_seq, uint64_t write_seq) {
+  return on && newest && resolved_seq && resolved_seq == write_seq;
+}
+
 // Whether the host's depth is above 0 exactly where the word's 24 depth bits are not 0: a 24-bit unorm target rounds the
 // smallest 20e4 depths to 0.
 constexpr bool StencilByDepthExact(bool host_float_depth, bool guest_float_depth) {

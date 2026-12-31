@@ -1582,7 +1582,9 @@ constexpr uint32_t kRegFetch = 0x4800;
 constexpr uint32_t kRegBooleans = 0x4900;
 constexpr uint32_t kRegistersConstants = 0x400;  // 256 constants x 4
 
-constexpr uint32_t kCapacityHeap[4] = {4096, 16, 64, 512};  // 2D, 3D, cube, samplers
+// Port 2475 (mirrorsedge-nx, 30 November 2026): 16,384 instead of 4,096. About 2,048 live textures filled it there, and
+// ReserveSlot then gave slot 0 (black) to every new one. A device that has less halves it (CreateHeaps' loop).
+constexpr uint32_t kCapacityHeap[4] = {16384, 16, 64, 512};  // 2D, 3D, cube, samplers
 // Work slots. The ones actually used are chosen by masseffect_native_slots_work; this is the room reserved
 // for them, and it has to match the array in masseffect_native_targets.cpp.
 constexpr size_t kSlotsOfWork = 3;
@@ -3958,6 +3960,10 @@ class DrawsVulkanImpl final : public DrawsVulkan {
       if (inserted) it->second = me::native::ExpandRectangleShader(p.vs->shader->Spirv());
       const auto& shader = it->second;
       if (shader.words.empty()) return Reject(108, "rectangle VS interface unsupported");
+      // Port 2475: the expanded shader counts the guest's vertices from 0. A shader that uses the number needs a draw
+      // that does so too.
+      if (shader.vertex_index && p.vs->reads_r0 && (with_indices || displacement))
+        return Reject(108, "rectangle VS reads the vertex number of an indexed draw or of one that starts later");
       rectangle_entry = *entry;
       rectangle_entry.attributes.clear();
       for (const auto& mapping : shader.inputs) {

@@ -191,19 +191,29 @@ REXCVAR_DEFINE_BOOL(pgr3_packed_vertices, true, "PGR3/Renderer",
                     "deko3d: vertex elements of 10:10:10:2 bits and of 8 or 16-bit integers are given to the GPU as they are, not expanded "
                     "to four floats (the same values: checked on the console). false: expanded, as on the other renderers")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// Port 2316 (DI-nx, ramonDias07, 2026-12-30): and the one packed format left out there, integers of 10:10:10:2 bits (Dead Island's meshes:
+// up to 2.6 million elements in ten seconds expanded on the CPU, the peer's count). Both halves of it were looked at on the console for
+// port 780 (this size with normalised numbers, integers with the other sizes); the two together only by the peer.
+REXCVAR_DEFINE_BOOL(renut_packed_integer_vertices, true, "Renut",
+                    "deko3d: vertex elements of 10:10:10:2-bit integers are given to the GPU as they are too (pgr3_packed_vertices has the "
+                    "others). The same values. false: expanded to four floats, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 plume::RenderFormat PackedFormat(const DeclType &type, const FormatInfo &info, HostVertexElement &host) {
   using F = plume::RenderFormat;
   static const bool on = REXCVAR_GET(pgr3_packed_vertices);
   if (!on || !IsDeko3D())
     return F::UNKNOWN;
   if (type.format == k2_10_10_10) {
-    if (type.is_integer || type.swizzle[0] != 0 || type.swizzle[1] != 1 || type.swizzle[2] != 2 || type.swizzle[3] < 3 ||
+    static const bool integers = REXCVAR_GET(renut_packed_integer_vertices);  // port 2316
+    if ((type.is_integer && !integers) || type.swizzle[0] != 0 || type.swizzle[1] != 1 || type.swizzle[2] != 2 || type.swizzle[3] < 3 ||
         type.swizzle[3] > 5)
       return F::UNKNOWN;
-    if (type.swizzle[3] != 3) {  // 4: 0, 5: 1 (signed: 1 of 1; unsigned: 3 of 3)
+    if (type.swizzle[3] != 3) {  // 4: 0, 5: 1 (signed: 1 of 1; unsigned: 3 of 3; an integer: 1)
       host.word_and = 0x3FFFFFFFu;
-      host.word_or = type.swizzle[3] == 4 ? 0u : type.is_signed ? 1u << 30 : 3u << 30;
+      host.word_or = type.swizzle[3] == 4 ? 0u : type.is_signed || type.is_integer ? 1u << 30 : 3u << 30;
     }
+    if (type.is_integer)
+      return type.is_signed ? F::R10G10B10A2_SSCALED_VERTEX : F::R10G10B10A2_USCALED_VERTEX;
     return type.is_signed ? F::R10G10B10A2_SNORM_VERTEX : F::R10G10B10A2_UNORM_VERTEX;
   }
   if (!type.is_integer || !IsNativeSwizzle(type, info.components))
@@ -749,6 +759,22 @@ HostVertexLayout BuildHostVertexLayout(const GuestVertexElement *elements, u32 c
     }
   }
   return layout;
+}
+
+uint64_t ConvertedCopyHash(const HostVertexLayout &layout, uint64_t layout_hash) {
+  uint64_t hash = layout_hash;
+  const auto mix = [&hash](uint64_t v) { hash = (hash ^ v) * 0x100000001B3ull; };  // as BuildDeclarationLayout's
+  for (u32 stream = 0; stream < kMaxVertexStreams; ++stream) {
+    for (const HostVertexElement &e : layout.streams[stream].elements) {
+      u32 type = e.type.format | u32(e.type.is_signed) << 8 | u32(e.type.is_integer) << 9;
+      for (u32 c = 0; c < 4; ++c)
+        type |= u32(e.type.swizzle[c] & 7) << (10 + 3 * c);
+      // (The conversion, its swapped halves and its masks are made from the type alone.)
+      mix(uint64_t(e.guest_offset) << 32 | e.host_offset << 8 | stream);
+      mix(type);
+    }
+  }
+  return hash;
 }
 
 namespace {

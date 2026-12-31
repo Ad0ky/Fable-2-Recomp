@@ -265,6 +265,68 @@ static void Times() {
   sleeper.join();
 }
 
+// Port 2393: a unit released while a thread is blocked is that thread's, whoever comes by before it runs. The releaser polls at
+// once, comes to wait, or waits for several (LEGO Batman 3's job system had its unit back each time and its worker none).
+static void HandOver() {
+  uint64_t rounds = 0;
+  std::mt19937 rng(2393);
+  Condition never(0, 1);
+  Owner& s = *new Owner(0, 1);  // (a most of 1: the second release for a second thread is no limit reached)
+  {  // the rule itself, with nobody else there
+    uint32_t mine, late;
+    int32_t previous = -1, wake = 0;
+    SemaphoreWord& w = *s.word;
+    CHECK(w.Enter(&mine, false) == SemaphoreStep::kBlocked);
+    CHECK(w.GiveBlocked(1, &previous, &wake) == SemaphoreWord::Give::kDone && previous == 0 && wake == 1);
+    CHECK(!w.TryTake() && w.Empty() && w.Count() == 0);
+    CHECK(w.Enter(&late, false) == SemaphoreStep::kBlocked);
+    CHECK(w.GiveBlocked(1, &previous, &wake) == SemaphoreWord::Give::kDone && previous == 0);
+    CHECK(w.GiveBlocked(1, &previous, &wake) == SemaphoreWord::Give::kDone && previous == 0 && w.TryTake() && !w.TryTake());
+    CHECK(w.Resume(&mine, false, false) == SemaphoreStep::kTaken && !w.TryTake());
+    CHECK(w.Resume(&late, false, false) == SemaphoreStep::kTaken && w.address()->load() == 0 && w.Empty());
+  }
+  while (!Over()) {
+    std::atomic<int> through{0};
+    std::vector<std::thread> workers;
+    const int n = 1 + int(rounds % 3);
+    for (int i = 0; i < n; ++i)
+      workers.emplace_back([&, i] {
+        if (i & 1)
+          CHECK(s.semaphore->Wait(kForever) == WaitResult::kSuccess);
+        else
+          CHECK(WaitByWord(*s.word, kForever) == UnheldWait::kSuccess);
+        ++through;
+      });
+    while (SemaphoreWord::Blocked(uint64_t(s.word->address()->load()) << 32) != uint32_t(n)) std::this_thread::yield();
+    if (rng() & 1) std::this_thread::sleep_for(microseconds(rng() % 200));
+    for (int i = 0; i < n; ++i) {
+      int32_t previous = -1;
+      CHECK(ReleaseByWord(s, 1, &previous) && previous == 0);
+      Base* pair[2] = {&never, s.semaphore.get()};
+      switch (rng() % 4) {
+        case 0: CHECK(!s.word->TryTake() && s.word->Empty()); break;
+        case 1: CHECK(s.semaphore->Wait(milliseconds(0)) == WaitResult::kTimeout); break;
+        case 2: CHECK(Base::WaitMultiple(pair, 2, false, milliseconds(0)).first == WaitResult::kTimeout); break;
+        default: {
+          uint32_t seen;
+          CHECK(s.word->Enter(&seen, false) == SemaphoreStep::kBlocked);  // it waits behind them
+          while (through.load() != i + 1) std::this_thread::yield();
+          CHECK(s.word->Resume(&seen, true, false) == SemaphoreStep::kNothing);
+        }
+      }
+    }
+    for (auto& t : workers) t.join();
+    CHECK(through == n && s.word->Empty() && s.word->address()->load() == 0);
+    // what is left over is anybody's
+    int32_t previous = -1;
+    CHECK(ReleaseByWord(s, 1, &previous) && previous == 0 && !ReleaseByWord(s, 1, &previous));
+    CHECK(s.word->TryTake() && !s.word->TryTake());
+    ++rounds;
+  }
+  s.Release();
+  std::printf("hand-over: %llu rounds\n", (unsigned long long)rounds);
+}
+
 int main(int argc, char** argv) {
   const double seconds_ = argc > 1 ? std::atof(argv[1]) : 8;
   std::thread([] {
@@ -281,8 +343,9 @@ int main(int argc, char** argv) {
   }).detach();
   const auto part = [&](double share) { g_until = steady_clock::now() + duration_cast<steady_clock::duration>(duration<double>(seconds_ * share)); };
   Times();
-  part(0.15), Several();
-  part(0.15), Interrupts();
+  part(0.10), Several();
+  part(0.10), HandOver();
+  part(0.10), Interrupts();
   part(0.15), Gone();
   part(0.25), Units(1, false);
   part(0.30), Units(1000, true);

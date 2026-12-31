@@ -82,6 +82,11 @@ Console: <CONSOLE>.
    c. Keys. A port the range brought in that is ON by default and changes pictures: look at this game's pictures with it.
       A new key that is OFF in the base and fixes this kind of fault: A/B it in this game, and turn it on in this game's
       toml only on that evidence.
+      Logos, menus or the HUD missing on the Switch only, 3D and the PC build right: a tree with ports 2044 to 2240 has
+      RENUT_RSQRT_ONE_STEP on; build with -DRENUT_RSQRT_ONE_STEP=OFF first (port 2241 has it off; Tekken 6's port, 30
+      December 2026). Still missing: a frame capture, the depth of one such draw on both, and a trial build with
+      -DSASRT_VMX_FUSED_MADD=OFF: a point right on the near plane (z * m33 + m43) has the depth 0 with the PC's two
+      roundings, and up to 4e-9 to either side of 0 with one rounding, the 360's and the Switch build's (port 2242).
    d. Per-game work the base now expects, as the prompts' new steps say (step 2). For example: the run-ahead helper's
       rules (python tools/runahead_rules.py --gen app/generated --waits <miss_left.txt>, at most 64, into
       app/src/cpu/hot/prefetch_ahead.txt), prefetch rules made with the predictor and, from a console profile, with

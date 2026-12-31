@@ -52,6 +52,12 @@ struct RenderCommandList { void discardTexture(Texture *t) { g_discards += t != 
 }
 struct Video { static plume::RenderCommandList *CommandListLocked() { static plume::RenderCommandList c; return &c; } };
 void TransitionSurfaceLocked(HostSurface *, plume::RenderTextureLayout) {}
+int g_clears_asked = 0;
+void TakeKeptEdramClearLocked(HostSurface *s) { g_clears_asked += s && s->texture; }  // port 2270
+struct GrownImage {  // (port 2448: grow_keeps_image_test.py)
+  explicit GrownImage(HostSurface &) {}
+  void IntoLocked(HostSurface &, plume::RenderCommandList *) const {}
+};
 @BODY@
 int bad = 0;
 void Check(bool ok, const char *what) { std::printf("%s  %s\n", ok ? "ok  " : "FAIL", what); bad += !ok; }
@@ -64,6 +70,7 @@ int main() {
   Check(GrowDepthToColourLocked(0x70001000, &depth, 1024, 576) == &depth && g_retired == &depth, "grown");
   Check(g_built.Size == 0x11112222 && g_built.SurfaceInfo == 0x500 && g_built.Format == 22 && g_built.ColorInfo == 0x3C0, "from the words it was bound with");
   Check(g_w == 1280 && g_h == 576 && g_discards == 1, "each side the larger of the two");
+  Check(g_clears_asked == 1, "its new image is asked for a clear that its EDRAM holds (port 2270)");
   HostSurface other;
   g_found = &other; g_retired = nullptr;
   Check(GrowDepthToColourLocked(0x70001000, &depth, 1024, 720) == &depth && !g_retired, "another target there (the UI's stand-in): left as it is");

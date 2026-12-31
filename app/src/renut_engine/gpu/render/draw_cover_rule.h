@@ -33,6 +33,7 @@ struct PositionProgram {
   std::vector<Instruction> code;
   std::vector<Literal> literals;
   uint32_t exported = 62;  // the export it computes: 62 the position, 0-15 an interpolator (port 1181)
+  bool bare = false;       // banjo-nx (2026-12-30): of a container without a constant table (ReadVertexCode)
   static constexpr size_t kMax = 48;  // a longer one is no full-screen pass's
 };
 
@@ -134,7 +135,9 @@ inline bool ReadLiterals(const uint8_t *container, uint32_t first, std::vector<P
 // The instructions of a vertex shader container, in order, when its control flow is a straight line; false: it is not, or the container is not
 // one of a known version. A fetch: its usage, 255 when it is not a declared element of the draw's own vertex. 'sizes': it exports a point
 // size. (The first half of ScanPositionProgram; apart since port 1547, which keeps other instructions of them.)
-inline bool ReadVertexCode(const uint8_t *container, std::vector<PositionProgram::Instruction> &all, bool &sizes) {
+// banjo-nx (2026-12-30, banjo_gpu3_cover_bare): 'bare': also one without a constant table. Nuts & Bolts' own shaders come without one (934 of 949),
+// and are linked by their declared elements' usage all the same, as the host's shaders made of them are.
+inline bool ReadVertexCode(const uint8_t *container, std::vector<PositionProgram::Instruction> &all, bool &sizes, bool bare = false) {
   using namespace cover;
   if (!container)
     return false;
@@ -145,7 +148,7 @@ inline bool ReadVertexCode(const uint8_t *container, std::vector<PositionProgram
       virtual_size > 0x10000 || physical_size > 0x100000 || uint64_t(shader) + 36 > virtual_size)
     return false;
   // Direct3D's own shaders (no constant table, or an empty one) are linked by register, not by usage.
-  if (!constants || uint64_t(constants) + 24 > virtual_size || Be32(container + constants + 4 + 12) == 0)
+  if (bare ? constants != 0 : !constants || uint64_t(constants) + 24 > virtual_size || Be32(container + constants + 4 + 12) == 0)
     return false;
   const uint32_t code_at = Be32(container + shader), code_size = Be32(container + shader + 4);
   if (code_at > physical_size || code_size > physical_size - code_at)
@@ -234,14 +237,15 @@ inline bool ReadVertexCode(const uint8_t *container, std::vector<PositionProgram
 // operation this file does not run, in what the position needs.
 // Port 1181: 'exported' another export of it (an interpolator's register), by the same rules.
 inline std::shared_ptr<const PositionProgram> ScanPositionProgram(const uint8_t *container,
-                                                                  uint32_t exported = cover::kPositionExport) {
+                                                                  uint32_t exported = cover::kPositionExport, bool bare = false) {
   using namespace cover;
   std::vector<PositionProgram::Instruction> all;
   bool sizes = false;
-  if (!ReadVertexCode(container, all, sizes) || sizes)  // (a point size may kill the vertex)
+  if (!ReadVertexCode(container, all, sizes, bare) || sizes)  // (a point size may kill the vertex)
     return nullptr;
   auto out = std::make_shared<PositionProgram>();
   out->exported = exported;
+  out->bare = bare;
 
   // Backwards: what the position needs, by whole registers.
   uint64_t needed = 0;
@@ -733,6 +737,10 @@ constexpr bool StencilKept(uint32_t depth_control) {
   return !(depth_control & 1u) ||
          (!((depth_control >> 11) & 0x1FFu) && (!(depth_control & 0x80u) || !((depth_control >> 23) & 0x1FFu)));
 }
+
+// Port 2276, of RB_DEPTHCONTROL: every pixel a draw reaches has its depth replaced, whatever it was: the depth test on and "always", the depth
+// written, no stencil test (which may refuse a pixel, and whose values are in the same image).
+constexpr bool DepthReplaces(uint32_t depth_control) { return (depth_control & 0x77u) == 0x76u; }
 
 // Port 1537: the pixels a rectangle writes whatever the GPU rounds: columns x0 to x1 - 1, rows y0 to y1 - 1 (host pixels).
 struct CoverCells {

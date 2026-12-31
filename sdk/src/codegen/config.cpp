@@ -139,7 +139,8 @@ void ApplyToml(const toml::table& toml, RecompilerConfig& cfg, const std::string
   MergeBool(cfg.vmxExactMinMax, toml["vmx_exact_minmax"].value_or(false), hasBool("vmx_exact_minmax"),
             "vmx_exact_minmax");
   MergeBool(cfg.vmxFusedMadd, toml["vmx_fused_madd"].value_or(false), hasBool("vmx_fused_madd"), "vmx_fused_madd");
-  MergeBool(cfg.vmxExpteRange, toml["vmx_expte_range"].value_or(false), hasBool("vmx_expte_range"),
+  // port 2243 (the user, 2026-12-30: "Turn it on"): on by default
+  MergeBool(cfg.vmxExpteRange, toml["vmx_expte_range"].value_or(true), hasBool("vmx_expte_range"),
             "vmx_expte_range");
   MergeBool(cfg.vmxCmpbNan, toml["vmx_cmpb_nan"].value_or(false), hasBool("vmx_cmpb_nan"), "vmx_cmpb_nan");
   MergeBool(cfg.vmxDotOverflowQnan, toml["vmx_dot_overflow_qnan"].value_or(false), hasBool("vmx_dot_overflow_qnan"),
@@ -205,6 +206,8 @@ void ApplyToml(const toml::table& toml, RecompilerConfig& cfg, const std::string
     uint32_t addr = static_cast<uint32_t>(*v);
     MergeScalar(cfg.setJmpAddress, addr, "setjmp_address");
   }
+  MergeBool(cfg.jumpPairByShape, toml["jump_pair_by_shape"].value_or(true), hasBool("jump_pair_by_shape"),
+            "jump_pair_by_shape");  // port 2235
 
   // --- [analysis] section scalars ---
   if (auto* analysisTable = toml["analysis"].as_table()) {

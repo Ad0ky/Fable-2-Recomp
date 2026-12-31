@@ -34,7 +34,18 @@ struct FrameImages {
   // renut_lsfg_draw_into_slot (A/B 652): 'real' is one of Renut's two kept targets of the swap images' format, which
   // stays as it is until its turn comes again; this is its BeforeDraw index (2 or 3). -1: not.
   int kept = -1;
+  // Ports 2281 to 2283 (renut_lsfg_keep_2d; present_bare.inl decides them, by render/flat_picture_rule.h): the frame's picture without its 2D, RGBA8
+  // and as large as the display, which stays as it is while a job may read it: the generator gets it in place of 'real' (then one of the kept
+  // targets), and the 2D of 'real' is laid over what it makes. 'seen': the alphas of both say how much of the scene is seen through that 2D.
+  const DkImage *bare = nullptr;
+  bool seen = false;
+  bool chain = true;     // the generator gets this frame at all
+  bool shown = true;     // the picture it makes is shown
+  bool restart = false;  // what it has is of long ago
+  bool still = false;    // 2D alone: at its own pace, nothing holds the game
 };
+// Render thread: whether the 2D can be laid over a generated picture (the light form runs, or nothing is known yet).
+bool LaysOver();
 // Render thread: whether a frame whose picture is not drawn into a history image draws it into a kept target (the
 // key and the in-run A/B's half).
 bool DrawIntoSlotNow();
