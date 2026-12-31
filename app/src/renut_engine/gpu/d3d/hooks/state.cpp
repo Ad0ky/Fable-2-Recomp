@@ -425,6 +425,7 @@ void D3D_SetSurfaceInfo_hook(u32 device, u32 surface) {
 
 // void D3DDevice_SetPredication(D3DDevice*, DWORD PredicationMask) [0x821F9A48]
 QUICK_HOOKS_REST void D3DDevice_SetPredication_hook(u32 device, u32 mask) {
+  native::NoteRingPredication(device, mask);  // fable2-nx (2026-12-31): what the ring holds was for the tiles before
   native::SetPredication(native::DeviceOf(device), mask);
 }
 
@@ -432,6 +433,7 @@ QUICK_HOOKS_REST void D3DDevice_SetPredication_hook(u32 device, u32 mask) {
 //     DWORD RunPredication) [0x826411C0]
 void D3DDevice_SetCommandBufferPredication_hook(u32 device, u32 tile_predication,
                                                 u32 run_predication) {
+  native::NoteRingPredication(device, tile_predication);  // fable2-nx (2026-12-31)
   native::SetCommandBufferPredication(native::DeviceOf(device), tile_predication,
                                       run_predication);
 }
@@ -1499,7 +1501,8 @@ RENUT_QUICK_HOOK_RECORDERS(D3DDevice_SetVertexDeclaration_hook,
                  if (d.ChangeW(setters::kVertexDeclaration, ctx.r4.u32) && !recording && setters::AsksForRecords())  // port 1831
                    ::renut::gpu::ask_ahead::Declaration(ctx.r4.u32);
                  return true;)
-RENUT_QUICK_HOOK(D3DDevice_SetPredication_hook, setters::SetPredication(d.id, d.base, ctx.r4.u32); return true;)
+RENUT_QUICK_HOOK(D3DDevice_SetPredication_hook, ::renut::gpu::native::NoteRingPredication(ctx.r3.u32, ctx.r4.u32);  // fable2-nx
+                 setters::SetPredication(d.id, d.base, ctx.r4.u32); return true;)
 RENUT_QUICK_HOOK(D3DDevice_SetViewport_hook, if (!ctx.r4.u32) [[unlikely]] return false;
                  setters::SetViewportWords(d.id, d.base, d.Guest(ctx.r4.u32)); return true;)
 RENUT_QUICK_HOOK(D3DDevice_SetScissorRect_hook, if (!ctx.r4.u32) [[unlikely]] return false;

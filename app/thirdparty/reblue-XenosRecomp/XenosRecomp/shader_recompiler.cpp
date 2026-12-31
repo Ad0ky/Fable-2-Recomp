@@ -3641,6 +3641,7 @@ void ShaderRecompiler::recompile(const uint8_t* shaderData, const std::string_vi
     // Port 1180 (mf2_nx, MasaGratoR, 2026-12-26): the conditional jumps that change nothing (see the structurizer's tries).
     std::set<uint32_t> noopJumps;
     std::set<uint32_t> cfWritesPredicate;  // exec blocks with an ALU instruction that writes p0 (SETP*)
+    uint32_t nanKillSetp = UINT32_MAX;  // fable2-nx (2026-12-31): the address of the last one, for nanKillPredicates
     std::vector<uint32_t> loopStarts;
     std::unordered_map<uint32_t, uint32_t> loopEndFor;
     // ssasr-nx (2026-11-25): a do-while's head (the back edge's target) -> its back edge.
@@ -3779,6 +3780,30 @@ void ShaderRecompiler::recompile(const uint8_t* shaderData, const std::string_vi
             break;
         default:
             break;
+        }
+        // fable2-nx (2026-12-31): nanKillPredicates (shader_recompiler.h): the last write of the predicate before a predicated move of an
+        // all-NaN literal.
+        if (execAddress != 0 && !isPixelShader && !nanLiteralRegisters.empty())
+        {
+            const uint32_t execCount = cfInstr.exec.count, execSequence = cfInstr.exec.sequence;
+            for (uint32_t n = 0; n < execCount && (execAddress + n + 1) * 12 <= shader->size; ++n)
+            {
+                if ((execSequence >> (2 * n)) & 1)  // a fetch
+                    continue;
+                const be<uint32_t>* words = code + (execAddress + n) * 3;
+                const uint32_t raw[3] = { words[0], words[1], words[2] };
+                AluInstruction alu;
+                static_assert(sizeof(alu) == sizeof(raw));
+                std::memcpy(&alu, raw, sizeof(alu));
+                if (nanKillSetp != UINT32_MAX && alu.isPredicated && !alu.exportData && alu.vectorWriteMask == 0b1111 &&
+                    (alu.vectorOpcode == AluVectorOpcode::Max || alu.vectorOpcode == AluVectorOpcode::Min) &&
+                    !alu.src1Select && !alu.src2Select && alu.src1Register == alu.src2Register &&
+                    nanLiteralRegisters.count(alu.src1Register))
+                    nanKillPredicates[nanKillSetp] = alu.predicateCondition;
+                if ((alu.scalarOpcode >= AluScalarOpcode::SetpEq && alu.scalarOpcode <= AluScalarOpcode::SetpRstr) ||
+                    (alu.vectorOpcode >= AluVectorOpcode::SetpEqPush && alu.vectorOpcode <= AluVectorOpcode::SetpGePush))
+                    nanKillSetp = execAddress + n;
+            }
         }
         if (execAddress != 0)
         {
@@ -4695,6 +4720,28 @@ void ShaderRecompiler::recompile(const uint8_t* shaderData, const std::string_vi
                 {
                     recompile(alu);
                 #ifdef RENUT_RECOMP
+                    // fable2-nx (2026-12-31): the kill at the test (nanKillPredicates); what follows runs as for a vertex that is kept.
+                    if (const auto kill = nanKillPredicates.find(address + i); kill != nanKillPredicates.end())
+                    {
+                        static const bool nanKill = [] {
+                            const char *off = std::getenv("BANJO_RENUT_NAN_KILL");
+                            return !(off && off[0] == '0');
+                        }();
+                        if (nanKill)
+                        {
+                            hasVertexKill = true;
+                            indent();
+                            println("if ({}p0)", kill->second ? "" : "!");
+                            indent();
+                            out += "{\n";
+                            indent();
+                            out += "\toPts.z = 1.0;\n";
+                            indent();
+                            println("\tp0 = {};", kill->second ? "false" : "true");
+                            indent();
+                            out += "}\n";
+                        }
+                    }
                     if (!alu.exportData)  // port 1201 (an export writes no register)
                     {
                         const uint32_t indexLane = 1u << lastFullVertexFetch.srcSwizzle;

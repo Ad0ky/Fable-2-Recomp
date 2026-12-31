@@ -742,10 +742,13 @@ static void BeginTilingImpl(u32 device, u32 count, u32 rects_va, u32 color_va, u
     FlushDeferredVertices(device);
     struct TilesItem {
       u32 width = 0, height = 0, count = 0;
+      u32 surfaces[5] = {};  // fable2-nx (2026-12-31): the 4 targets, then depth
     };
     static_assert(std::is_trivially_copyable_v<ClearRect> && alignof(ClearRect) <= alignof(TilesItem));
     auto *const item = new (::operator new(sizeof(TilesItem) + count * sizeof(ClearRect))) TilesItem;  // (the rects behind it)
     item->count = count;
+    for (u32 i = 0; i < 5; ++i)
+      item->surfaces[i] = d.W(native::off::RenderTargets + i * 4);
     for (u32 i = 0; i < count; ++i) {
       item->width = std::max(item->width, u32(tiles[i].x2));
       item->height = std::max(item->height, u32(tiles[i].y2));
@@ -754,7 +757,7 @@ static void BeginTilingImpl(u32 device, u32 count, u32 rects_va, u32 color_va, u
       std::memcpy(static_cast<void *>(item + 1), tiles, count * sizeof(ClearRect));
     render_thread::Queue([item] {
       SetTilingExtentLocked(item->width, item->height);
-      SetTilesLocked(reinterpret_cast<const ClearRect *>(item + 1), item->count);
+      SetTilesLocked(reinterpret_cast<const ClearRect *>(item + 1), item->count, item->surfaces);
       ::operator delete(item);
     });
   }

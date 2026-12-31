@@ -228,7 +228,10 @@ fable2_xma_frame_cache = false
 # fable2-nx (2026-11-25): occlusion queries answered fully visible on the Switch, as on the PC (where none is measured).
 # With the GPU's counts (2), the castle, houses, roofs and the lights and shadows on them flickered: the counts of some
 # of the game's test boxes swing between 0 and not from one frame to the next. About 11 % more draws in town.
-fable2_occlusion_queries = 0
+# 2026-12-31: 1: the sun glare's two queries alone get their counts, and "not in yet" (S_FALSE) until then, as on the console
+# (fable2_occlusion_wait): answered visible, the glare shone at full strength through trees and walls (a ball of light with a cut edge).
+# The culling's queries stay answered visible.
+fable2_occlusion_queries = 1
 # fable2-nx (2026-11-25): the save journal off (save_journal.bin next to the NRO, every read and write of a save file
 # with its bytes). It was for the corrupt mainsave.bin, which port 203's shared descriptors fixed (checked on the console:
 # a new game saved, quit and continued).

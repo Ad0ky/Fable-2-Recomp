@@ -787,7 +787,7 @@ bool SteadyRebindsOn() {
   state_object::StateName n;
   state_object::ReadName<kStateNameAt>(
       device_state, call.primitive,
-      state_object::TargetsWord(f.targets_name, state_object::TileNumber(__builtin_bswap32(predication), g_tile_head)), h.world, n);
+      state_object::TargetsWord(f.targets_name, TileNumberOf(device_state, __builtin_bswap32(predication))), h.world, n);
   if (o && state_object::SameName(o->name, n)) [[likely]] {
     ++h.pays.by_next;
   } else {

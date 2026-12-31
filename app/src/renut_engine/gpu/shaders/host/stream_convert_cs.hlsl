@@ -23,7 +23,7 @@ struct StreamConvertPush
     uint pad;
     // Two words per element (StreamConvertElement in draw.cpp):
     //   x: guest offset (words) 0-7, host offset (words) 8-15, endian 16-17,
-    //      expand 18, words copied 19-21
+    //      expand 18, words copied 19-21, top two bits given 22 (fable2-nx, 2026-12-31: Copy32Masked), those bits 23-24
     //   y: its type as bound: format 0-5, signed 8, integer 9, swizzles 10-21
     uint4 elements[4];
 };
@@ -96,6 +96,11 @@ void main(uint3 id : SV_DispatchThreadID)
         // Copy32: the words endian-swapped (the halves too when the endian
         // mode says so).
         const uint words = (layout >> 19) & 7;
+        if ((layout >> 22) & 1)  // fable2-nx (2026-12-31): fable2_masked_word.h, one word
+        {
+            g_Buffers[kStreamBuffer].Store(dst, (SwapWord(LoadSource(src), endian) & 0x3FFFFFFFu) | (((layout >> 23) & 3) << 30));
+            return;
+        }
         for (uint i = 0; i < words; ++i)
             g_Buffers[kStreamBuffer].Store(dst + i * 4, SwapWord(LoadSource(src + i * 4), endian));
         return;

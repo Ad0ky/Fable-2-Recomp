@@ -174,6 +174,7 @@ extern "C" char *fake_heap_end;  // libnx: the end of the malloc heap
 #include "renut_engine/gpu/render/sample_grid_rule.h"  // port 2020 (tested: tools/tests/sample_grid_rule_test.py)
 #include "renut_engine/gpu/render/seed_piece_rule.h"  // port 1145
 #include "renut_engine/gpu/render/fable2_export_owner_rule.h"  // fable2-nx (2026-12-31)
+#include "renut_engine/gpu/render/fable2_masked_word.h"  // fable2-nx (2026-12-31)
 #include "renut_engine/gpu/render/shader_library.h"  // banjo-nx: ShaderBoolSpecMask
 #include "renut_engine/gpu/render/surfaces.h"
 #include "renut_engine/gpu/render/textures.h"
@@ -376,6 +377,14 @@ REXCVAR_DEFINE_BOOL(fable2_export_owned_part, true, "Fable2/GPU",
                     "A memory export's window past the end of its buffer's heap block is other memory: what lies there is read from guest "
                     "memory, and the exported object keeps the GPU's results whole (the meshes that went wild). false: as before")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(fable2_export_convert_masked, true, "Fable2/GPU",
+                    "A vertex stream with a packed normal (10:10:10:2, its top two bits given) that a shader wrote in the same frame is converted "
+                    "on the GPU like the others. false: such a draw waits until the GPU is through and reads it from guest memory, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+static bool Fable2ConvertMaskedOn() {
+  static const bool on = REXCVAR_GET(fable2_export_convert_masked);
+  return on;
+}
 static bool ExportOwnedPartOn() {
   static const bool on = REXCVAR_GET(fable2_export_owned_part);
   return on;
@@ -1745,6 +1754,40 @@ std::vector<ClearRect> g_tiles;
 state_object::TileHead g_tile_head;
 state_object::RectNumbers g_tile_rects;
 constexpr u32 &g_replay_predication = g_tile_head.predication;
+// fable2-nx (2026-12-31, fable2_tile_own_targets): the four targets and the depth surface BeginTiling saw. A draw between BeginTiling and EndTiling
+// into another surface is not one of a tile: the predication to the first tile only makes it run once (in that tile's pass, whose window
+// offset is 0), and it covers the whole of its surface. Fable II makes the scene's shadow mask so (sub_821CCF58: 1120x720 at once, predicated to
+// tile 0); cut to the first tile's rect, its lines from 576 on stayed black. Only for a first tile at the corner: a later tile's draws
+// are left as they were.
+REXCVAR_DEFINE_BOOL(fable2_tile_own_targets, true, "Fable2/GPU",
+                    "A draw predicated to the first screen tile, into another surface than the tiled scene's, covers its whole surface (the "
+                    "shadow mask). false: it is cut to the tile's rect, as before 2026-12-31 (no shadow mask below line 576)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+u32 g_tiling_surfaces[5] = {};
+// 'device_state': a draw's device words. True: a surface is bound that BeginTiling did not see.
+[[gnu::noinline]] bool OwnTargetsInTiling(const u8 *device_state) {
+  static const bool on = REXCVAR_GET(fable2_tile_own_targets);
+  if (!on)
+    return false;
+  static_assert(d3d::kDeviceOffsetRenderTargets + 16 == d3d::kDeviceOffsetDepthStencil);
+  const auto *const bound = reinterpret_cast<const be_u32 *>(device_state + d3d::kDeviceOffsetRenderTargets);
+  for (u32 i = 0; i < 5; ++i) {
+    const u32 surface = bound[i];
+    if (surface && surface != g_tiling_surfaces[i])
+      return true;
+  }
+  return false;
+}
+// The number of the one tile's rect a draw is cut to (state_object.h TileNumber), 0 for none.
+inline u32 TileNumberOf(const u8 *device_state, u32 predication) {
+  const u32 number = state_object::TileNumber(predication, g_tile_head);
+  if (number) [[unlikely]] {
+    const state_object::TileRect &rect = g_tile_rects.rect[number - 1];
+    if (!rect.x1 && !rect.y1 && OwnTargetsInTiling(device_state))
+      return 0;
+  }
+  return number;
+}
 
 // A vertex stream as a draw reads it: guest vertices through a host layout.
 struct StreamKey {
@@ -6064,6 +6107,8 @@ bool PredicatedTile(const GuestDevice &device, ClearRect &rect) {
   if (tile < 0)
     return false;
   rect = g_tiles[u32(tile)];
+  if (!rect.x1 && !rect.y1 && OwnTargetsInTiling(reinterpret_cast<const u8 *>(&device.dev())))  // fable2-nx (2026-12-31)
+    return false;
   static const bool log = REXCVAR_GET(katamari_diag_tiles) > 0;
   if (log) [[unlikely]]
     PredicatedTileLog(device, u32(tile));
@@ -20497,7 +20542,13 @@ bool FindExportedStream(const GuestDevice &device, const DrawCall &call, const S
   u32 elements[2 * kStreamConvertTotalElements] = {};
   for (size_t i = 0; i < hs.elements.size(); ++i) {
     const HostVertexElement &e = hs.elements[i];
-    if (e.guest_offset % 4 || e.guest_offset + 4 > src.stride || e.conversion == ElementConversion::Copy32Masked)  // pgr3-nx
+    if (e.guest_offset % 4 || e.guest_offset + 4 > src.stride)
+      return false;
+    // fable2-nx (2026-12-31): a packed normal (Copy32Masked: its top two bits given) is converted too. The refusal sent a mesh of Fable 2 (VS
+    // F6D202CD84DB621C, 86,740 bytes exported in the same frame) through guest memory: the CPU stood until the GPU was through, every frame.
+    u32 masked = 0;
+    if (e.conversion == ElementConversion::Copy32Masked &&
+        !fable2::masked_word::Encode(e.word_and, e.word_or, e.host_size, Fable2ConvertMaskedOn(), masked))
       return false;
     const bool expand = e.conversion == ElementConversion::ExpandFloat;
     // As ConvertVertices: swapping the halves too is the endian mode ^ 3.
@@ -20506,7 +20557,7 @@ bool FindExportedStream(const GuestDevice &device, const DrawCall &call, const S
     for (u32 c = 0; c < 4; ++c)
       type |= u32(e.type.swizzle[c] & 7) << (10 + 3 * c);
     elements[2 * i] = (e.guest_offset / 4) | (e.host_offset / 4) << 8 | endian << 16 |
-                      (expand ? 1u : 0u) << 18 | (e.host_size / 4 & 7) << 19;
+                      (expand ? 1u : 0u) << 18 | (e.host_size / 4 & 7) << 19 | masked;
     elements[2 * i + 1] = type;
   }
   if (!FindExportWindow(base, size, out.slot, out.offset))
@@ -23486,7 +23537,7 @@ static void FlushVertexFillsWithWork() {
 
 static void TilesMovedLocked();  // port 1801, behind FastState
 static void ForgetStateNamesLocked();
-void SetTilesLocked(const ClearRect *rects, u32 count) {
+void SetTilesLocked(const ClearRect *rects, u32 count, const u32 *surfaces) {
   static int32_t left = REXCVAR_GET(katamari_diag_tiles);
   if (left > 0 && count) [[unlikely]] {
     --left;
@@ -23498,7 +23549,10 @@ void SetTilesLocked(const ClearRect *rects, u32 count) {
   // Port 1600: the kept state ends. Port 1801: also with as many tiles of other rects as before, when no draw came between (the viewport of
   // a draw in one tile is made of its rect, and nothing else told that it had moved).
   const u32 now = rects ? count : 0;
-  if (g_tiles.size() == now && (!now || std::memcmp(g_tiles.data(), rects, now * sizeof(ClearRect)) == 0))
+  const bool same_surfaces = !surfaces || std::memcmp(g_tiling_surfaces, surfaces, sizeof(g_tiling_surfaces)) == 0;  // fable2-nx (2026-12-31)
+  if (!same_surfaces)
+    std::memcpy(g_tiling_surfaces, surfaces, sizeof(g_tiling_surfaces));
+  if (same_surfaces && g_tiles.size() == now && (!now || std::memcmp(g_tiles.data(), rects, now * sizeof(ClearRect)) == 0))
     return;
   g_tiles.assign(rects, rects + now);
   TilesMovedLocked();
@@ -24802,7 +24856,7 @@ struct alignas(64) HostPacket {
 };
 // Port 2516: the number of the one tile's rect a draw is cut to, 0 for none (state_object.h).
 inline u32 DrawTile(const GuestDevice &device) {
-  return state_object::TileNumber(device.U32(d3d::kDeviceOffsetPredication), g_tile_head);
+  return TileNumberOf(reinterpret_cast<const u8 *>(&device.dev()), device.U32(d3d::kDeviceOffsetPredication));
 }
 constexpr u32 kHostPacketBits = 13;  // 8,192 packets, direct-mapped (a city frame draws ~4,800 states)
 HostPacket *g_host_packets = nullptr;
@@ -39061,6 +39115,10 @@ namespace {
     static uint32_t wait_logged = 0;
     if (LogLimited(wait_logged)) {
       LogDrawExportWait(read, vs->hash, ps ? ps->hash : 0, (slots & (1u << s.frame)) != 0);
+    }
+    static std::vector<uint64_t> why_logged;  // each vertex shader once
+    if (why_logged.size() < 32 && std::find(why_logged.begin(), why_logged.end(), vs->hash) == why_logged.end()) {
+      why_logged.push_back(vs->hash);
       Fable2LogExportWaitWhy(device, call, *vs, shader_strides, *declaration);
     }
     const auto wait_begin = std::chrono::steady_clock::now();
@@ -39534,7 +39592,8 @@ namespace {
       g_viewport_reuse.guest_width == targets.guest_width && g_viewport_reuse.guest_height == targets.guest_height &&
       g_viewport_reuse.scale == targets.scale.code && g_viewport_reuse.tiles == g_tiles.size() &&
       g_viewport_reuse.scale_ratio == viewport_scale_ratio &&  // port 482
-      g_viewport_reuse.predication == g_replay_predication;
+      g_viewport_reuse.predication == g_replay_predication &&
+      (g_tiles.size() < 2 || !(chain.fields & kFieldDest));  // fable2-nx (2026-12-31): OwnTargetsInTiling
   if (targets_reuse_on)
     CountReuse(2, viewport_reused);  // banjo-nx (2026-10-23)
   if (viewport_reused) {
@@ -39572,7 +39631,9 @@ namespace {
   SetShared(sc, sc.depth_remap, viewport.depth_remap);  // sasrt-nx: g_DepthRemap
   SetShared(sc, sc.viewport_size, viewport.guest_size);
   SetShared(sc, sc.resolution_scale, targets.scale.Factor());
-  g_occlusion_scale = targets.scale.Factor();  // fable2-nx (2026-11-23): an occlusion query's samples in guest terms
+  // fable2-nx (2026-11-23): an occlusion query's samples in guest terms; 2026-12-31: the game's 2x MSAA with it (one sample here is two there).
+  if (const HostSurface *ref = targets.color_count ? targets.colors[0] : targets.depth)
+    g_occlusion_scale = std::sqrt(OcclusionDrawRatio(targets.scale.Factor(), uint32_t(ref->samples), ref->info_word >> 16));
   SetShared(sc, sc.pad_1352[1], std::bit_cast<float>(InternalHeightsWord()));  // banjo-nx (2026-10-21): the shaders' codes 4 and 6
   SetShared(sc, sc.pixel_origin, viewport.pixel_origin);  // Renut upstream 574b488
   if (call.primitive == kPointList) {

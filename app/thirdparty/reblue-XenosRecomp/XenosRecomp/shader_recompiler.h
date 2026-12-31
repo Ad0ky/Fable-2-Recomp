@@ -137,6 +137,10 @@ struct ShaderRecompiler : StringBuffer
     // components are NaN. Fable 2's terrain layers move one into the position to discard a vertex where the layer is
     // absent; recompile(const AluInstruction&) turns that move into a vertex kill (oPts.z), as the console treats it.
     std::unordered_set<uint32_t> nanLiteralRegisters;
+    // fable2-nx (2026-12-31, the wedges in Bower Lake and the black holes in steep ground): the instructions (by address) that set the
+    // predicate such a move runs under, and for which value of it. The vertex is killed there, not at the move: between the two the
+    // shader has cleared the height and the place of the vertex, and the real position was computed from those zeros.
+    std::unordered_map<uint32_t, bool> nanKillPredicates;
     // fable2-nx (2026-11-15, the big snowflakes): the vertex shader writes the point size (oPts.x). Its size then counts
     // even when it is zero (Xenia: "4D5307F1 has zero-size snowflakes, drop them"), not the render state's.
     bool writesPointSize = false;

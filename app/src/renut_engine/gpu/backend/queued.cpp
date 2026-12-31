@@ -9135,6 +9135,12 @@ REXCVAR_DEFINE_INT32(fable2_occlusion_hold, 2, "Fable2/GPU",
                      "counts is answered visible (no popping when a count drops to 0 for a frame)")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
+REXCVAR_DEFINE_BOOL(fable2_occlusion_wait, true, "Fable2/GPU",
+                    "With fable2_occlusion_queries 1 or 2: the sun glare's query whose count is not in yet is answered S_FALSE, as on the "
+                    "console; the game keeps the glare's last brightness and asks again. false: fully visible until then, which is every "
+                    "frame, as the counts come a frame or two late (the glare shone through trees and walls)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
 namespace renut::gpu {
 
 float g_occlusion_scale = 1.0f;
@@ -9178,7 +9184,7 @@ std::mutex g_query_results_mutex;
 std::unordered_map<u32, QueryResult> g_query_results;
 // The 10 s line's counts.
 std::atomic<uint64_t> g_q_issued{0}, g_q_counted{0}, g_q_zero{0}, g_q_failed{0}, g_q_real{0}, g_q_visible{0},
-    g_q_held{0};
+    g_q_held{0}, g_q_waiting{0};
 std::atomic<uint64_t> g_q_stale{0};  // fable2-nx (2026-11-25): answered visible, the count being for an earlier end
 
 volatile uint64_t *QueryWords() {
@@ -9323,7 +9329,8 @@ void OcclusionQueriesCollectLocked() {
   g_query_ended.resize(kept);
 }
 
-bool OcclusionQueryAnswer(u32 query_va, bool sun, u32 &samples) {
+bool OcclusionQueryAnswer(u32 query_va, bool sun, u32 &samples, bool *wait) {
+  static const bool wait_on = REXCVAR_GET(fable2_occlusion_wait);
   const int mode = OcclusionQueriesMode();
   if (!mode || (!sun && mode < 2))
     return false;
@@ -9334,6 +9341,10 @@ bool OcclusionQueryAnswer(u32 query_va, bool sun, u32 &samples) {
     if (!sun) {
       ++g_q_visible;
       return false;
+    }
+    if (wait_on && wait && g_query_issues.count(query_va)) {
+      ++g_q_waiting;
+      return *wait = true;
     }
     samples = 0;  // Fable2RecompMac: a sun query reads 0 until its first count is in
     ++g_q_real;
@@ -9347,6 +9358,10 @@ bool OcclusionQueryAnswer(u32 query_va, bool sun, u32 &samples) {
   {
     const auto issued = g_query_issues.find(query_va);
     if (issued != g_query_issues.end() && issued->second != r.issue) {
+      if (sun && wait_on && wait) {
+        ++g_q_waiting;
+        return *wait = true;
+      }
       ++g_q_stale;
       return false;
     }
@@ -9356,6 +9371,14 @@ bool OcclusionQueryAnswer(u32 query_va, bool sun, u32 &samples) {
     return false;
   }
   samples = r.samples;
+  if (sun) {
+    static u32 logged = 0, last = ~0u;  // (under g_query_results_mutex)
+    if (logged < 64 && (last == ~0u || (last == 0) != (samples == 0))) {
+      ++logged;
+      RGPU_INFO("[fable2] sun glare query {:08X}: {} samples of the console's (end {})", query_va, samples, r.issue);
+    }
+    last = samples;
+  }
   ++g_q_real;
   return true;
 }
@@ -9365,10 +9388,10 @@ std::string OcclusionQueryReport() {
     return {};
   return fmt::format("; occlusion queries (fable2_occlusion_queries {}): {} issued, {} counted ({} of them 0), {} not "
                      "measured; answers: {} counts, {} visible (no count yet), {} visible (count for an earlier end), {} "
-                     "held visible",
+                     "held visible, {} not in yet (S_FALSE)",
                      OcclusionQueriesMode(), g_q_issued.exchange(0), g_q_counted.exchange(0), g_q_zero.exchange(0),
                      g_q_failed.exchange(0), g_q_real.exchange(0), g_q_visible.exchange(0), g_q_stale.exchange(0),
-                     g_q_held.exchange(0));
+                     g_q_held.exchange(0), g_q_waiting.exchange(0));
 }
 
 } // namespace renut::gpu

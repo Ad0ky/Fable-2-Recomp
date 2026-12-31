@@ -93,11 +93,14 @@ void QueueResolve(u32 device_va, u32 flags, const ClearRect *source_rect, u32 de
 // reports deko3d's SamplesPassed counter at both, and once the GPU has run them the difference, in guest samples, is the
 // query object's newest count. D3DQuery_GetData (sub_8220BE78, which must answer at once: its callers spin) gives that
 // count, one or two frames late: OcclusionQueryAnswer false = no count to give (the caller answers "every sample").
+// 2026-12-31: the glare's two callers do not spin. On S_FALSE they keep the last brightness (+16, +36 of their objects), draw their test
+// again and issue no new query until the count is in; so the console's own answer is given them (fable2_occlusion_wait).
 int OcclusionQueriesMode();
 void QueueQueryBegin(u32 device_va, u32 query_va);
 void QueueQueryEnd(u32 device_va, u32 query_va);
 // sun: a 4-byte GetData (the sun glare's two queries, sub_822792D0 and sub_821D8310); else the culling test's 16 bytes.
-bool OcclusionQueryAnswer(u32 query_va, bool sun, u32 &samples);
+// 'wait' (fable2_occlusion_wait, 2026-12-31; 'sun' only): the count for the object's latest end is not in yet: GetData answers S_FALSE.
+bool OcclusionQueryAnswer(u32 query_va, bool sun, u32 &samples, bool *wait = nullptr);
 // Render thread, State().mutex held: after a slot's fence (the counts the GPU has written), whether a query is open
 // (its draws are drawn even when they write nothing), a draw dropped inside one, and the 10 s line's part.
 void OcclusionQueriesCollectLocked();

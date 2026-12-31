@@ -311,7 +311,7 @@ def source_checks():
     # Second part: every field is a steady draw's or the name's (a whole copy's draw marks them all), the tile's rect is in the name, and what
     # reads the tiles is the viewport alone.
     if '(kFieldsNamed | kFieldsSteady) == kFieldsAll' not in inl or not re.search(r'(?s)kFieldsNamed =[^;]*\bkFieldPredication;', inl) or \
-            re.search(r'fields & ~', restate) or 'state_object::TargetsWord(f.targets_name, state_object::TileNumber(' not in restate:
+            re.search(r'fields & ~', restate) or 'state_object::TargetsWord(f.targets_name, TileNumberOf(device_state, ' not in restate:
         bad.append('a field or the tile is not in the name')
     if src.count('PredicatedTile(device, ') != 4:  # (ComputeViewportKey, ComputeViewportSlow, two diagnostics of tile twins)
         bad.append('another reader of the tiles than the viewport')

@@ -1843,6 +1843,24 @@ void RingCensus(u32 ring) {
 u32 g_ring_scanned = 0;  // the last ring dword applied (the sink's start: none)
 std::mutex g_ring_apply_mutex;
 
+// fable2-nx (2026-12-31, fable2_ring_predication): the constants of a predicated LOAD_ALU_CONSTANT (header bit 0) are only for the tiles of
+// the mask set then. Fable II sets pixel constants 0-3 so for each tile (sub_8227CDD0): c0.xy is the tile's corner in the scene, with which its
+// pixel shaders turn a pixel's position into a place on the screen. All were copied into the one device, so the last tile's stayed (c0.y =
+// 0.8: line 576 of 720) while the scene is drawn once over every tile, in screen coordinates: the screen's shadow mask, the scene's depth and
+// the water's mirror image were read 0.8 of a screen too low (Bower Lake: flat dark water near the camera, a hard edge where the image ended).
+// A load for later tiles only is left out: the first tile's stays, (0, 0). The mask is followed here by the hooks of SetPredication and
+// SetCommandBufferPredication (what the ring holds by then is taken with the mask before) and by the bin mask packets (0x60) that the game's
+// inlined copies of them write.
+REXCVAR_DEFINE_BOOL(fable2_ring_predication, true, "Fable2/GPU",
+                    "Shader constants the game loads for one screen tile alone are taken for the first tile only: the scene is drawn once over "
+                    "every tile. false: the last tile's stay (water without its mirror image, screen shadows read from the wrong place)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+u32 g_ring_mask = 0;  // under g_ring_apply_mutex: the tile mask at the end of what was scanned (two bits a tile; 0: every tile)
+bool RingPredicationOn() {
+  static const bool on = REXCVAR_GET(fable2_ring_predication);
+  return on;
+}
+
 void ApplyRingRegistersLocked(Device device, u32 ring) {
   if (!g_ring_sink || ring < g_ring_sink || ring >= g_ring_sink + RingSinkSize())
     return;
@@ -1891,7 +1909,18 @@ void ApplyRingRegistersLocked(Device device, u32 ring) {
       // LOAD_ALU_CONSTANT (0x2F): the constants from memory, read now (the GPU reads them when it gets there, so
       // the game may fill the memory after the call that wrote the packet). Words: the data's physical address, the
       // first register's dword offset in ALU constant memory (vertex 0..1023, pixel 1024..2047), the dword count.
-      if (((header >> 8) & 0x7F) == 0x2F && body >= 3 && at + 12 < end) {
+      const u32 opcode = (header >> 8) & 0x7F;
+      if (opcode == 0x60 && at + 4 < end)
+        g_ring_mask = LoadGuestU32(at + 4);
+      const bool later_tiles_only = (header & 1) && g_ring_mask && !(g_ring_mask & 3u);
+      if (opcode == 0x2F && later_tiles_only && RingPredicationOn()) {
+        static u32 said = 0;
+        if (said < 8 && body >= 3 && at + 12 < end) {
+          ++said;
+          REXLOG_INFO("[fable2] constants for a later tile left out: tile mask {:08X}, from register {}, {} words (fable2_ring_predication)",
+                      g_ring_mask, LoadGuestU32(at + 8) & 0xFFFF, LoadGuestU32(at + 12) & 0xFFFF);
+        }
+      } else if (opcode == 0x2F && body >= 3 && at + 12 < end) {
         const u32 address = LoadGuestU32(at + 4) & ~3u;
         const u32 first = LoadGuestU32(at + 8) & 0xFFFF;
         const u32 dwords = LoadGuestU32(at + 12) & 0xFFFF;
@@ -1929,6 +1958,19 @@ void ApplyRingRegisters(u32 device_va) {
     return;
   std::lock_guard lock(g_ring_apply_mutex);
   ApplyRingRegistersLocked(device, device.W(off::Ring));
+}
+
+// Before the tile mask of 'device_va' becomes 'mask'.
+void NoteRingPredication(u32 device_va, u32 mask) {
+  Device device = DeviceAt(device_va);
+  if (!device)
+    return;
+  const u32 ring = device.W(off::Ring);
+  if (!g_ring_sink || ring < g_ring_sink || ring >= g_ring_sink + RingSinkSize())
+    return;  // (a recording device: its packets are not read here)
+  std::lock_guard lock(g_ring_apply_mutex);
+  ApplyRingRegistersLocked(device, ring);
+  g_ring_mask = mask;
 }
 
 void RewindRing(Device device) {
@@ -2078,8 +2120,15 @@ BANJO_RENUT_HOOK_RAW(sub_8220BE78) {
       // fable2-nx (2026-11-23, fable2_occlusion_queries): the GPU's count when there is one (queued.h). The culling test
       // (sub_8220BDD8, 16 bytes) takes out[0] != 0 as visible and out[1] * 100 / out[3] as its percentage: 100 % or 0.
       u32 samples = kQueryOcclusionSamples;
-      if (!OcclusionQueryAnswer(query, size < 16, samples))
+      // fable2-nx (2026-12-31, fable2_occlusion_wait): a glare's count that is not in yet is S_FALSE with nothing written, unless the caller
+      // asks for a flush (r6: D3DGETDATA_FLUSH), whose loop waits.
+      bool wait = false;
+      if (!OcclusionQueryAnswer(query, size < 16, samples, ctx.r6.u32 ? nullptr : &wait))
         samples = kQueryOcclusionSamples;
+      if (wait) {
+        ctx.r3.u64 = 1;
+        return;
+      }
       put(0, samples);
       if (size >= 16) {
         put(4, samples ? 1u : 0u);

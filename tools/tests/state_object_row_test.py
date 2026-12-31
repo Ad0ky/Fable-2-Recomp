@@ -247,6 +247,7 @@ bool SteadyVerifyArmed() { return g_armed; }
 @STATEHEAD@
 // Port 1427's log is not wanted here.
 void PredicatedTileLog(const GuestDevice &, u32) {}
+[[maybe_unused]] void OcclusionQueryDrawDroppedLocked(auto &&...) {}  // (fable2-nx)
 @PREDICATED@
 @PASSED@
 @MOVED@
@@ -531,7 +532,7 @@ void ImageDraw(const DrawCall &call) {  // RunImageDraw: behind the row
 void Tiles(const std::vector<ClearRect> &t) {  // BeginTiling, EndTiling: the renderer hears of them in the draws' order
   RunRow();
   g_model_tiles = t;
-  SetTilesLocked(t.empty() ? nullptr : t.data(), u32(t.size()));
+  SetTilesLocked(t.empty() ? nullptr : t.data(), u32(t.size()), nullptr);
 }
 // Between two draws, in their order (the program's row is run first).
 void Pass(u32 kind) {
@@ -926,9 +927,9 @@ def program(text, draw, head, inl):
 
 # Broken on purpose: (what, the file, was, now).
 BROKEN = [
-    ("the tile left out of the name", 'inl', 'state_object::TileNumber(__builtin_bswap32(predication), g_tile_head)', '0u * predication'),
-    ("as many tiles of other rects not told", 'draw', 'if (g_tiles.size() == now && (!now || std::memcmp(g_tiles.data(), rects, now * sizeof(ClearRect)) == 0))',
-     'if (g_tiles.size() == now)'),
+    ("the tile left out of the name", 'inl', 'TileNumberOf(device_state, __builtin_bswap32(predication))', '0u * predication'),
+    ("as many tiles of other rects not told", 'draw', 'if (same_surfaces && g_tiles.size() == now && (!now || std::memcmp(g_tiles.data(), rects, now * sizeof(ClearRect)) == 0))',
+     'if (same_surfaces && g_tiles.size() == now)'),
     ("the last viewport kept behind other tiles", 'draw', 'g_fast_single.viewport_tiles = ~size_t(0);', ''),
     ("the rects' numbers begin again unnoticed", 'draw', 'ForgetStateNamesLocked();\n    InvalidateHostPacketsLocked();', 'InvalidateHostPacketsLocked();'),
     ("a draw found under the verify not counted", 'inl', '++h.pays.found;\n      return 0;', 'return 0;'),

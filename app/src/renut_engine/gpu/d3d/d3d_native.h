@@ -681,6 +681,8 @@ void RewindRing(Device device);
 // fable2-nx (2026-11-12): the constant / fetch constant registers the game wrote into the ring since the last call
 // (type-0 writes, LOAD_ALU_CONSTANT), copied into the device's constant image (hooks/device.cpp).
 void ApplyRingRegisters(u32 device_va);
+// fable2-nx (2026-12-31, fable2_ring_predication): before the device's tile mask becomes 'mask': the ring so far is taken with the mask before.
+void NoteRingPredication(u32 device_va, u32 mask);
 // CDevice::KickOff: ends the device's batch of work (and its fence).
 u32 KickOff(u32 device_va);
 // CDevice::BlockOnFence(Fence, Type, NoKick=FALSE).

@@ -530,7 +530,8 @@ struct ClearRect {
 // (d3d::kDeviceOffsetPredication) is set up for that tile's EDRAM, which the
 // GPU resolves to the tile's rect: the host cuts it to the rect, offsetting
 // it there unless its viewport spans the screen (see ComputeViewport).
-void SetTilesLocked(const ClearRect *rects, u32 count);
+// 'surfaces' (fable2-nx, 2026-12-31): the four targets and the depth surface bound at BeginTiling.
+void SetTilesLocked(const ClearRect *rects, u32 count, const u32 *surfaces = nullptr);
 
 // Port 1061 (clos2-nx, 2026-12-26, renut_resolve_strips_whole): the strips the next ResolveTargetsLocked's clear was joined from
 // (backend/queued.cpp JoinClear), 'rects' alive until the call with 0: what a clear wipes elsewhere in the EDRAM is asked for

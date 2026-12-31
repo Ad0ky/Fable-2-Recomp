@@ -48,7 +48,12 @@ int g_flushed = 0;
 void FlushDeferredVertices(u32) { ++g_flushed; }
 struct { u32 width, height; std::vector<ClearRect> tiles; int extents, sets; } g_got;
 void SetTilingExtentLocked(u32 w, u32 h) { g_got.width = w, g_got.height = h, ++g_got.extents; }
-void SetTilesLocked(const ClearRect *rects, u32 count) { g_got.tiles.assign(rects, rects + (rects ? count : 0)), ++g_got.sets; }
+bool g_surfaces_right = true;  // fable2-nx (2026-12-31): the surfaces bound at the call go along
+void SetTilesLocked(const ClearRect *rects, u32 count, const u32 *surfaces) {
+  for (u32 i = 0; i < 5; ++i)
+    g_surfaces_right &= surfaces && surfaces[i] == 0x9000 + i * 4;
+  g_got.tiles.assign(rects, rects + (rects ? count : 0)), ++g_got.sets;
+}
 namespace render_thread {
 std::function<void()> g_queued;
 template <typename F> void Queue(F work) {
@@ -58,6 +63,8 @@ template <typename F> void Queue(F work) {
 }  // namespace render_thread
 u32 g_count = 0;
 std::vector<ClearRect> g_device_tiles;
+namespace native::off { constexpr u32 RenderTargets = 0x9000; }
+struct { u32 W(u32 offset) const { return offset; } } d;
 void Begin(u32 device, u32 count, u32 rects_va) {
 @BEGIN@
   g_count = count;
@@ -97,6 +104,7 @@ int main() {
     Check(g_flushed == flushed + 1 && render_thread::g_queued, "the waiting draw goes first, then the tiles");
     g_guest.clear();  // (the game's list is gone when the render thread reads them)
     render_thread::g_queued();
+    Check(g_surfaces_right, "the surfaces bound at the call are the tiling's");
     render_thread::g_queued = nullptr;
     Check(g_got.extents == 1 && g_got.sets == 1 && g_got.width == width && g_got.height == height, "the extent");
     Check(Same(g_got.tiles, want), "the render thread gets the game's tiles");
