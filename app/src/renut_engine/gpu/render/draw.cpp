@@ -154,6 +154,7 @@ extern "C" char *fake_heap_end;  // libnx: the end of the malloc heap
 #include "renut_engine/gpu/render/only_tile_rule.h"  // port 1427 (tested: tools/tests/only_tile_rule_test.cpp)
 #include "renut_engine/gpu/render/sample_grid_rule.h"  // port 2020 (tested: tools/tests/sample_grid_rule_test.py)
 #include "renut_engine/gpu/render/seed_piece_rule.h"  // port 1145
+#include "renut_engine/gpu/render/fable2_export_owner_rule.h"  // fable2-nx (2026-12-31)
 #include "renut_engine/gpu/render/shader_library.h"  // banjo-nx: ShaderBoolSpecMask
 #include "renut_engine/gpu/render/surfaces.h"
 #include "renut_engine/gpu/render/textures.h"
@@ -341,6 +342,15 @@ REXCVAR_DEFINE_BOOL(fable2_export_heap_clip, true, "Fable2/GPU",
                     "A memory export's write-back stops at the first heap block header inside its range (Fable 2's "
                     "streams are sized past the buffers the game allocates for them; the castle's heap corruption)")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// fable2-nx (2026-12-31): see fable2_export_owner_rule.h.
+REXCVAR_DEFINE_BOOL(fable2_export_owned_part, true, "Fable2/GPU",
+                    "A memory export's window past the end of its buffer's heap block is other memory: what lies there is read from guest "
+                    "memory, and the exported object keeps the GPU's results whole (the meshes that went wild). false: as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+static bool ExportOwnedPartOn() {
+  static const bool on = REXCVAR_GET(fable2_export_owned_part);
+  return on;
+}
 static bool ExportHeapClipOn() {
   static const bool on = REXCVAR_GET(fable2_export_heap_clip);
   return on;
@@ -2076,6 +2086,7 @@ struct HeldExport {
   std::shared_ptr<std::vector<u8>> data;
   uint64_t checked = UINT64_MAX;  // renut-ultimate (audit): the frame HeldExportOverwritten last looked
   bool overwritten = false;
+  u32 owned = 0;  // fable2-nx (2026-12-31): the bytes that are its buffer's (fable2_export_owner_rule.h)
 };
 std::map<u32, HeldExport> g_held_exports;
 // sasrt-nx (2026-11-20, sasrt_rt2_held_export_bitmap): the 64 KB granules of the 512 MB physical space a kept export's
@@ -2098,14 +2109,15 @@ HeldBuffers g_held_pool;  // port 2104: by size (it was a list, and an export to
 uint64_t g_held_reads = 0;
 // Keeps an export's results ('size' bytes, physical base 'base'), dropping kept ones it overlaps: where they go, for the caller to write all of them
 // there now (port 2147: apart from the copy). Null: too large to keep.
-u8 *HoldExportPlace(u32 base, u32 size, uint64_t frame) {
+u8 *HoldExportPlace(u32 base, u32 size, uint64_t frame, u32 owned = UINT32_MAX) {
   if (!size || size > (8u << 20))
     return nullptr;
+  owned = std::min(owned, size);  // fable2-nx (2026-12-31): kept ones meet where their own parts do
   auto it = g_held_exports.lower_bound(base);
   if (it != g_held_exports.begin())
     --it;
-  while (it != g_held_exports.end() && it->first < base + size) {
-    if (it->first + u32(it->second.data->size()) <= base) {
+  while (it != g_held_exports.end() && it->first < base + owned) {
+    if (it->first != base && it->first + it->second.owned <= base) {
       ++it;
       continue;
     }
@@ -2119,10 +2131,11 @@ u8 *HoldExportPlace(u32 base, u32 size, uint64_t frame) {
   h.frame = frame;
   h.checked = UINT64_MAX;
   h.overwritten = false;
+  h.owned = owned;
   return h.data->data();
 }
-void HoldExport(u32 base, const u8 *data, u32 size, uint64_t frame) {
-  if (u8 *const to = HoldExportPlace(base, size, frame))
+void HoldExport(u32 base, const u8 *data, u32 size, uint64_t frame, u32 owned = UINT32_MAX) {
+  if (u8 *const to = HoldExportPlace(base, size, frame, owned))
     std::memcpy(to, data, size);
 }
 // renut-ultimate (audit, 2026-11-07, ultimate_renut_held_exports_guard): whether the game's CPU wrote other data over a
@@ -2137,7 +2150,7 @@ bool HeldExportOverwritten(u32 base, HeldExport &h, u32 stride) {
   h.checked = g_stream_cache_frame;
   const u8 *guest = GuestPhysicalPtr<const u8>(base);
   const u8 *kept = h.data->data();
-  const size_t words = h.data->size() / 4;
+  const size_t words = h.owned / 4;  // fable2-nx (2026-12-31): past its block guest memory is other data's
   const size_t period = stride >= 4 && stride % 4 == 0 ? stride / 4 : 1;
   constexpr size_t kBlockWords = 128, kBlocks = 8;
   const size_t step = words > kBlockWords * kBlocks ? (words - kBlockWords) / (kBlocks - 1) : kBlockWords;
@@ -12370,6 +12383,7 @@ StreamSource GetStreamSource(const GuestDevice &device, const DrawCall &call,
       --it;
       const size_t held = it->second.data->size(), off = phys - it->first;
       if (off < held && size <= held - off &&
+          !fable2::export_owner::Foreign(it->first, u32(held), it->second.owned, phys, u32(size)) &&  // fable2-nx (2026-12-31)
           !HeldExportOverwritten(it->first, it->second, src.stride)) {  // renut-ultimate (audit, 2026-11-07)
         src.data = it->second.data->data() + off;
         src.held = true;
@@ -19730,13 +19744,32 @@ struct PendingExport {
   u32 header_pa = 0;
   u32 header[4] = {};
   uint64_t frame = 0;
+  u32 owned = 0;  // fable2-nx (2026-12-31): the bytes that are the buffer's (fable2_export_owner_rule.h)
 };
+// Whether a read of [base, base + size) (physical) is one of what the window holds. The first ones refused are logged.
+static bool ExportWindowRead(const PendingExport &p, u32 base, u32 size) {
+  if (fable2::export_owner::Reads(p.base, p.size, p.owned, base, size))
+    return true;
+  if (p.owned < p.size && base < p.base + p.size && p.base < base + size) [[unlikely]] {
+    static uint32_t logged = 0;
+    if (LogLimited(logged, 16))
+      RGPU_INFO("[guard] {} bytes at guest {:08X} lie past the block of the export at {:08X} ({} of its {} bytes are its own): read from guest "
+                "memory (fable2_export_owned_part)", size, base, p.base, p.owned, p.size);
+  }
+  return false;
+}
 // fable2-nx (2026-11-19): see PendingExport::header_pa.
 static void NoteExportHeader(PendingExport &p) {
   p.frame = TextureFrameLocked();
+  p.owned = p.size;
   const u8 *at = GuestPhysicalPtr<u8>(p.base);
   if (!at || (p.base & 0x1FFFFFFFu) < 0x1000)
     return;
+  if (ExportOwnedPartOn()) {
+    u32 words[2];
+    std::memcpy(words, at - fable2::export_owner::kHeaderBefore, sizeof(words));
+    p.owned = fable2::export_owner::Owned(p.size, __builtin_bswap32(words[0]), __builtin_bswap32(words[1]));
+  }
   const uintptr_t begin = uintptr_t(at) & ~uintptr_t(3);
   for (uintptr_t q = begin; q > begin - 4096;) {
     q -= 4;
@@ -19846,6 +19879,8 @@ static void ExportSeedSnapshot(const VideoState &s, const MemExportStream &strea
   for (u32 k = 1; k <= kFramesInFlight; ++k) {  // oldest slot first; the current frame's (k = kFramesInFlight) last
     const u32 slot = (s.frame + k) % kFramesInFlight;
     for (const PendingExport &p : g_exports[slot].pending) {  // older first within a slot
+      if (fable2::export_owner::Foreign(p.base, p.size, p.owned, stream.base, stream.size))
+        continue;  // fable2-nx (2026-12-31): as SeedFromPendingExportsLocked
       const u32 b = std::max(p.base, begin0), e = std::min(p.base + p.size, end0);
       if (b >= e)
         continue;
@@ -19864,7 +19899,8 @@ static ExportSeeds::Buffer SharedExportSeed(const VideoState &s, const MemExport
     const auto &pending = g_exports[slot].pending;
     for (size_t i = pending.size(); i--;) {
       const PendingExport &p = pending[i];
-      if (std::max(p.base, stream.base) >= std::min(p.base + p.size, stream.base + stream.size))
+      if (std::max(p.base, stream.base) >= std::min(p.base + p.size, stream.base + stream.size) ||
+          fable2::export_owner::Foreign(p.base, p.size, p.owned, stream.base, stream.size))  // fable2-nx (2026-12-31)
         continue;
       if (const ExportSeeds::Buffer *const seed = g_export_snapshots[slot].Of(u32(p.offset), p.size))
         return p.base == stream.base && p.size == stream.size && (*seed)->size() == stream.size && GuestPhysicalPtr<const u8>(p.base) ? *seed : nullptr;
@@ -19989,7 +20025,7 @@ u32 PendingExportSlots(u32 address, u32 size) {
   u32 slots = 0;
   for (u32 slot = 0; slot < kFramesInFlight; ++slot) {
     for (const PendingExport &p : g_exports[slot].pending) {
-      if (base < p.base + p.size && p.base < base + size) {
+      if (base < p.base + p.size && p.base < base + size && ExportWindowRead(p, base, size)) {
         slots |= 1u << slot;
         break;
       }
@@ -20063,7 +20099,7 @@ bool FindExportWindow(u32 base, u32 size, u32 &slot, uint64_t &offset) {
   for (u32 k = 1; k <= kFramesInFlight; ++k) {
     const u32 at = (s.frame + k) % kFramesInFlight;
     for (const PendingExport &p : g_exports[at].pending) {
-      if (base < p.base + p.size && p.base < base + size) {
+      if (base < p.base + p.size && p.base < base + size && ExportWindowRead(p, base, size)) {
         newest = &p;
         newest_slot = at;
       }
@@ -20432,7 +20468,7 @@ bool SeedFromPendingExportsLocked(VideoState &s, plume::RenderBuffer *buffer,
       for (auto p = pending.rbegin(); p != pending.rend(); ++p) {
         const u32 begin = std::max(p->base, stream_begin);
         const u32 end = std::min(p->base + p->size, stream_end);
-        if (begin >= end)
+        if (begin >= end || fable2::export_owner::Foreign(p->base, p->size, p->owned, stream_begin, streams[i].size))  // fable2-nx (2026-12-31)
           continue;
         // What of [begin, end) no newer export covers.
         parts.assign(1, {begin, end});
@@ -20551,7 +20587,8 @@ REXCVAR_DEFINE_BOOL(banjo_renut_export_in_place, true, "Banjo/Renut",
 // This slot's window for this stream when it is the newest over that memory: draws write it in place. Null: a new window.
 const PendingExport *InPlaceWindow(const SlotExports &slot, const MemExportStream &stream) {
   for (auto it = slot.pending.rbegin(); it != slot.pending.rend(); ++it) {
-    if (stream.base < it->base + it->size && it->base < stream.base + stream.size)
+    if (stream.base < it->base + it->size && it->base < stream.base + stream.size &&
+        !fable2::export_owner::Foreign(it->base, it->size, it->owned, stream.base, stream.size))  // fable2-nx (2026-12-31)
       return it->base == stream.base && it->size == stream.size ? &*it : nullptr;
   }
   return nullptr;
@@ -40988,11 +41025,12 @@ void CompleteMemExportsLocked(uint32_t slot) {
       u32 limit = p.size;
       if (ExportHeapClipOn())
         if (const u8 *g = GuestPhysicalPtr<u8>(p.base))
-          limit = ExportHeapLimit(g, p, data + p.offset);
+          limit = std::min(ExportHeapLimit(g, p, data + p.offset), p.owned ? p.owned : p.size);
       if (limit == p.size && ExportWriteOnceOn() && !SasrtExportCpuWinsOn() && WriteExportOnce(slot, p, data + p.offset, hold))  // port 2147
         continue;
       if (hold)
-        HoldExport(p.base & 0x1FFFFFFFu, data + p.offset, p.size, g_stream_cache_frame);
+        HoldExport(p.base & 0x1FFFFFFFu, data + p.offset, p.size, g_stream_cache_frame,
+                   ExportOwnedPartOn() ? std::min(limit, p.owned) : p.size);  // fable2-nx (2026-12-31)
       if (u8 *guest = GuestPhysicalPtr<u8>(p.base)) {
         GuardGuestWrite("memory export", p.base, guest, limit);  // fable2-nx (2026-11-19)
         ExportHeaderCheck(p);  // fable2-nx (2026-11-19)

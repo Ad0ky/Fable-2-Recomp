@@ -471,3 +471,20 @@ no game data, Linux's mt19937): not the sync's. 23 failed only here; each was lo
 - The whole python suite once more on the final tree (561 tests; 120 s each, six at once): 89 fail here, 88 in the base's own tree in the same
   place (no devkitA64 or uam there, and time limits). Failing here alone, run again by themselves: FFmpeg's three (nxvideo_less, qpeldsp_one,
   wmv3_switch: headers copied at build time). oob_first_test failed for want of a stand-in for Fable's dropped-draw note; added, ok.
+
+## 2026-12-31: the meshes that go wild on the console (build after 3c1343cc)
+
+- The user's runs of 07:41 and 08:08: large triangles over most of the picture, the GPU at 400 to 780 ms a frame. Both times they begin in the second of the
+  first "[guard] memory export of 86740 bytes ... written up to +3968 / +8128 only" and "kept export ... written over by the CPU" lines (07:42:49, 08:12:51).
+  An in-run A/B of targets 100000, 22, 47, 14, 20, 25 and 3300: the bad picture came in both halves; none of them is the cause.
+- The stream's constant says 86,740 bytes, the shader writes them all each frame, and the heap block holds less (the header 24 bytes before the
+  buffer has the size: 0xF80, 0x840, 0x4D40, the places the write-backs stop). fable2_export_heap_clip stopped the write-back only. The kept results
+  then differed from guest memory past the block, so the object was drawn from guest memory (other data as positions); and other
+  buffers in the window were read from the window.
+- fable2_export_owned_part (on; fable2_export_owner_rule.h, tools/tests/fable2_export_owner_test.py): a window knows the bytes that are its buffer's. A read that
+  begins past them is guest memory's; the kept results are compared over them alone.
+- CONFIRMED on the console (09:57-10:12, about 15 minutes, build 3c1343cc+changes): the same export was drawn over 1,000 times (10:01-10:04, its block's end at +10688) and no
+  mesh went wild; the GPU's time a frame stayed at 37 to 176 ms; no "written over by the CPU" line. No "lie past the block" line either: no
+  other buffer was read from the window, so what was seen was the exported object itself drawn from guest memory. Why the November builds did not
+  show it is not known. (Ryujinx: starts, loads the save, draws the world; no such export in that scene.)
+- Still open: black triangles in the ground on steep rock (fable2_renut_tess_hw = false too).
