@@ -9,6 +9,7 @@
 #include "renut_pch.h"
 
 #include "cpu/banjo_hot_guest.h"
+#include "cpu/hot/fable2_hot_overrides.h"  // fable2-nx (2027-01-01)
 #if defined(RENUT_HOT_NATIVES_O3)  // (2026-12-16) the hand-written natives at -O3 whatever the hot units' options (CMake RENUT_HOT_NATIVES_O3)
 #pragma GCC push_options
 #pragma GCC optimize("O3", "tree-pre")

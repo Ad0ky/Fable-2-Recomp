@@ -11,6 +11,9 @@
 #include <cstring>
 
 #include <rex/cvar.h>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 // fable2-nx (2026-11-17, the town's CPU profile: one game audio thread at 44% of a core, 43% of it in this function).
 // One sample of a game audio filter: the circular history X (+12) of N (+36) samples at position +40, dotted with the
@@ -23,6 +26,34 @@
 REXCVAR_DEFINE_BOOL(fable2_native_audio_filter, true, "Fable2",
                     "The game's per-sample audio filter (InterpolateFloatArray_82C62548) as native code: same taps, "
                     "same order, the PowerPC's single-precision rounding (false: the recompiled body)");
+
+// fable2-nx (2027-01-01; build 2338's profile: 80 ms of every second, the busiest function of the game's audio): the taps of the plain filter
+// eight at a time. The sum is the same one added up in another order, so its last bit can differ (about -140 dB): off unless asked for.
+REXCVAR_DEFINE_BOOL(fable2_native_audio_filter_wide, false, "Fable2",
+                    "The audio filter's sum eight taps at a time (the Switch): less CPU, the last bit of a sample may differ")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
+#if defined(__aarch64__)
+// acc + the sum over k in 0 .. taps - 1 of h[-k] * x[k], the floats big-endian; h and x in the host's memory.
+[[gnu::noinline]] static float WideTaps(const uint8_t* h, const uint8_t* x, int32_t taps, float acc) {
+	float32x4_t a = vdupq_n_f32(0), b = vdupq_n_f32(0);
+	for (; taps >= 8; taps -= 8, h -= 32, x += 32) {
+		const uint8x16x2_t xs = vld1q_u8_x2(x), hs = vld1q_u8_x2(h - 28);  // h's: [k + 7 .. k + 4], [k + 3 .. k]
+		// A vector's bytes all turned round: its four floats in the other order and little-endian at once.
+		const auto turned = [](uint8x16_t v) { const uint8x16_t w = vrev64q_u8(v); return vreinterpretq_f32_u8(vextq_u8(w, w, 8)); };
+		a = vfmaq_f32(a, turned(hs.val[1]), vreinterpretq_f32_u8(vrev32q_u8(xs.val[0])));
+		b = vfmaq_f32(b, turned(hs.val[0]), vreinterpretq_f32_u8(vrev32q_u8(xs.val[1])));
+	}
+	acc += vaddvq_f32(vaddq_f32(a, b));
+	for (; taps > 0; --taps, h -= 4, x += 4) {
+		uint32_t u, v;
+		std::memcpy(&u, h, 4);
+		std::memcpy(&v, x, 4);
+		acc = std::fmaf(std::bit_cast<float>(__builtin_bswap32(u)), std::bit_cast<float>(__builtin_bswap32(v)), acc);
+	}
+	return acc;
+}
+#endif
 
 static void InterpolateFloatArray_82C62548_recomp(PPCContext& __restrict ctx, uint8_t* base) {
 	REX_FUNC_PROLOGUE();
@@ -349,6 +380,19 @@ extern "C" void InterpolateFloatArray_82C62548(PPCContext& __restrict ctx, uint8
 	int32_t top = n;
 	// ble cr6 (count <= 0): the plain filter; a positive count also adapts H and counts down.
 	if (count <= 0) {
+#if defined(__aarch64__)
+		static const bool wide = REXCVAR_GET(fable2_native_audio_filter_wide);
+		if (wide) {
+			const auto* const hh = reinterpret_cast<const uint8_t*>(REX_RAW_ADDR(h));
+			const auto* const xx = reinterpret_cast<const uint8_t*>(REX_RAW_ADDR(x));
+			if (pos < n) {
+				acc = WideTaps(hh + intptr_t(n) * 4, xx + intptr_t(pos) * 4, n - pos, acc);
+				top = pos;
+			}
+			if (pos > 0)
+				acc = WideTaps(hh + intptr_t(top) * 4, xx, pos, acc);
+		} else
+#endif
 		if (pos < n) {
 			// for k in 0 .. N - pos - 1: acc += H[N - k] * X[pos + k]
 			uint32_t hp = h + uint32_t(n) * 4u, xp = x + uint32_t(pos) * 4u;
@@ -356,6 +400,9 @@ extern "C" void InterpolateFloatArray_82C62548(PPCContext& __restrict ctx, uint8
 				acc = std::fmaf(F2_LOAD_F(hp), F2_LOAD_F(xp), acc);
 			top = pos;
 		}
+#if defined(__aarch64__)
+		if (!wide)
+#endif
 		if (pos > 0) {
 			// for j in 0 .. pos - 1: acc += H[top - j] * X[j]
 			uint32_t hp = h + uint32_t(top) * 4u, xp = x;

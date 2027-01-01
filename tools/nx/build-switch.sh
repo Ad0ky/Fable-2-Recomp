@@ -23,7 +23,15 @@ root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$root"
 : "${DEVKITPRO:=/opt/devkitpro}"
 export DEVKITPRO
-JOBS="${JOBS:-$(nproc)}"
+# fable2-nx (2027-01-01): not more jobs than the free memory holds: the files of copies take about 2 GB each, and with another build in
+# Docker at once the compilers were killed or Docker stopped answering (three times).
+if [ -z "${JOBS:-}" ]; then
+    JOBS="$(nproc)"
+    by_memory="$(awk '/MemAvailable/ {print int($2 / 2097152)}' /proc/meminfo)"
+    [ "$by_memory" -lt "$JOBS" ] && JOBS="$by_memory"
+    [ "$JOBS" -lt 2 ] && JOBS=2
+    echo "$JOBS jobs ($(nproc) processors, $(awk '/MemAvailable/ {printf "%.1f", $2 / 1048576}' /proc/meminfo) GB free)"
+fi
 build="${BUILD_DIR:-$root/out/build/switch}"
 hostbuild="$root/out/build/host"
 log() { printf '\n==== %s ====\n' "$*"; }

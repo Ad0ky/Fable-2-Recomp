@@ -360,7 +360,7 @@ ProcessAndProcessAndProcess562_8222C308 16 console samples, 56 instructions, 2 d
 ProcessAndProcessAndProcess1024_82B1A3F0 15 console samples, 122 instructions, 1 direct callees
 82550EB8 15 console samples, 54 instructions, 1 direct callees
 82A21250 15 console samples, 76 instructions, 3 direct callees
-ProcessAndProcessAndProcess928_82236EE8 15 console samples, 58 instructions, 6 direct callees
+# out: 82236EE8 the scene pass hook stands there
 82236BA8 15 console samples, 208 instructions, 3 direct callees
 82229640 15 console samples, 126 instructions, 3 direct callees
 8222AD68 15 console samples, 76 instructions, 1 direct callees

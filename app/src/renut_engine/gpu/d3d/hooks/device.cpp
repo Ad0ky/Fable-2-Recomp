@@ -1769,7 +1769,14 @@ namespace renut::gpu::native {
 // from memory, fetch constants set straight into the ring...). reNut never reads the sink, so each kind of packet here
 // is state the renderer does not see. Counted by type-0 register and type-3 opcode; every 10 s one line, busiest
 // first ("[renut] ring census").
+// fable2-nx (2027-01-01): off unless asked for: some 60,000 packets a second, each looked up in a map, on the game's 3D thread.
+REXCVAR_DEFINE_BOOL(fable2_diag_ring_census, false, "Fable2/Diagnostics",
+                    "Every 10 s a line with the kinds of packets the game wrote into the ring itself (\"[renut] ring census\")")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 void RingCensus(u32 ring) {
+  static const bool on = REXCVAR_GET(fable2_diag_ring_census);
+  if (!on) [[likely]]
+    return;
   static std::mutex mutex;
   static std::unordered_map<u32, std::pair<uint64_t, uint64_t>> &counts =
       *new std::unordered_map<u32, std::pair<uint64_t, uint64_t>>();  // key: type << 16 | reg or opcode; packets, dwords
@@ -1841,7 +1848,17 @@ void RingCensus(u32 ring) {
 // Set*ShaderConstantF would, every word touched for the snapshot. Other registers (render state written to the ring)
 // are left out: counted only (the ring census).
 u32 g_ring_scanned = 0;  // the last ring dword applied (the sink's start: none)
-std::mutex g_ring_apply_mutex;
+// fable2-nx (2027-01-01): a light lock: taken some 5,000 times a frame (every draw, every SetPredication) by the one thread that draws, where
+// std::mutex's lock and unlock were 1.6 of its 54 ms (Bower Lake, the busiest scene). Another thread is rare and waits asleep, not spinning.
+struct RingApplyLock {
+  std::atomic<u32> held{0};
+  void lock() {
+    while (held.exchange(1, std::memory_order_acquire)) [[unlikely]]
+      std::this_thread::sleep_for(std::chrono::microseconds(20));
+  }
+  void unlock() { held.store(0, std::memory_order_release); }
+};
+constinit RingApplyLock g_ring_apply_mutex;
 
 // fable2-nx (2026-12-31, fable2_ring_predication): the constants of a predicated LOAD_ALU_CONSTANT (header bit 0) are only for the tiles of
 // the mask set then. Fable II sets pixel constants 0-3 so for each tile (sub_8227CDD0): c0.xy is the tile's corner in the scene, with which its
@@ -1926,9 +1943,11 @@ void ApplyRingRegistersLocked(Device device, u32 ring) {
         const u32 dwords = LoadGuestU32(at + 12) & 0xFFFF;
         const u8 *from = address < 0x20000000u ? GuestPhysicalPtr<const u8>(address) : GuestPtr<const u8>(address);
         if (from && dwords && first + dwords <= 2048) {
-          for (u32 k = 0; k < dwords; ++k)
-            device.SetW(0x480 + 0x300 + (first + k) * 4,
-                        u32(*reinterpret_cast<const be_u32 *>(from + k * 4)));
+          // fable2-nx (2027-01-01): in one copy: some 20,000 words a frame, a call for each changed one. The float constants (0x780 to
+          // 0x2780) are in no chunk the setters mark (TouchBit 0: below), so SetW did nothing else than store the word; both sides are
+          // in the guest's byte order.
+          static_assert(TouchBits(0x480 + 0x300, 2048 * 4) == 0);
+          std::memcpy(device.bytes + 0x480 + 0x300 + first * 4, from, size_t(dwords) * 4);
           for (u32 c = first / 4; c <= (first + dwords - 1) / 4; ++c) {
             if (c < 256)
               vs_groups |= u64(1) << (63 - c / 4);
