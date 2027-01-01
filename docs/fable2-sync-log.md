@@ -605,3 +605,9 @@ no game data, Linux's mt19937): not the sync's. 23 failed only here; each was lo
 - No crash, the game's steps went on, 0 scenes out of step, 60 to 67 in 100 of the scene's second draws empty.
 - The user walked: no window with the same draws in both halves. Corrected for the count of draws over 10 windows: GPU -2.0 +- 1.8 ms, render thread +1.1 +- 0.6,
   command stage +0.30 +- 0.05 (core 3). NOT a proof yet. Next: `fable2-test-I.toml`, the same by 12 frames (`tt_ab_frames`).
+
+## 2027-01-01, 20:50: v0.1.0
+
+- The app's version 0.1.0 (was 1.5.0, the PC recomp's) and author Ad0ky; the README and docs/release-notes/v0.1.0.md.
+- `fable2_scene_twins` off by default: exact, but its gain is not shown on the console yet (test I asks for it in its toml).
+- No PGO and LTO in this version: its recording session has not been played.

@@ -1981,8 +1981,8 @@ if(REXGLUE_PLATFORM_SWITCH)
     # fable2-nx (2026-11-12): Fable II on renut_nx_ultimate_base; the icon from fable2-nx (assets/switch-icon.jpg).
     rexglue_switch_add_nro(renut
         NAME "${RENUT_GAME_NAME}"  # port 193: set once, above
-        AUTHOR "Ad0ky, StevensND"
-        VERSION "1.5.0"
+        AUTHOR "Ad0ky"
+        VERSION "0.1.0"
         # Port 2257: packed (REXGLUE_NRO_PACK), with the zstd Renut brings along; without that folder the NRO stays plain.
         ZSTD_DIR "${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/reblue-XenosRecomp/thirdparty/zstd/lib"
         ${RENUT_ICON_ARG})

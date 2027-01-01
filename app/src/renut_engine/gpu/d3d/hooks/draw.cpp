@@ -93,13 +93,13 @@ REXCVAR_DEFINE_BOOL(fable2_scene_depth_first, true, "Fable2/GPU",
                     "opaque things that read the mask are drawn twice, first without colours. false: the mask is made from the last frame's depth (a "
                     "ghost beside whatever moves)")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-REXCVAR_DEFINE_BOOL(fable2_scene_twins, true, "Fable2/GPU",
+REXCVAR_DEFINE_BOOL(fable2_scene_twins, false, "Fable2/GPU",
                     "With fable2_scene_depth_first on deko3d: the GPU counts the samples of each thing that is drawn for its depth, and leaves its draw for "
-                    "the picture out where none passed (it is behind something, or outside the view). The same pixels. In-run A/B 100101")
+                    "the picture out where none passed (it is behind something, or outside the view). The same pixels. Off until the console has timed it. In-run A/B 100101")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(fable2_scene_twins_check, false, "Fable2/Debug",
                     "A test of fable2_scene_twins (slower): no draw is left out; the GPU counts each one's samples too, and the log says how many showed "
-                    "something although their depth's draw had not (0 is right). The draws of both times are compared by all their vertex constants")
+                    "something although their depth's draw had not (0 is right). The constants that the vertex shaders read are compared as well")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 using namespace renut::gpu;
@@ -254,25 +254,43 @@ struct SceneTwins {
   u32 scene = 0, depth = 0, picture = 0;
   u32 tagged = 0, others = 0, scenes = 0;  // (for the log: the picture's draws with a twin, and without)
   uint64_t was[kMost];
+  // The check: each one's constants the first time; pairs compared, those with others, and things that were not the same.
+  uint64_t constants[kMost];
+  uint64_t compared = 0, differ = 0, strangers = 0;
 } g_scene_twins;
 uint64_t SceneThing(const native::Device &d, u32 device, u32 kind, u32 start, u32 count, u32 base) {
   const auto mix = [](uint64_t h, uint64_t v) { return (h ^ v) * 0x9E3779B97F4A7C15ull ^ (h >> 29); };
   uint64_t h = mix(mix(uint64_t(kind) << 32 | count, uint64_t(start) << 32 | base), uint64_t(d.W(native::off::IndexBuffer)) << 32 | d.W(native::setters::kPixelShader));
-  if (g_scene_twins.check) {  // (all the vertex shader's constants: where the thing stands)
-    const auto *const c = GuestPtr<const u8>(device + 0x780);
-    for (u32 at = 0; at < 0x1000; at += 8) {
-      uint64_t v;
-      std::memcpy(&v, c + at, 8);
-      h = mix(h, v);
-    }
+  (void)device;
+  return h | 1;
+}
+// The check: the constants that the draw's vertex shader reads (where the thing stands among them); 0: not known.
+uint64_t SceneConstants(const native::Device &d, u32 device) {
+  const u32 shader = d.W(native::setters::kVertexShader);
+  const ShaderCacheEntry *entry = nullptr;
+  if (const ShaderRecord *const record = shader ? ShaderRecordAt(shader, RecordKind::VertexShader) : nullptr)
+    entry = record->entry;
+  else if (!shader || !InPlaceShaderEntry(shader, RecordKind::VertexShader, &entry))
+    entry = nullptr;
+  if (!entry)
+    return 0;
+  const auto *const c = GuestPtr<const u8>(device + 0x780);
+  uint64_t h = entry->hash;
+  for (u32 k = 0; k < 256; ++k) {
+    if (!(entry->floatConstants[k >> 5] >> (k & 31) & 1))
+      continue;
+    uint64_t v[2];
+    std::memcpy(v, c + k * 16, 16);
+    h = ((h ^ v[0]) * 0x9E3779B97F4A7C15ull ^ (h >> 29) ^ v[1]) * 0xD6E8FEB86659FD93ull;
   }
   return h | 1;
 }
 // The draw's number in this pass, and its tag if it has a twin. 'thing' 0: one that is not told apart (no plain draw).
-void SceneTwin(bool picture, uint64_t thing) {
+void SceneTwin(bool picture, uint64_t thing, uint64_t constants) {
   SceneTwins &t = g_scene_twins;
   if (!picture) {
     if (t.depth < SceneTwins::kMost) {
+      t.constants[t.depth] = constants;
       t.was[t.depth++] = thing;
       if (thing)
         g_scene_tag = plume::Deko3DSceneTwins::Tag(t.scene, false, t.depth);
@@ -282,7 +300,16 @@ void SceneTwin(bool picture, uint64_t thing) {
     return;
   }
   const u32 n = t.picture++;
-  t.same = t.same && n < t.depth && t.was[n] == thing;
+  if (t.same && (n >= t.depth || t.was[n] != thing)) [[unlikely]] {
+    t.same = false;
+    static u32 said = 0;
+    if (++t.strangers && said++ < 8)
+      RGPU_INFO("[fable2] scene twins: thing {} of {} is another the second time ({:016X}, {:016X})", n + 1, t.depth, n < t.depth ? t.was[n] : 0, thing);
+  }
+  if (t.check && t.same && constants && t.constants[n]) {
+    ++t.compared;
+    t.differ += constants != t.constants[n];
+  }
   if (t.same && thing) {
     g_scene_tag = plume::Deko3DSceneTwins::Tag(t.scene, true, n + 1);
     ++t.tagged;
@@ -338,7 +365,7 @@ void SceneColours(u32 device, bool on) {
   if (g_scene_pass == ScenePass::kPicture) {
     ++(reads_mask ? g_scene_counts.picture_draws : g_scene_counts.left_out);
     if (reads_mask && g_scene_twins.on)
-      SceneTwin(true, kind ? SceneThing(d, device, kind, start, count, base) : 0);
+      SceneTwin(true, kind ? SceneThing(d, device, kind, start, count, base) : 0, g_scene_twins.check ? SceneConstants(d, device) : 0);
     return reads_mask;
   }
   ++(reads_mask ? g_scene_counts.depth_draws : g_scene_counts.whole_draws);
@@ -348,7 +375,7 @@ void SceneColours(u32 device, bool on) {
   } else {
     SceneColours(device, false);  // (each time: the game may have set them since)
     if (g_scene_twins.on)
-      SceneTwin(false, kind ? SceneThing(d, device, kind, start, count, base) : 0);
+      SceneTwin(false, kind ? SceneThing(d, device, kind, start, count, base) : 0, g_scene_twins.check ? SceneConstants(d, device) : 0);
   }
   return true;
 }
@@ -1313,8 +1340,8 @@ static void SceneTwinsReport() {
     RGPU_INFO("[fable2] scene twins (fable2_scene_twins, A/B 100101): a frame {} of the picture's draws with their depth's, {} without; the GPU, so far: {} scenes, {} draws "
               "counted for the depth ({} not), {} of the picture's left to the counts ({} without any), about {} in 100 of them empty{}", t.tagged / t.scenes, t.others / t.scenes,
               s.n[S::kScenes], s.n[S::kDepth], s.n[S::kParts], s.n[S::kPicture], s.n[S::kAlone], s.n[S::kEmpty] * 100 / std::max<uint64_t>(s.n[S::kLooked], 1),
-              t.check ? fmt::format("; the check: {} of the picture's draws counted, {} whose depth's draw showed nothing, {} of those showed something (none is right)",
-                                    s.n[S::kChecked], s.n[S::kNothing], s.n[S::kWrong]) : std::string());
+              t.check ? fmt::format("; the check: {} of the picture's draws counted, {} whose depth's draw showed nothing, {} of those showed something (none is right); {} pairs' constants compared, {} differ; {} scenes with a stranger",
+                                    s.n[S::kChecked], s.n[S::kNothing], s.n[S::kWrong], t.compared, t.differ, t.strangers) : std::string());
   t.tagged = t.others = t.scenes = 0;
 #endif
 }

@@ -15,7 +15,7 @@
 
 ### [Download](https://github.com/Ad0ky/Fable-2-Recomp/releases) · [Report a problem](https://github.com/Ad0ky/Fable-2-Recomp/issues) · [Discord](https://discord.gg/8TQUZpPNeR)
 
-By **Ad0ky** and **[StevensND](https://github.com/StevensND)**, based on [himdo's Fable 2 Recomp](https://github.com/himdo/Fable-2-Recomp) and
+By **Ad0ky**, based on [himdo's Fable 2 Recomp](https://github.com/himdo/Fable-2-Recomp) and
 [renut_nx_ultimate_base](https://github.com/ChanseyIsTheBest/renut_nx_ultimate_base).
 Free and open source: if you paid for this, ask for a refund.
 
@@ -30,21 +30,24 @@ run on **deko3d**, the Switch's own graphics API, through the reNut Direct3D-lev
 You need your own copy of Fable II. This project contains no game files.
 
 > [!WARNING]
-> **Work in progress.** The prologue plays through to the end without crashing, but performance in busy areas is still
-> low and some graphics are wrong (see [Known issues](#known-issues)). Report crashes and anything that looks different
-> from the Xbox 360 ([how](#reporting-a-problem)).
+> **Work in progress.** The game is playable, but busy areas run well below 30 FPS and some graphics are still wrong (see
+> [Known issues](#known-issues)). Keep more than one save. Report crashes and anything that looks different from the
+> Xbox 360 ([how](#reporting-a-problem)).
+
+What changed in each version: the [release notes](docs/release-notes).
 
 ## Performance
 
-Measured on the console at stock clocks (GPU 460 MHz), handheld, the scene rendered at 540p:
+Measured on the console with v0.1.0's code, handheld at stock clocks (GPU 460 MHz), the scene rendered at **720p**:
 
 | Scene | Frame rate |
 | :--- | ---: |
-| Menus, intro and light areas | **30 FPS**, the game's cap |
-| Busy outdoor areas and towns | **14–21 FPS** |
+| Menus and videos | **up to 60 FPS** |
+| Quieter areas | **20–35 FPS** |
+| Open country, woods and towns | **15–20 FPS** |
 
-Work on speed is ongoing: the renderer's cost per draw, the game's own culling (occlusion queries) and the GPU's heaviest
-passes are being worked on in that order. The game's logic keeps its normal speed even when the frame rate drops.
+Docked play has not been measured for this version. The graphics chip is the limit in nearly every outdoor scene now, and
+its work on the scene's geometry, trees and grass is what comes next.
 
 ## Getting started
 
@@ -84,6 +87,10 @@ replaces the matching default. The port's own settings start with `fable2_`. Amo
 
 | Setting | What it does |
 | :--- | :--- |
+| `fable2_render_height_handheld`, `fable2_render_height_docked` | The height the 3D scene is rendered at: `720` handheld and `1080` docked by default. Lower is faster and softer; text and menus stay sharp. |
+| `fable2_dynamic_resolution` | `true`: the scene's height follows the graphics chip's load (handheld 540 to 720). Off by default. The first minutes are slower, while shaders are prepared for the other heights. |
+| `fable2_frame_cap` | `"Off"` or `"30"`. |
+| `fable2_user_language` | 1 English, 3 German, 4 French, 5 Spanish, 6 Italian. |
 | `fable2_occlusion_queries` | How the game's visibility tests are answered: `2` measured on the GPU (the game skips what's hidden, and the sun glare fades behind walls), `1` only the sun glare measured, `0` everything counted as visible. |
 | `fable2_fetch_range_vs` | Particle shaders that copy only the vertex data each draw reads. Empty turns it off. |
 | `fable2_cpu_terrain_tess` | The terrain's tessellation pass on the CPU: `0` off, `1` checked against the GPU (logs only), `2` on. |
@@ -91,11 +98,11 @@ replaces the matching default. The port's own settings start with `fable2_`. Amo
 
 ## Known issues
 
-- Parts of the ground can be missing their texture in some areas.
-- The sky, the sun and some shadows can flicker.
+- Low frame rates in busy outdoor areas and towns.
+- Distant trees and fences can pop into view.
+- Small black triangles can show in the ground on steep rock.
 - Item previews (for example quest cards) can show a black shape.
-- Distant trees can show as dark blocks.
-- Short pauses when entering new areas, while shaders and pipelines are prepared.
+- Short pauses when entering new areas, while data, shaders and pipelines are prepared.
 
 ## Reporting a problem
 
@@ -106,8 +113,8 @@ replaces the matching default. The port's own settings start with `fable2_`. Amo
 - your `fable2.toml`;
 - what was on screen when it happened (a screenshot or a short video helps).
 
-Also attach the logs the game writes in `sdmc:/switch/fable2-nx/` (`renut_*.log`, `deko3d.log`, `rex_stderr.log`,
-`banjo_profiler.log`). Don't attach the game's files (`game_root/`).
+Also attach the logs the game writes in `sdmc:/switch/fable2-nx/` (`logs/renut_*.log`, `deko3d.log`, `rex_stderr.log`,
+`rex_profile.log`). Don't attach the game's files (`game_root/`).
 
 Questions and help: the [Discord](https://discord.gg/8TQUZpPNeR).
 
@@ -134,7 +141,8 @@ It reads your extracted game from `GAME_DIR` (by default `..\Fable 2 1.5.0`, a f
 
 ## Credits
 
-- **Switch port:** [Ad0ky](https://github.com/Ad0ky) and [StevensND](https://github.com/StevensND).
+- **Switch port:** [Ad0ky](https://github.com/Ad0ky).
+- **Collaborator:** [StevensND](https://github.com/StevensND).
 - **Fable 2 Recomp (PC):** [himdo](https://github.com/himdo/Fable-2-Recomp) and its contributors; the CPU terrain
   tessellation pass comes from its SDK fork ([himdo/rexglue-sdk](https://github.com/himdo/rexglue-sdk)).
 - **Base and renderer:** [renut_nx_ultimate_base](https://github.com/ChanseyIsTheBest/renut_nx_ultimate_base) by
