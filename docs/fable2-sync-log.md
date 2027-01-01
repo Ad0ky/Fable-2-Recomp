@@ -488,3 +488,120 @@ no game data, Linux's mt19937): not the sync's. 23 failed only here; each was lo
   other buffer was read from the window, so what was seen was the exported object itself drawn from guest memory. Why the November builds did not
   show it is not known. (Ryujinx: starts, loads the save, draws the world; no such export in that scene.)
 - Still open: black triangles in the ground on steep rock (fable2_renut_tess_hw = false too).
+
+## 2026-12-31, evening: the GPU's time in the main pass (not confirmed on the console yet)
+
+- Measured (console, 20:10-20:17, the census of 15 scenes): draws with depth writes, blending and stencil (the ground's, cliffs', roads' and water's layers)
+  shade 5.07 million pixels a frame and keep 0.82 million, 19 ms a frame on average. The game's 3D thread waits for the GPU in a third of its samples.
+- Cause: the vertex kill (constant 914) ends in a discard in the pixel shader; with depth writes the GPU then tests depth and stencil after the shader.
+- fable2_vs_kill_clip (on): constant 914 = 2, the kill as a distance of clip slot 1 (-1 killed, 1e18 not), no discard. The first distances
+  (-1e-30, 1) drew a killed ground cell in Ryujinx.
+  On the GPU slot 1 is set to cull (SET_USER_CLIP_OP 0x1940, NVIDIA's clb197.h): no primitive is cut.
+- FIXED, a regression of the sync, on the console too: the exposure stood still. Fable 2's CPU reads its 280x180 luminance every frame; the base's
+  LeaveUsualLocked (port 1629) left that resolve in the target's image after the first 3 or 4 (it knew only the 1x1 one the CPU reads), so the exposure
+  stayed what the loading left: bright or dark by the timing of a run. Now it asks SurfaceReadbackDestination. Console logs before the sync have thousands of
+  "surface readback", after it 3 or 4. Ryujinx: 11,264 in a run, the lake's brightness steady (40-48) with fable2_vs_kill_clip on.
+- fable2_diag_vs_kill_late (off): the discard kept beside the clip slot, for telling the two apart.
+- tools/renut_early_alpha.py reads named constants, bools and samplers: 389 of 451 pixel shaders get the early alpha test (5 before). The shaders image has
+  no numpy: the copies checked elsewhere are listed in tools/early_alpha_checked.txt (--record). Constant 976 = 0 where no colour is written.
+- MEASURED on the console (22:25-22:32, build 3112-2151): the ground's, cliffs', roads' and water's layers 19.3 -> 5.4 ms a frame on average over 14 scenes, nearly
+  every shaded pixel kept (964k of 963k in one scene, 5,642k for 857k before). A ground scene of 1,800-2,000 draws: 87 -> 57 ms a frame (11.5 -> 17.6 fps). The
+  busiest (3,600 draws): the GPU 55-63 -> 46 ms, the frame still 71 ms: the game's 3D thread is the limit there, its time spread over hundreds of guest
+  functions (PGO is next). The surface readback runs all through (over 4,096). The early alpha test: leaves 11.4 -> 11.1 ms, little.
+- CONFIRMED by the user on the console (22:38): nothing missing in the ground, cliffs or water, the brightness right.
+
+## Machine copies, second batch (2026-12-31)
+
+- List from the console profiles of 20:17 (build 1955) and 22:32 (build 2151), `--from-report 3 --min-samples 10 --merge`: 682 -> 902
+  lines with samples (221 new; from 5 samples it would be 451, for 12 % more samples and twice the code). 821D8B60 stays out.
+- `tools/switch_hot_bulk.py` counted the copies of functions the manifest names as generated code (288 of 683): fixed.
+- Build 3112-2338 (postcodegen, about 60 minutes): NRO 25.9 -> 26.1 MB. NOT checked yet: no guard run, no emulator run, no console run.
+- `run-switch-build.bat guard` (new) puts the guard build in out\guard. First try: the compiler was killed for memory (a build of another
+  port ran at the same time), then Docker stopped answering. To do again alone, with fewer jobs (JOBS=2).
+- Before the PGO build: a clean `codegen` run (the passes' "processed before" warning; here only shader tools and the list tool had changed).
+- Guard build made alone with JOBS=2 (2027-01-01; 26 minutes). Ryujinx: menus and videos 300 million calls compared, then the user played (light guard,
+  256 / 512): 892 of 902 copies reached (219 of the 221 new; not 82C578D8, 82E07B78), 123 million compared, 0 differences; stack forwards 1.26 million, 0.
+- Build 2338 itself in Ryujinx, the lake save, 4.5 minutes: no crash, the picture right, 48-56 fps as before.
+- OPEN: the guard build crashes about 3 s after the start when its copies run unguarded (banjo_cpu_verify off), also with no poison and with the old copies alone;
+  one is enough (CsGuarded_HandlerDispatch_82B43CF0). All copies off: runs. The same copies in place (2338) run. So the poison run on the Switch side is not
+  possible for now; the guides do it on the PC build.
+- Console run of build 2338 (2027-01-01 10:47, census off): no crash; busiest scenes 71-78 -> 67-75 ms, open ground the same (GPU limited), the 1-3 fps dips gone
+  (they were the census' saves).
+- Its CPU profile, busiest scene (3,500+ draws, 70 ms): the three game cores are FULL (about 290 of 300 %), so CPU saved on any thread counts. Per second of CPU
+  (2,896 ms in all, 65 % game code): texture streaming 82B8D010 107 + 82B8C1C8 49 + 82B8BC08 18 ms (Lionhead's Huffman DXT decoder: trees walked bit by bit);
+  the audio thread's 82C62548 80, 82CD6010 48, 82C60180 42, 82C5F810 27 ms; the voices' update 82C52A80 102, 82C55160 41 ms.
+  The 3D thread: 54 ms a frame, 16 of them this port's own code.
+- Done in the source, not built: the ring's constant loads in one copy (20,000 words a frame were set one by one), a light lock for the ring's reader,
+  the ring census behind a key (fable2_diag_ring_census, off).
+- 82236EE8 (in the list since November) stood in front of the scene pass hook of 2026-12-31 (draw.cpp): a duplicate symbol on the PC, dropped without a word on the
+  Switch (the hook won there: the log's "scene depth first" lines). Out of the list. tools/tests/duplicate_hooks_test.py does not look at the copies' list.
+- The poison run on the PC build (8 minutes, a save in Bower Lake): no crash, the picture right. Two differences, both a scratch register that the original leaves alone
+  on a path where the copy writes it (82B27C78 f2, taken out of the list; 82A2D040 r11).
+- Native texture decoder (app/src/fable2/hotfunc/textures): tools/tests/texture_decoder_test.py 1,440 random streams against the original's instructions, and
+  more than 1,024 real textures on the PC (fable2_native_texture_decoder_verify): 0 different. A quarter of the time a block (x86).
+- Looked at and left: 82C52A80 (voices) and 82CD6010 (reverb): their samples stand on loads that miss the cache. 82C62548 (audio filter) has a form with eight taps at
+  once, fable2_native_audio_filter_wide, off: the last bit of a sample can differ.
+
+## 2027-01-01 17:48: build 0101-1748 (native texture decoder)
+
+- Built with 7 jobs (14.7 GB free), 6 minutes, exit code 0. NRO 26,089,381 bytes; the shaders are 3112-2338's.
+- Ryujinx, lake save, 4.5 minutes: no crash, picture right, about 45 to 52 fps with `fable2_native_texture_decoder_verify` on:
+  more than 1,024 textures the same as the original's, 0 different.
+- For the console: `fable2-measure-D.toml` = measure-C with the in-run A/B 238 (thread wakes) and its key
+  `blur_renut_wake_batch_all = true` (the target alone does nothing while the key is off).
+
+## 2027-01-01 18:24: console run of build 0101-1748 (10 minutes, 720p, GPU 460.8 MHz)
+
+- No crash, no error lines beyond the two usual `update:` ones.
+- Texture decoder: 22.7 s of CPU in the run of 3112-2338 (4.5 min), 2.3 s in this one (10 min). Scaled by the texture
+  thread's unchanged functions (about 0.7 of the earlier run's load), that is roughly 7 times faster. Different routes.
+- In-run A/B 238 (thread wakes): 11 windows with the same scene in both halves: +0.08 fps, render thread -0.08 ms,
+  GPU -0.09 ms. No effect: `blur_renut_wake_batch_all` stays off.
+- The GPU is now the limit in every game scene: 47 to 63 ms a frame, equal to the frame time. In the busiest window
+  (3,150 draws) GPU 61 ms, main thread 49 ms, render thread 43 to 45 ms.
+- GPU, busiest window (61.0 ms): main scene 1120x720 39.5, ground pictures 256x256 5.2, shadow maps 3.5, depth
+  resolves 3.2, 1280x720 colour 1.9, SMAA 1.9, other resolves 1.5.
+
+## 2027-01-01, evening: the guides' GPU items, in Ryujinx (build 0101-1748, the lake save)
+
+- `renut_pre_pass` with its check: 0 draws chosen in 4 minutes. `fable2_scene_depth_first` already draws the opaque things' depth first; the
+  rest (562 draws a frame refused by the rule on stencil / memory / the depth test's direction) do not qualify. Not for this game: stays off.
+- `renut_view_cull` with its check: 83,291 draws found outside, 0 with a triangle left: exact. About 6 to 15 draws and 6,000 to 20,000 indices a
+  frame: little to gain at the lake. To be timed on the console (A/B 1310).
+- Dynamic resolution (540 to 720 in test mode): no error, the picture right at 540 and 720, the interface sharp at both; 27 shader variants compiled in the background, none waited for.
+- For the console: `fable2-gpu-E.toml` (720 / 540 every 30 s, A/B 1310) and `fable2-dynamic-F.toml` (dynamic by load, budget 33 ms, quicker steps by
+  F3NX's values).
+
+## 2027-01-01 19:06: console run of fable2-gpu-E.toml (720 / 540 lines every 30 s, view cull A/B)
+
+- No crash. The first two periods at 540 were slower (80 and 71 ms): the 540 shader variants were not in the cache, 147 were compiled in the
+  background (0.6 s each, over about 3 minutes) and the generic ones cost the main pass about twice the time. A release with dynamic
+  resolution needs them in the DKSH cache (tools/deko3d_variant_cache.py's resolution copies).
+- Warm: the main pass takes 0.59 to 0.81 of its time per draw at 540 (the middle 0.75) for 0.56 of the pixels. The whole frame, neighbouring windows: 51.8 -> 42.4,
+  54.3 -> 47.6 ms. The renderer's own line: 20 to 59 % of the GPU's time follows the pixels (the middle about 43). So 540 alone does not reach 33 ms; the rest is
+  geometry, draws and fixed-size passes.
+- The 256x256 ground pictures: 5 to 9 ms, the same at 540.
+- `renut_view_cull`: 3 matched windows, render thread +1.0 ms, GPU +1.6 ms: no gain, stays off.
+- `fable2_renut_tess_small_target_px = 256` (4 segments for 16) in Ryujinx, the lake at night: the picture the same to the eye. By day not looked at yet. NOT timed.
+  `fable2-test-G.toml` has it with dynamic resolution.
+
+## 2027-01-01, evening: geometry. Things that show nothing are drawn once, not twice (fable2_scene_twins, A/B 100101)
+
+- From the draw census of 31 December (16 captures with the scene): the scene is drawn for its depth, then for its picture. 63 to 898 draws a frame passed no sample
+  the first time; none of them passed one the second time. Their second draws cost 0.7 to 4.6 ms of GPU a frame, mostly 3.3 to 4.6.
+- `fable2_scene_twins` (on): the GPU counts each draw's samples in the depth's pass and skips its draw in the picture's where there were none (conditional
+  rendering, as banjo_gpu2_repeat_resolves). The draws of both passes are paired by their number in the list, which the same thread runs twice, and a mark (kind, start,
+  count, base vertex, index buffer, pixel shader); at the first that differs, the rest of the scene is drawn whole.
+  Code: plume_deko3d_scene_twins_rules.h and .inl, d3d/hooks/draw.cpp, DrawCall::scene_tag, record::NextDrawTwin. Test: tools/tests/scene_twins_test.cpp.
+- `fable2_scene_twins_check` in Ryujinx (the lake): 802,646 draws counted, 448,162 with nothing in the depth's pass, 0 of those showed something; 0 scenes out of step.
+  Of 876,288 pairs, 88,557 had other vertex constants the second time (not looked into: the count of samples is what decides).
+- With it on: two runs. The second: the picture right, 44 to 51 fps, 56 of 100 draws left out. In the first the game stood still from the start of play (the picture went on, the
+  game's own clock line stopped, the hero had his sword out, which the script does not do). Two runs from before (logs-d3cc, logs-sun) have the same stop; not explained.
+- Build 0101-1953, `fable2-test-H.toml` for the console. NOT timed there yet.
+- Next: leaves and grass (alpha test) shade 0.6 to 2.4 million pixels a frame in the picture's pass and keep 4 to 16 in 100 of them: 3.5 to 9 ms in most scenes.
+
+## 2027-01-01 20:41: console run of fable2-test-H.toml (build 0101-1953, fable2_scene_twins on and off every 4 s)
+
+- No crash, the game's steps went on, 0 scenes out of step, 60 to 67 in 100 of the scene's second draws empty.
+- The user walked: no window with the same draws in both halves. Corrected for the count of draws over 10 windows: GPU -2.0 +- 1.8 ms, render thread +1.1 +- 0.6,
+  command stage +0.30 +- 0.05 (core 3). NOT a proof yet. Next: `fable2-test-I.toml`, the same by 12 frames (`tt_ab_frames`).

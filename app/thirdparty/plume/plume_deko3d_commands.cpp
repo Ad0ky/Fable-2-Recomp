@@ -2798,6 +2798,8 @@ namespace plume {
         return true;
     }
 
+#include "plume_deko3d_scene_twins.inl"  // fable2-nx (2027-01-01)
+
     [[gnu::noinline]] static void drawOther(Deko3DCommandList *cl, DkPrimitive prim, uint32_t next, uint32_t vertexCount, uint32_t instanceCount,
                                             uint32_t startVertex, uint32_t startInstance) {
         const DkCmdBuf cmd = cl->cmd;
@@ -2823,6 +2825,9 @@ namespace plume {
             cl->condMade(entry);
         } else if (next == Deko3DCommandList::kNextIndirect) {  // port 2060
             dkCmdBufDrawIndirect(cmd, prim, cl->nextIndirect);
+        } else if (next == Deko3DCommandList::kNextTwin) {  // fable2-nx (2027-01-01)
+            drawTwin(cl, [&] { dkCmdBufDraw(cmd, prim, vertexCount, instanceCount, startVertex, startInstance); },
+                     [&](uint32_t *w) { return words::Draw(w, prim, vertexCount, instanceCount, startVertex, startInstance); });
         } else if (next != Deko3DCommandList::kNextRepeat || !cl->repeatDraw(prim, vertexCount, instanceCount, startVertex, startInstance)) {
             dkCmdBufDraw(cmd, prim, vertexCount, instanceCount, startVertex, startInstance);
         }
@@ -2869,7 +2874,10 @@ namespace plume {
             checked = checkedBegin(cl);
         }
         censusDraw(cl, indexCount, 1);  // pgr3-nx (diagnostic)
-        if (!(ablate & 16u))
+        if (next == Deko3DCommandList::kNextTwin) [[likely]]  // fable2-nx (2027-01-01; none with g_deko3dAblate)
+            drawTwin(cl, [&] { dkCmdBufDrawIndexed(cmd, prim, indexCount, instanceCount, startIndex, baseVertex, startInstance); },
+                     [&](uint32_t *w) { return words::DrawIndexed(w, prim, indexCount, instanceCount, startIndex, baseVertex, startInstance); });
+        else if (!(ablate & 16u))
             dkCmdBufDrawIndexed(cmd, prim, indexCount, instanceCount, (ablate & 0x300u) ? 0u : startIndex, baseVertex, startInstance);
         censusAfter(cl);
         if (checked != ~0u)
@@ -3035,7 +3043,7 @@ namespace plume {
         if (!p || p->valid != kPipelineValid) [[unlikely]] {
             if (p && p->valid == kPipelinePointStrip)  // banjo-nx (2026-12-30)
                 return drawPointStrip(vertexCount, instanceCount, startVertex, startInstance);
-            if (nextDraw == kNextIndirect)  // port 2060: a draw left out takes its numbers' address with it (the next one is not theirs)
+            if (nextDraw == kNextIndirect || nextDraw == kNextTwin)  // port 2060: a draw left out takes its numbers' address with it (the next one is not theirs)
                 nextDraw = restDraw;
             return;
         }
@@ -3087,10 +3095,10 @@ namespace plume {
     [[gnu::noinline]] void Deko3DCommandList::drawIndexedPrepared(uint32_t indexCount, uint32_t instanceCount, uint32_t startIndex, int32_t baseVertex,
                                                                   uint32_t startInstance) {
         if (graphicsPipeline && graphicsPipeline->valid == kPipelinePointStrip && !bindUsualPoints()) [[unlikely]]  // banjo-nx (2026-12-30)
-            return;
+            return twinLeftOut();
         const Deko3DGraphicsPipeline *const p = graphicsPipeline;
         if (!p || !p->valid || !indexAddress)
-            return;
+            return twinLeftOut();
         countSettled();
         if (drawNews == kDrawChecked) [[unlikely]]
             checkSettled(p);

@@ -209,6 +209,7 @@ void FlushL2();
 void DiscardNextDraw();
 void NextDrawIndirect(uint64_t address);  // port 2060
 void NextDrawBehind();  // port 1538
+void NextDrawTwin(uint32_t tag);  // fable2-nx (2027-01-01)
 void NextDrawCovers(const plume::RenderTexture *image);  // port 1545
 void DepthMarksBegin(const plume::RenderTexture *image, bool shared);  // port 1976
 void DepthMark(uint32_t number);  // (or port 1978's Deko3DMarkCounts::Say, which has its highest bit)
@@ -560,6 +561,13 @@ inline void NextDrawCounts(plume::RenderCommandList *cmd, uint32_t about) {
     detail::DepthMark(about);
   else
     plume::Deko3DNextDrawCounts(cmd, about);
+}
+// fable2-nx (2027-01-01, fable2_scene_twins): plume::Deko3DNextDrawTwin, in the list's own order.
+inline void NextDrawTwin(plume::RenderCommandList *cmd, uint32_t tag) {
+  if (cmd == g_emit.proxy)
+    detail::NextDrawTwin(tag);
+  else
+    plume::Deko3DNextDrawTwin(cmd, tag);
 }
 // Port 1979: plume::Deko3DReadsStencil.
 inline void ReadsStencil(plume::RenderCommandList *cmd, const plume::RenderTexture *image) {

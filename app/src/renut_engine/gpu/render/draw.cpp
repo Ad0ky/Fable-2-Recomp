@@ -27465,6 +27465,14 @@ void FastKeyMake(PipelineKey &key, const FastKeyAsk &a) {
 }
 #include "renut_engine/gpu/render/range_cull.inl"  // banjo-nx (2026-12-30)
 #include "renut_engine/gpu/render/depth_twins.inl"  // banjo-nx (2026-12-30)
+#if defined(PLUME_DEKO3D)
+// fable2-nx (2027-01-01, fable2_scene_twins, in-run A/B 100101): the draw that is recorded next is one of a scene's that is drawn for its depth and then
+// for its picture. In the off half neither is told of.
+[[gnu::noinline]] void SceneTwinNext(plume::RenderCommandList *cmd, u32 tag) {
+  if (banjo::renut_gpu::g_ab_off_plain != 100101)
+    banjo::renut_gpu::record::NextDrawTwin(cmd, tag);
+}
+#endif
 // The other pieces of a draw that is made in parts, behind the first.
 [[gnu::noinline]] void EmitOtherPieces(plume::RenderCommandList *cmd, const recorded_view::Cut &cut, u32 first_index, int32_t base, bool ops_inline) {
   for (u32 k = 1; k < cut.pieces; ++k) {
@@ -31280,6 +31288,8 @@ template <bool kUsual>
   plume::Deko3DCrumbLabel(vs->hash, ps ? ps->hash : 0);  // fable2-nx (2026-11-19, fable2_gpu_crumbs)
   if (fsr3_counts) [[unlikely]]  // port 1978
     banjo::renut_gpu::record::NextDrawCounts(cmd, fsr3_counts);
+  else if (call.scene_tag && !fsr3_moves && !range_cull::g_draw) [[unlikely]]  // fable2-nx (2027-01-01)
+    SceneTwinNext(cmd, call.scene_tag);
   const u32 first_index = EmitFastDraw(cmd, geometry, whole, base_draw, whole_place, fw, ft, draw_streams, ps || fsr3_moves ? nullptr : vs);
 #else
   const u32 first_index = EmitFastDraw(cmd, geometry, whole, base_draw, whole_place, fw, ft, 0, nullptr);
@@ -40570,6 +40580,8 @@ namespace {
   }
   if (fsr3_counts && !export_count && !unseen_pass) [[unlikely]]  // port 1978
     banjo::renut_gpu::record::NextDrawCounts(cmd, fsr3_counts);
+  else if (call.scene_tag && !export_count && !unseen_pass && !fsr3_moves && !water_out) [[unlikely]]  // fable2-nx (2027-01-01)
+    SceneTwinNext(cmd, call.scene_tag);
 #endif
   // sasrt-nx (2026-11-08, sasrt_gpu_exp_export_twice): a memexport draw drawn twice (the second writes the same bytes).
   const bool export_twice = g_ds_keys.export_twice;

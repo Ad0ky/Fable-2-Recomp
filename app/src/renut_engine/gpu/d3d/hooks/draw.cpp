@@ -51,6 +51,10 @@
 #include "profiler/profiler.h"  // katamari-nx: the frame boundary at Present
 #include "profiler/switch_stall_watch.h"  // port 2182
 #include "renut_engine/gpu/d3d/menu_pause.h"  // port 2182
+#include "plume_deko3d_scene_twins_rules.h"  // fable2-nx (2027-01-01)
+#if defined(PLUME_DEKO3D)
+#include "plume_deko3d.h"
+#endif
 #include <atomic>
 extern std::atomic<uint64_t> g_banjo_game_frames;  // katamari_keys.cpp: frames presented
 #include <chrono>
@@ -88,6 +92,14 @@ REXCVAR_DEFINE_BOOL(fable2_scene_depth_first, true, "Fable2/GPU",
                     "The scene's depth is drawn before the screen's shadow mask is made from it, as on the console: the shadows fit what moves. The "
                     "opaque things that read the mask are drawn twice, first without colours. false: the mask is made from the last frame's depth (a "
                     "ghost beside whatever moves)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(fable2_scene_twins, true, "Fable2/GPU",
+                    "With fable2_scene_depth_first on deko3d: the GPU counts the samples of each thing that is drawn for its depth, and leaves its draw for "
+                    "the picture out where none passed (it is behind something, or outside the view). The same pixels. In-run A/B 100101")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(fable2_scene_twins_check, false, "Fable2/Debug",
+                    "A test of fable2_scene_twins (slower): no draw is left out; the GPU counts each one's samples too, and the log says how many showed "
+                    "something although their depth's draw had not (0 is right). The draws of both times are compared by all their vertex constants")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 using namespace renut::gpu;
@@ -234,6 +246,50 @@ struct SceneDepthCounts {
   u32 frames = 0, depth_draws = 0, whole_draws = 0, picture_draws = 0, left_out = 0, unknown = 0;
 };
 SceneDepthCounts g_scene_counts;
+// fable2-nx (2027-01-01, fable2_scene_twins; plume_deko3d_scene_twins_rules.h): the things that are drawn twice by their place in the list, which is run
+// twice behind one another by this thread, and what tells that it is the same thing. At the first that is not, the rest of the scene is drawn whole.
+struct SceneTwins {
+  static constexpr u32 kMost = 4096;
+  bool on = false, check = false, same = false;
+  u32 scene = 0, depth = 0, picture = 0;
+  u32 tagged = 0, others = 0, scenes = 0;  // (for the log: the picture's draws with a twin, and without)
+  uint64_t was[kMost];
+} g_scene_twins;
+uint64_t SceneThing(const native::Device &d, u32 device, u32 kind, u32 start, u32 count, u32 base) {
+  const auto mix = [](uint64_t h, uint64_t v) { return (h ^ v) * 0x9E3779B97F4A7C15ull ^ (h >> 29); };
+  uint64_t h = mix(mix(uint64_t(kind) << 32 | count, uint64_t(start) << 32 | base), uint64_t(d.W(native::off::IndexBuffer)) << 32 | d.W(native::setters::kPixelShader));
+  if (g_scene_twins.check) {  // (all the vertex shader's constants: where the thing stands)
+    const auto *const c = GuestPtr<const u8>(device + 0x780);
+    for (u32 at = 0; at < 0x1000; at += 8) {
+      uint64_t v;
+      std::memcpy(&v, c + at, 8);
+      h = mix(h, v);
+    }
+  }
+  return h | 1;
+}
+// The draw's number in this pass, and its tag if it has a twin. 'thing' 0: one that is not told apart (no plain draw).
+void SceneTwin(bool picture, uint64_t thing) {
+  SceneTwins &t = g_scene_twins;
+  if (!picture) {
+    if (t.depth < SceneTwins::kMost) {
+      t.was[t.depth++] = thing;
+      if (thing)
+        g_scene_tag = plume::Deko3DSceneTwins::Tag(t.scene, false, t.depth);
+    } else {
+      t.same = false;
+    }
+    return;
+  }
+  const u32 n = t.picture++;
+  t.same = t.same && n < t.depth && t.was[n] == thing;
+  if (t.same && thing) {
+    g_scene_tag = plume::Deko3DSceneTwins::Tag(t.scene, true, n + 1);
+    ++t.tagged;
+  } else {
+    ++t.others;
+  }
+}
 
 void SceneColours(u32 device, bool on) {
   FlushDeferredVertices(device);
@@ -264,7 +320,7 @@ void SceneColours(u32 device, bool on) {
   g_scene_colours_off = !on;
 }
 // Before a draw of the scene's opaque things. false: it is not for this pass.
-[[gnu::noinline]] bool SceneDrawNow(u32 device) {
+[[gnu::noinline]] bool SceneDrawNow(u32 device, u32 kind, u32 start, u32 count, u32 base) {
   native::Device d = native::DeviceAt(device);
   if (!d)
     return true;
@@ -281,6 +337,8 @@ void SceneColours(u32 device, bool on) {
   }
   if (g_scene_pass == ScenePass::kPicture) {
     ++(reads_mask ? g_scene_counts.picture_draws : g_scene_counts.left_out);
+    if (reads_mask && g_scene_twins.on)
+      SceneTwin(true, kind ? SceneThing(d, device, kind, start, count, base) : 0);
     return reads_mask;
   }
   ++(reads_mask ? g_scene_counts.depth_draws : g_scene_counts.whole_draws);
@@ -289,18 +347,20 @@ void SceneColours(u32 device, bool on) {
       SceneColours(device, true);
   } else {
     SceneColours(device, false);  // (each time: the game may have set them since)
+    if (g_scene_twins.on)
+      SceneTwin(false, kind ? SceneThing(d, device, kind, start, count, base) : 0);
   }
   return true;
 }
-[[gnu::always_inline]] inline bool SceneDraw(u32 device) {
-  return g_scene_pass == ScenePass::kNone || SceneDrawNow(device);
+[[gnu::always_inline]] inline bool SceneDraw(u32 device, u32 kind = 0, u32 start = 0, u32 count = 0, u32 base = 0) {
+  return g_scene_pass == ScenePass::kNone || SceneDrawNow(device, kind, start, count, base);
 }
 
 // void D3DDevice_DrawVertices(D3DDevice*, D3DPRIMITIVETYPE, UINT StartVertex,
 //                             UINT VertexCount) [0x821FB880]
 // Port 1419: with DrawIndexedVertices below: the usual draw queued from its words (QueuePlainDraw), any other DrawPlainOther's.
 void D3DDevice_DrawVertices_hook(u32 device, u32 primitive, u32 start_vertex, u32 vertex_count) {
-  if (!SceneDraw(device)) [[unlikely]]
+  if (!SceneDraw(device, primitive | 0x100, start_vertex, vertex_count, 0)) [[unlikely]]
     return;
   QueuePlainDraw(device, primitive, start_vertex, vertex_count, 0, false);
 }
@@ -353,7 +413,7 @@ namespace {
 //                                    UINT StartIndex, UINT IndexCount) [0x8263F358]
 void D3DDevice_DrawIndexedVertices_hook(u32 device, u32 primitive, u32 base_vertex,
                                         u32 start_index, u32 index_count) {
-  if (!SceneDraw(device)) [[unlikely]]
+  if (!SceneDraw(device, primitive | 0x200, start_index, index_count, base_vertex)) [[unlikely]]
     return;
   QueuePlainDraw(device, primitive, start_index, index_count, base_vertex, true);
 }
@@ -1226,6 +1286,38 @@ static bool SceneDepthFirstOn() {
   static const bool on = REXCVAR_GET(fable2_scene_depth_first);
   return on;
 }
+static void SceneTwinsBegin() {
+  SceneTwins &t = g_scene_twins;
+#if defined(PLUME_DEKO3D)
+  static const bool on = REXCVAR_GET(fable2_scene_twins), check = REXCVAR_GET(fable2_scene_twins_check);
+  if (on && check && !t.check)
+    plume::Deko3DSetSceneTwinsCheck(true);
+  t.on = on;
+  t.check = check;
+#endif
+  t.scene = t.scene % 255 + 1;
+  t.depth = t.picture = 0;
+  t.same = true;
+  ++t.scenes;
+}
+static void SceneTwinsReport() {
+#if defined(PLUME_DEKO3D)
+  SceneTwins &t = g_scene_twins;
+  if (!t.on || !t.scenes)
+    return;
+  static u32 said = 0;
+  plume::Deko3DSceneTwinStats s;
+  plume::Deko3DSceneTwinsStats(s);
+  using S = plume::Deko3DSceneTwinStats;
+  if (said++ < 40)
+    RGPU_INFO("[fable2] scene twins (fable2_scene_twins, A/B 100101): a frame {} of the picture's draws with their depth's, {} without; the GPU, so far: {} scenes, {} draws "
+              "counted for the depth ({} not), {} of the picture's left to the counts ({} without any), about {} in 100 of them empty{}", t.tagged / t.scenes, t.others / t.scenes,
+              s.n[S::kScenes], s.n[S::kDepth], s.n[S::kParts], s.n[S::kPicture], s.n[S::kAlone], s.n[S::kEmpty] * 100 / std::max<uint64_t>(s.n[S::kLooked], 1),
+              t.check ? fmt::format("; the check: {} of the picture's draws counted, {} whose depth's draw showed nothing, {} of those showed something (none is right)",
+                                    s.n[S::kChecked], s.n[S::kNothing], s.n[S::kWrong]) : std::string());
+  t.tagged = t.others = t.scenes = 0;
+#endif
+}
 BANJO_RENUT_HOOK_RAW(ProcessAndProcessAndProcess928_82236EE8) {
   const auto before = g_scene;
   g_scene = {ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, false};
@@ -1239,6 +1331,7 @@ BANJO_RENUT_HOOK_RAW(ProcessAndProcessAndProcess900_82236FD0) {
   __imp__ProcessAndProcessAndProcess900_82236FD0(ctx, base);
   if (picture) {
     g_scene_pass = ScenePass::kNone;
+    g_scene_tag = 0;
     g_scene.depth_done = false;
   }
 }
@@ -1254,6 +1347,7 @@ BANJO_RENUT_HOOK_RAW(ProcessAndProcessAndProcess1463_821CCF58) {
     };
     every_tile();
     g_scene_pass = ScenePass::kDepth;
+    SceneTwinsBegin();
     ctx.r3.u64 = layers + 40;
     ctx.r4.u64 = view;
     ctx.r5.u64 = g_scene.last;
@@ -1261,6 +1355,7 @@ BANJO_RENUT_HOOK_RAW(ProcessAndProcessAndProcess1463_821CCF58) {
     if (g_scene_colours_off)
       SceneColours(device, true);
     g_scene_pass = ScenePass::kNone;
+    g_scene_tag = 0;
     // The game's copy of the depth, as sub_82236EE8 chooses it.
     const u32 targets = LoadU32(view + 20);
     const auto *bytes = GuestPtr<const u8>(targets);
@@ -1279,6 +1374,7 @@ BANJO_RENUT_HOOK_RAW(ProcessAndProcessAndProcess1463_821CCF58) {
         RGPU_INFO("[fable2] scene depth first: each frame {} draws for the depth alone, {} whole; then {} for the picture, {} left out ({} with an unknown shader) "
                   "(fable2_scene_depth_first)", c.depth_draws / c.frames, c.whole_draws / c.frames, c.picture_draws / c.frames,
                   c.left_out / c.frames, c.unknown / c.frames);
+      SceneTwinsReport();
       c = {};
     }
     ctx.r3.u64 = r3;

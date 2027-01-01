@@ -75,7 +75,11 @@ struct DrawCall {
   u32 up_vertex_count = 0;
   const u8 *up_indices = nullptr;
   bool up_indices_32 = false;
+  // fable2-nx (2027-01-01, fable2_scene_twins): plume::Deko3DSceneTwins::Tag of a draw that the scene has twice, 0: none. In the padding at the end.
+  u32 scene_tag = 0;
 };
+// The tag of the draw that is being queued (d3d/hooks/draw.cpp SceneDraw, by the thread that draws the scene), taken by WritePlainCall.
+inline u32 g_scene_tag = 0;
 static_assert(sizeof(DrawCall) == 64);  // port 1183: no larger than before it
 
 // Reads the guest vertex buffers (and vertex fetch buffers) the draws recorded

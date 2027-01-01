@@ -7277,9 +7277,13 @@ void QueueDraw(u32 device_va, const DrawCall &call, u32 up_vertex_bytes, u32 up_
   call.up_vertex_count = 0;
   call.up_indices = nullptr;
   call.up_indices_32 = false;
+  const u32 scene_tag = g_scene_tag;  // fable2-nx (2027-01-01)
+  call.scene_tag = scene_tag;
+  if (scene_tag) [[unlikely]]
+    g_scene_tag = 0;
   // Port 2156 (sasrt-nx's find, 2026-12-30): the call lies where another draw's lay, so a field not written here keeps that draw's value. A port with
   // a field of its own in DrawCall (SASRT's index offset, which a recording then added to no pointer) stops here: write it above, then name it.
-  [[maybe_unused]] const auto &[a, b, c, d, e, f, g, h, i, j, k, l, m] = call;  // (every field of draw.h's DrawCall, thirteen)
+  [[maybe_unused]] const auto &[a, b, c, d, e, f, g, h, i, j, k, l, m, n] = call;  // (every field of draw.h's DrawCall, fourteen)
 }
 // Port 1800: a plain draw with no render thread, made here before its hook returns.
 // Port 1811 (2026-12-27): one function with the draw's pass in it, looked at as QueuePlainDraw looks: once before the lock for what takes locks of

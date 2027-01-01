@@ -13,6 +13,7 @@
 #include "plume_render_interface.h"
 #include "plume_deko3d_cond.h"  // port 1174
 #include "plume_deko3d_repeat_copies.h"
+#include "plume_deko3d_scene_twins_rules.h"  // fable2-nx (2027-01-01)
 #include "plume_deko3d_checked_ring.h"
 #include "plume_deko3d_sample_marks.h"  // port 1660
 #include "plume_deko3d_words.h"  // port 1661
@@ -998,6 +999,9 @@ namespace plume {
         void markTargets(const Deko3DTexture *depth);
         void loseMarks(const Deko3DTexture *t, uint64_t why);
         uint32_t nextCounts = 0;  // port 1978: Deko3DMarkCounts::Say of the next draw (nextDraw: kNextCounts)
+        // A draw that is not made after all: the next one is not the one that was spoken of.
+        void twinLeftOut() { if (nextDraw == kNextTwin) nextDraw = restDraw; }
+        uint32_t nextTwin = 0;    // fable2-nx (2027-01-01): Deko3DSceneTwins::Tag of the next draw (nextDraw: kNextTwin)
         uint8_t referenceSet = 0;  // setStencilReference's last
         const Deko3DTexture *countsTaken(Deko3DMarkCounts::Plan &plan) const;
         template <class Draw> bool drawCounting(Draw &&draw, uint32_t count, uint32_t kind);
@@ -1346,7 +1350,7 @@ namespace plume {
         DkPrimitive takePrimitive();  // port 1450: the next draw's (Deko3DSetNextPrimitive's, once, or the pipeline's)
         // port 1538: Deko3DDiscardNextDraw, Deko3DNextDrawBehind; port 2060: Deko3DNextDrawIndirect; port 1978: Deko3DNextDrawCounts
         // port 2173: kNextPrePass, every draw of a pass that is followed; kNextRepeat: Deko3DRepeatCopyNext
-        enum NextDraw : uint8_t { kNextPlain, kNextDiscarded, kNextBehind, kNextIndirect, kNextCounts, kNextOver, kNextPrePass, kNextRepeat };
+        enum NextDraw : uint8_t { kNextPlain, kNextDiscarded, kNextBehind, kNextIndirect, kNextCounts, kNextOver, kNextPrePass, kNextRepeat, kNextTwin };
         uint64_t nextIndirect = 0;  // port 2060: where kNextIndirect's numbers are
         uint32_t noteDraw(const Deko3DGraphicsPipeline *p);  // port 1450: what both draws note; the draw's NextDraw
         // Port 1663: a draw like the one before it but for its vertices, indices and constants.
@@ -1924,6 +1928,19 @@ namespace plume {
         uint64_t n[kCount] = {};
     };
     void Deko3DRepeatCopyNext(RenderCommandList *commandList, const RenderTexture *from, const RenderTexture *to);
+    // fable2-nx (2027-01-01, fable2_scene_twins; plume_deko3d_scene_twins_rules.h). Deko3DNextDrawTwin: the next draw is one of a scene that is drawn
+    // for its depth and then for its picture ('tag': Deko3DSceneTwins::Tag); the GPU leaves the second out where the first passed no sample.
+    // Deko3DSetSceneTwinsCheck (a test, before the first such draw): each second draw is made and counted too.
+    struct Deko3DSceneTwinStats {
+        // Scenes; first draws counted, and those not (in parts, too many); second draws left to the counts, and those without any; of the
+        // check: second draws counted, of them with counts that say nothing was drawn, and of these with samples of their own (never).
+        // kLooked, kEmpty: of one scene in 64, its neighbouring counts, and those that are equal (what the GPU leaves out, about).
+        enum Kind : uint32_t { kScenes, kDepth, kParts, kPicture, kAlone, kChecked, kNothing, kWrong, kLooked, kEmpty, kCount };
+        uint64_t n[kCount] = {};
+    };
+    void Deko3DNextDrawTwin(RenderCommandList *commandList, uint32_t tag);
+    void Deko3DSceneTwinsStats(Deko3DSceneTwinStats &to);
+    void Deko3DSetSceneTwinsCheck(bool on);
     void Deko3DRepeatCopyStats(Deko3DRepeatStats &to);
     void Deko3DSetRepeatCopyCheck(bool on);
     // sasrt-nx (2026-11-08, sasrt_gpu_convert_lead_wait): the list's buffer barriers so far (Deko3DCommandList::bufferWaits).

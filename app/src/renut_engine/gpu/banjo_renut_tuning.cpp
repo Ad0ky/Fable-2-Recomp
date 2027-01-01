@@ -2063,6 +2063,7 @@ uint64_t FirstThreadTicks() {
   case 1350: return "the frame's own waits at a higher priority (renut_wake_priority; where that is 0, the default, this target does nothing; port 2045)";
   case 1351: return "vrsqrtefp with one Newton step, not two (RENUT_RSQRT_ONE_STEP, port 2044; needs a build with RENUT_RSQRT_AB, otherwise this target does nothing)";
   case 1310: return "a draw wholly outside the view left out (renut_view_cull, port 2166)";
+  case 100101: return "the picture's draw of what its depth's draw showed nothing of left out by the GPU (fable2_scene_twins)";  // fable2-nx
   case 1311: return "the few draws that hide much drawn into a view's depth first (renut_pre_pass, port 2173)";
   case 1318: return "TAA of a scene laid over another only in the tiles it has drawn in (renut_taa_over_tiles, port 1971)";
   case 1319: return "TAA: the motion vectors' target cleared for a scene laid over another only where that scene is (renut_own_motion_clear_part, port 1973)";

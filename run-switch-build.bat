@@ -7,6 +7,8 @@ rem   run-switch-build.bat codegen        run the code generator again (and ever
 rem   run-switch-build.bat postcodegen    the post-codegen passes again (a new machine-copy list), then build
 rem   run-switch-build.bat shaders        only the shaders and the DKSH cache (copied to the SD folder)
 rem   run-switch-build.bat clean          delete the Switch build folder first
+rem   run-switch-build.bat guard          the copies with their guard forms, hooked (tools\build_switch_guard.bat): for a guard run
+rem                                       in Ryujinx only; goes to out\guard, not to the SD folder
 rem   run-switch-build.bat pgo-generate   PGO step 1: an instrumented LTO build (out\build\switch-pgo-gen); play it, it
 rem                                       writes sdmc:/switch/fable2-nx/pgo/banjo_pgo_<N>.stream
 rem   run-switch-build.bat pgo-merge      PGO step 2: the streams in the SD folder's pgo\ merged into pgo-inplace\
@@ -27,6 +29,8 @@ if /i "%~1"=="shaders" set "EXTRA=-e SHADERS=1"
 rem fable2-nx (2026-11-24): PGO + LTO (docs/building.md, section 4; docs/hand-and-machine-optimising-guide.md, section 4).
 if /i "%~1"=="pgo-generate" set "EXTRA=-e BUILD_DIR=/work/out/build/switch-pgo-gen -e JOBS=8 -e "CMAKE_EXTRA=-DBANJO_PGO=generate -DBANJO_SWITCH_LTO=ON""
 if /i "%~1"=="pgo-use" set "EXTRA=-e BUILD_DIR=/work/out/build/switch-pgo -e JOBS=8 -e "CMAKE_EXTRA=-DBANJO_PGO=use -DBANJO_SWITCH_LTO=ON""
+if /i "%~1"=="guard" set "EXTRA=-e BUILD_DIR=/work/out/build/switch-guard -e JOBS=2 -e "CMAKE_EXTRA=-DSASRT_HOT_GUARD_FORMS=ON -DSASRT_HOT_IN_PLACE=OFF -DRENUT_FIXED_CTX=OFF""
+if /i "%~1"=="guard" set "SDCARD=%~dp0out\guard"
 echo Fable 2 NX (ultimate base) Switch build - %date% %time% > switch-build.log
 git log --oneline -1 >> switch-build.log 2>&1
 where docker >> switch-build.log 2>&1

@@ -41,7 +41,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 WIN = re.compile(r'^==== ([0-9.]+) s \| mode: (\w+) \| game ([0-9.]+) fps')
 THREAD = re.compile(r'^-- thread (\d+) "([^"]*)": CPU ([0-9.]+)%')
 PC = re.compile(r'^\s+[0-9.]+%\s+pc image\+0x([0-9a-f]+) x(\d+)')
-IN_PLACE = re.compile(r'banjo3hot\d+g_in_place_([0-9A-F]{8})E')  # port 81: _ZN5banjo3hot19g_in_place_823A9E80E
+# fable2-nx (2026-12-31): a copy of a function the manifest names has its record under that name (g_in_place_Name_XXXXXXXX): 288 of
+# Fable II's 683 copies counted as generated code.
+IN_PLACE = re.compile(r'g_in_place_(?:\w*?_)?([0-9A-F]{8})(?=E|\b)')
 NM = next((p for p in (os.path.join(os.environ.get('DEVKITPRO', ''), 'devkitA64', 'bin', 'aarch64-none-elf-nm.exe'),
                        'C:/devkitPro/devkitA64/bin/aarch64-none-elf-nm.exe') if os.path.isfile(p)), 'aarch64-none-elf-nm')
 

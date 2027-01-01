@@ -535,6 +535,7 @@ struct FetchHead { uint64_t address; uint32_t size, pad; };
 struct BufferWaitHead { uint32_t invalidate, counts; };
 struct ReportHead { const void *pool; uint32_t index, counter; };
 struct MarksEndHead { uint64_t address; uint32_t size, count, who, pad; };  // port 1976
+struct TwinHead { uint32_t tag, pad[7]; };  // fable2-nx (2027-01-01): told from the others by its length
 struct VerifyHead { uint64_t hash; uint32_t size, pad; };
 struct CallHead { void (*fn)(const void *); uint64_t serial; uint32_t size, pad; };
 struct BlitHead { const plume::RenderTexture *dst, *src; uint32_t src_w, src_h, dst_w, dst_h, linear, pad; };  // pgr4-nx
@@ -585,7 +586,7 @@ inline void PlaySampleMask(plume::RenderCommandList *cmd, uint32_t word) {
 // Port 1538's command, and port 1976's three, which are told by the length of what follows: a number (or, with its highest bit, what port 1978 says of
 // the next draw), an image and whether it is shared (or, port 1979, no image and one whose stencil is read next), and the end.
 [[gnu::noinline, gnu::cold]] void PlayBehind(plume::RenderCommandList *cmd, const uint8_t *p, size_t size) {
-  static_assert(sizeof(MarksEndHead) == 24 && sizeof(Ptr) == 8);
+  static_assert(sizeof(MarksEndHead) == 24 && sizeof(Ptr) == 8 && sizeof(TwinHead) == 32);
   if (!size) {
     plume::Deko3DNextDrawBehind(cmd);
   } else if (size == 8) {
@@ -601,6 +602,8 @@ inline void PlaySampleMask(plume::RenderCommandList *cmd, uint32_t word) {
       plume::Deko3DDepthMarksBegin(cmd, image, second != nullptr);
     else
       plume::Deko3DReadsStencil(cmd, second);
+  } else if (size == sizeof(TwinHead)) {  // fable2-nx (2027-01-01)
+    plume::Deko3DNextDrawTwin(cmd, At<TwinHead>(p).tag);
   } else {
     const MarksEndHead &e = At<MarksEndHead>(p);
     plume::Deko3DDepthMarksEnd(cmd, e.address, e.size, e.count, e.who);
@@ -1476,6 +1479,7 @@ public:
   void D3MarksBegin(const plume::RenderTexture *image, bool shared) { Record(kD3NextDrawBehind, Ptr{image}, Ptr{shared ? image : nullptr}); }  // port 1976
   void D3ReadsStencil(const plume::RenderTexture *image) { Record(kD3NextDrawBehind, Ptr{nullptr}, Ptr{image}); }  // port 1979
   void D3MarksEnd(const MarksEndHead &e) { Record(kD3NextDrawBehind, e); }
+  void D3Twin(uint32_t tag) { Record(kD3NextDrawBehind, TwinHead{tag, {}}); }  // fable2-nx (2027-01-01)
   void D3FragTextures(uint32_t first, const uint32_t *slots, uint32_t count) {
     Record(kD3BindFragTextures, FragTexHead{first, count}, Items<uint32_t>{slots, count});
   }
@@ -1714,6 +1718,7 @@ void FlushL2() { g_recorder.D3Bare(kD3FlushL2); }
 void DiscardNextDraw() { g_recorder.D3Bare(kD3DiscardNextDraw); }
 void NextDrawIndirect(uint64_t address) { g_recorder.D3Word64(kD3DiscardNextDraw, address); }  // port 2060
 void NextDrawBehind() { g_recorder.D3Bare(kD3NextDrawBehind); }  // port 1538
+void NextDrawTwin(uint32_t tag) { g_recorder.D3Twin(tag); }  // fable2-nx (2027-01-01)
 void NextDrawCovers(const plume::RenderTexture *image) { g_recorder.D3Ptr(kD3NextDrawCovers, image); }  // port 1545
 // Port 1976 (there are 64 ops, and no room for one more: they are told from the one of port 1538 by their lengths).
 void DepthMark(uint32_t number) { g_recorder.D3Word(kD3NextDrawBehind, number); }
